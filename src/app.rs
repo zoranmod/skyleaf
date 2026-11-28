@@ -1160,7 +1160,6 @@ impl Render for Reader {
         div()
             .id("root")
             .key_context("Reader")
-            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -1198,6 +1197,9 @@ impl Render for Reader {
             .child(
                 div()
                     .id("doc")
+                    // (focus lives here, not on the root: a focusable root would claim every
+                    // click, title bar included, and Windows could no longer move or maximize)
+                    .track_focus(&self.focus)
                     .relative()
                     .flex_1()
                     .w_full()
