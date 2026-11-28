@@ -20,6 +20,7 @@ use crate::trace;
 type FDoc = *mut c_void;
 type FPage = *mut c_void;
 type FBitmap = *mut c_void;
+type FText = *mut c_void;
 
 #[repr(C)]
 struct FileAccess {
@@ -56,6 +57,13 @@ pub struct Api {
     render_bitmap: unsafe extern "system" fn(FBitmap, FPage, i32, i32, i32, i32, i32, i32),
     render_dc: unsafe extern "system" fn(*mut c_void, FPage, i32, i32, i32, i32, i32, i32) -> i32,
     meta_text: unsafe extern "system" fn(FDoc, *const c_char, *mut c_void, u32) -> u32,
+    text_load: unsafe extern "system" fn(FPage) -> FText,
+    text_close: unsafe extern "system" fn(FText),
+    text_count: unsafe extern "system" fn(FText) -> i32,
+    text_unicode: unsafe extern "system" fn(FText, i32) -> u32,
+    text_count_rects: unsafe extern "system" fn(FText, i32, i32) -> i32,
+    text_rect: unsafe extern "system" fn(FText, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
+    page_to_device: unsafe extern "system" fn(FPage, i32, i32, i32, i32, i32, f64, f64, *mut i32, *mut i32) -> i32,
 }
 
 impl Api {
@@ -93,6 +101,13 @@ impl Api {
             render_bitmap: sym!("FPDF_RenderPageBitmap"),
             render_dc: sym!("FPDF_RenderPage"),
             meta_text: sym!("FPDF_GetMetaText"),
+            text_load: sym!("FPDFText_LoadPage"),
+            text_close: sym!("FPDFText_ClosePage"),
+            text_count: sym!("FPDFText_CountChars"),
+            text_unicode: sym!("FPDFText_GetUnicode"),
+            text_count_rects: sym!("FPDFText_CountRects"),
+            text_rect: sym!("FPDFText_GetRect"),
+            page_to_device: sym!("FPDF_PageToDevice"),
         };
         unsafe { init() };
         Ok(api)
@@ -168,6 +183,8 @@ pub struct Document {
     pub pages: Vec<(f32, f32)>,
     open_pages: HashMap<i32, FPage>,
     recent_pages: VecDeque<i32>,
+    /// Each page's text as search compares it (see search.rs), read the first time it's searched.
+    texts: Vec<Option<Box<[char]>>>,
 }
 
 const OPEN_PAGES: usize = 12;
@@ -201,7 +218,16 @@ impl Document {
             let ok = unsafe { (api.page_size)(raw, i, &mut s) } != 0;
             pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w, s.h) } else { (612.0, 792.0) });
         }
-        let doc = Document { raw, _reader: reader, _access: access, pages, open_pages: HashMap::new(), recent_pages: VecDeque::new() };
+        let texts = vec![None; pages.len()];
+        let doc = Document {
+            raw,
+            _reader: reader,
+            _access: access,
+            pages,
+            open_pages: HashMap::new(),
+            recent_pages: VecDeque::new(),
+            texts,
+        };
         if doc.pages.is_empty() {
             doc.close(api);
             return Err(OpenError::NotPdf);
@@ -264,6 +290,81 @@ impl Document {
         Some(buf)
     }
 
+    /// Runs `f` with page `index` loaded: the cached one if it is open, else loaded just for this
+    /// (so reading every page's text doesn't push the pages on screen out of the cache).
+    fn with_page<R>(&mut self, api: &Api, index: u32, f: impl FnOnce(FPage) -> R) -> Option<R> {
+        if let Some(&p) = self.open_pages.get(&(index as i32)) {
+            return Some(f(p));
+        }
+        let p = unsafe { (api.load_page)(self.raw, index as i32) };
+        if p.is_null() {
+            return None;
+        }
+        let r = f(p);
+        unsafe { (api.close_page)(p) };
+        Some(r)
+    }
+
+    /// Page `index`'s text as search compares it, one char per PDFium character.
+    pub fn text(&mut self, api: &Api, index: u32) -> &[char] {
+        if self.texts[index as usize].is_none() {
+            let folded = self
+                .with_page(api, index, |p| unsafe {
+                    let tp = (api.text_load)(p);
+                    if tp.is_null() {
+                        return Box::default();
+                    }
+                    let n = (api.text_count)(tp).max(0);
+                    let t = crate::search::fold_text(
+                        (0..n).map(|i| char::from_u32((api.text_unicode)(tp, i)).unwrap_or(' ')),
+                    );
+                    (api.text_close)(tp);
+                    t
+                })
+                .unwrap_or_default();
+            self.texts[index as usize] = Some(folded);
+        }
+        self.texts[index as usize].as_deref().unwrap()
+    }
+
+    /// Where each hit (first char, char count) lies on page `index`: rectangles as fractions of
+    /// the page as shown (0..1 from its top left), one or more per hit (a hit across lines).
+    pub fn hit_rects(&mut self, api: &Api, index: u32, hits: &[(u32, u32)]) -> Vec<Vec<[f32; 4]>> {
+        let (w, h) = self.pages[index as usize];
+        let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
+        self.with_page(api, index, |p| unsafe {
+            let tp = (api.text_load)(p);
+            if tp.is_null() {
+                return vec![vec![]; hits.len()];
+            }
+            let to = |x: f64, y: f64| {
+                let (mut dx, mut dy) = (0, 0);
+                (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
+                (dx as f32 / sx as f32, dy as f32 / sy as f32)
+            };
+            let out = hits
+                .iter()
+                .map(|&(start, len)| {
+                    let n = (api.text_count_rects)(tp, start as i32, len as i32).max(0);
+                    (0..n)
+                        .filter_map(|i| {
+                            let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
+                            if (api.text_rect)(tp, i, &mut l, &mut t, &mut r, &mut b) == 0 {
+                                return None;
+                            }
+                            let (x0, y0) = to(l, t);
+                            let (x1, y1) = to(r, b);
+                            Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+                        })
+                        .collect()
+                })
+                .collect();
+            (api.text_close)(tp);
+            out
+        })
+        .unwrap_or_else(|| vec![vec![]; hits.len()])
+    }
+
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
     pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32) -> bool {
         let Some(page) = self.page(api, index as i32) else { return false };
@@ -309,6 +410,29 @@ pub enum Msg {
     OpenFailed { doc: u64, path: PathBuf, error: OpenError },
     Tile { key: TileKey, image: Arc<RenderImage>, bytes: usize },
     Printed { result: Result<usize, String> },
+    /// Matches of search `id` on one page.
+    Found { id: u64, page: u32, hits: Vec<(u32, u32)> },
+    /// How many pages search `id` has gone through (of `total`).
+    Searched { id: u64, done: usize, total: usize },
+    /// Where the hits of search `id` lie on `page` (see Document::hit_rects).
+    HitRects { id: u64, page: u32, rects: Vec<Vec<[f32; 4]>> },
+}
+
+/// A search over the open document: the folded query, and the pages in the order to go through
+/// (from the one on screen, round to the one before it).
+pub struct SearchJob {
+    pub id: u64,
+    pub doc: u64,
+    pub query: Vec<char>,
+    pub order: Vec<u32>,
+    pub next: usize,
+}
+
+pub struct RectsJob {
+    pub id: u64,
+    pub doc: u64,
+    pub page: u32,
+    pub hits: Vec<(u32, u32)>,
 }
 
 pub struct PrintJob {
@@ -323,6 +447,9 @@ struct State {
     open: Option<(u64, PathBuf)>,
     wanted: Vec<TileReq>,
     print: Option<PrintJob>,
+    search: Option<SearchJob>,
+    search_id: u64,
+    rects: Vec<RectsJob>,
     quit: bool,
 }
 
@@ -366,6 +493,24 @@ impl Worker {
     pub fn print(&self, job: PrintJob) {
         self.with(|s| s.print = Some(job));
     }
+
+    /// Starts search `job` (replacing any other); `None` just stops searching.
+    pub fn search(&self, id: u64, job: Option<SearchJob>) {
+        self.with(|s| {
+            s.search_id = id;
+            s.search = job;
+            s.rects.clear();
+        });
+    }
+
+    /// Asks where the hits on a page lie.
+    pub fn rects(&self, job: RectsJob) {
+        self.with(|s| {
+            if !s.rects.iter().any(|r| r.id == job.id && r.page == job.page) {
+                s.rects.push(job)
+            }
+        });
+    }
 }
 
 impl Drop for Worker {
@@ -377,6 +522,8 @@ impl Drop for Worker {
 enum Task {
     Open(u64, PathBuf),
     Tile(TileReq),
+    Rects(RectsJob),
+    Search(SearchJob),
     Print(PrintJob),
 }
 
@@ -402,6 +549,12 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
                 if !s.wanted.is_empty() {
                     break Task::Tile(s.wanted.remove(0));
+                }
+                if !s.rects.is_empty() {
+                    break Task::Rects(s.rects.remove(0));
+                }
+                if let Some(job) = s.search.take() {
+                    break Task::Search(job);
                 }
                 if let Some(job) = s.print.take() {
                     break Task::Print(job);
@@ -454,6 +607,41 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
                 }
             }
+            Task::Rects(job) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if job.doc != *id || job.page as usize >= d.pages.len() {
+                    continue;
+                }
+                let rects = d.hit_rects(api, job.page, &job.hits);
+                let _ = tx.send(Msg::HitRects { id: job.id, page: job.page, rects });
+            }
+            Task::Search(mut job) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if job.doc != *id {
+                    continue;
+                }
+                // a slice of pages at a time (~10 ms), so tiles and new wishes never wait long
+                let started = Instant::now();
+                while job.next < job.order.len() && started.elapsed() < Duration::from_millis(10) {
+                    let page = job.order[job.next];
+                    job.next += 1;
+                    if page as usize >= d.pages.len() {
+                        continue;
+                    }
+                    let hits = crate::search::find_all(d.text(api, page), &job.query);
+                    if !hits.is_empty() {
+                        let _ = tx.send(Msg::Found { id: job.id, page, hits });
+                    }
+                }
+                let _ = tx.send(Msg::Searched { id: job.id, done: job.next, total: job.order.len() });
+                if job.next < job.order.len() {
+                    let (m, _) = &*shared;
+                    let mut s = m.lock().unwrap();
+                    if s.search_id == job.id && s.search.is_none() {
+                        s.search = Some(job);
+                    }
+                }
+            }
             Task::Print(job) => {
                 let result = match (&api, doc.as_mut()) {
                     (Ok(api), Some((id, d))) if *id == job.doc => crate::print::print_pages(api, d, &job, || {
@@ -501,6 +689,50 @@ pub(crate) mod tests {
         out
     }
 
+    /// A one-page PDF (200 × 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
+    fn text_pdf() -> Vec<u8> {
+        let content = "BT /F1 12 Tf 20 50 Td (Hello Skyleaf, hello) Tj ET";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![];
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    #[test]
+    fn finds_text_and_where_it_is() {
+        let _one = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).expect("pdfium");
+        let path = std::env::temp_dir().join(format!("skyleaf-text-test-{}.pdf", std::process::id()));
+        std::fs::write(&path, text_pdf()).unwrap();
+        let mut doc = Document::open(&api, &path).expect("open");
+        let hits = crate::search::find_all(doc.text(&api, 0), &crate::search::fold_query("HELLO"));
+        assert_eq!(hits.len(), 2);
+        let rects = doc.hit_rects(&api, 0, &hits);
+        let r = rects[0][0];
+        // the first "Hello" starts 20 pt from the left of a 200 pt page, its baseline 50 pt up
+        assert!((r[0] - 0.10).abs() < 0.02, "{r:?}");
+        assert!(r[1] > 0.30 && r[3] < 0.55 && r[3] > r[1], "{r:?}");
+        assert!(rects[1][0][0] > r[2], "the second hello is further right");
+        doc.close(&api);
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn dll_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")
     }
@@ -533,5 +765,31 @@ pub(crate) mod tests {
         std::fs::write(&path, b"not a pdf at all").unwrap();
         assert_eq!(Document::open(&api, &path).err(), Some(OpenError::NotPdf));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// `SKYLEAF_BENCH_PDF=file.pdf cargo test --release index_speed -- --ignored --nocapture`:
+    /// how long reading every page's text for search takes, and a search over all of it.
+    #[test]
+    #[ignore]
+    fn index_speed() {
+        let Some(path) = std::env::var_os("SKYLEAF_BENCH_PDF") else { return };
+        let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let mut doc = Document::open(&api, std::path::Path::new(&path)).unwrap();
+        let n = doc.pages.len() as u32;
+        let t = Instant::now();
+        let chars: usize = (0..n).map(|p| doc.text(&api, p).len()).sum();
+        let index = t.elapsed();
+        let q = crate::search::fold_query("skyleaf page");
+        let t = Instant::now();
+        let hits: usize = (0..n).map(|p| crate::search::find_all(doc.text(&api, p), &q).len()).sum();
+        let search = t.elapsed();
+        println!("{n} pages, {chars} chars: text read in {index:?}; a search over all of it in {search:?} ({hits} hits)");
+        doc.close(&api);
     }
 }

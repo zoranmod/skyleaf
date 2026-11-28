@@ -30,6 +30,11 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
 - **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
   bottom (a click on the percentage = actual size). Ctrl+0 fit width (the default), Ctrl+1 actual
   size, Ctrl+2 fit page.
+- **Find:** the magnifier or Ctrl+F. Results come as you type, all of them highlighted, the current
+  one in orange; Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes. Case, accents and
+  line breaks don't matter ("sta" finds "Šta", "fast reader" finds it across a line break). The
+  text is read once in the background (about 1 ms a page), after that each search over the whole
+  document takes about a millisecond.
 - **Print:** the printer button or Ctrl+P (Windows' print dialog; pages are drawn straight to the
   printer at its resolution, landscape pages turned to fit, oversized pages shrunk).
 - **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the

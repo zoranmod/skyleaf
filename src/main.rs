@@ -1,13 +1,15 @@
-//! Skyleaf: a small, fast PDF reader for Windows (GPUI + PDFium).
+﻿//! Skyleaf: a small, fast PDF reader for Windows (GPUI + PDFium).
 #![windows_subsystem = "windows"]
 
 mod app;
 mod backdrop;
 mod dialog;
 mod icons;
+mod input;
 mod layout;
 mod pdf;
 mod print;
+mod search;
 mod settings;
 mod theme;
 mod trace;

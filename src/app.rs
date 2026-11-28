@@ -2,7 +2,8 @@
 //! draws pages and their tiles at the screen's exact pixels), the floating size bar and a thin
 //! scroll bar. All state lives here; PDF work happens on the PDF thread (pdf.rs).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,44 +18,108 @@ use gpui::{
 };
 
 use crate::layout::{self, Anchor, Layout};
-use crate::pdf::{DocInfo, Msg, OpenError, PrintJob, TileKey, TileReq, Worker};
+use crate::input::{self, TextInput};
+use crate::pdf::{DocInfo, Msg, OpenError, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
 use crate::settings::Settings;
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
-use crate::{backdrop, dialog, icons, print, trace};
+use crate::{backdrop, dialog, icons, print, search, trace};
 
 actions!(
     skyleaf,
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
-        LineRight, Top, Bottom, CycleTheme, CloseWindow
+        LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
+    // "Reader": anywhere in the window. "Doc": only while the document has the keyboard, so
+    // typing in the search box (Space, arrows, Home, End) edits the text instead of scrolling.
+    let (r, d) = (Some("Reader"), Some("Doc"));
     cx.bind_keys([
-        KeyBinding::new("ctrl-o", Open, None),
-        KeyBinding::new("ctrl-p", Print, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ZoomReset, None),
-        KeyBinding::new("ctrl-1", ActualSize, None),
-        KeyBinding::new("ctrl-2", FitPage, None),
-        KeyBinding::new("pagedown", PageDown, None),
-        KeyBinding::new("space", PageDown, None),
-        KeyBinding::new("pageup", PageUp, None),
-        KeyBinding::new("shift-space", PageUp, None),
-        KeyBinding::new("down", LineDown, None),
-        KeyBinding::new("up", LineUp, None),
-        KeyBinding::new("left", LineLeft, None),
-        KeyBinding::new("right", LineRight, None),
-        KeyBinding::new("home", Top, None),
-        KeyBinding::new("ctrl-home", Top, None),
-        KeyBinding::new("end", Bottom, None),
-        KeyBinding::new("ctrl-end", Bottom, None),
-        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-o", Open, r),
+        KeyBinding::new("ctrl-p", Print, r),
+        KeyBinding::new("ctrl-f", Find, r),
+        KeyBinding::new("f3", FindNext, r),
+        KeyBinding::new("shift-f3", FindPrev, r),
+        KeyBinding::new("escape", CloseFind, r),
+        KeyBinding::new("enter", FindNext, Some(input::CONTEXT)),
+        KeyBinding::new("shift-enter", FindPrev, Some(input::CONTEXT)),
+        KeyBinding::new("ctrl-=", ZoomIn, r),
+        KeyBinding::new("ctrl-+", ZoomIn, r),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, r),
+        KeyBinding::new("ctrl--", ZoomOut, r),
+        KeyBinding::new("ctrl-0", ZoomReset, r),
+        KeyBinding::new("ctrl-1", ActualSize, r),
+        KeyBinding::new("ctrl-2", FitPage, r),
+        KeyBinding::new("ctrl-w", CloseWindow, r),
+        KeyBinding::new("pagedown", PageDown, d),
+        KeyBinding::new("space", PageDown, d),
+        KeyBinding::new("pageup", PageUp, d),
+        KeyBinding::new("shift-space", PageUp, d),
+        KeyBinding::new("down", LineDown, d),
+        KeyBinding::new("up", LineUp, d),
+        KeyBinding::new("left", LineLeft, d),
+        KeyBinding::new("right", LineRight, d),
+        KeyBinding::new("home", Top, d),
+        KeyBinding::new("ctrl-home", Top, d),
+        KeyBinding::new("end", Bottom, d),
+        KeyBinding::new("ctrl-end", Bottom, d),
+        KeyBinding::new("enter", FindNext, d),
+        KeyBinding::new("shift-enter", FindPrev, d),
     ]);
+    input::bind_keys(cx);
+}
+
+/// Text search: the query, the hits found so far (page → (first char, char count)), which one
+/// is current, and where the hits on the pages shown lie.
+#[derive(Default)]
+struct Finder {
+    open: bool,
+    query: String,
+    id: u64,
+    hits: BTreeMap<u32, Vec<(u32, u32)>>,
+    total: usize,
+    progress: (usize, usize),
+    current: Option<(u32, usize)>,
+    rects: HashMap<u32, Vec<Vec<[f32; 4]>>>,
+    asked: HashSet<u32>,
+    reveal: bool,
+}
+
+impl Finder {
+    fn searching(&self) -> bool {
+        self.progress.0 < self.progress.1
+    }
+
+    /// 1-based position of the current hit among all hits found.
+    fn ordinal(&self) -> usize {
+        match self.current {
+            Some((p, i)) => self.hits.range(..p).map(|(_, v)| v.len()).sum::<usize>() + i + 1,
+            None => 0,
+        }
+    }
+
+    fn step(&mut self, dir: i32) {
+        let Some((p, i)) = self.current.or_else(|| self.hits.keys().next().map(|&p| (p, 0))) else { return };
+        let here = self.hits.get(&p).map(|v| v.len()).unwrap_or(0);
+        self.current = if dir > 0 {
+            if i + 1 < here {
+                Some((p, i + 1))
+            } else {
+                self.hits
+                    .range((Bound::Excluded(p), Bound::Unbounded))
+                    .next()
+                    .or_else(|| self.hits.iter().next())
+                    .map(|(&q, _)| (q, 0))
+            }
+        } else if i > 0 {
+            Some((p, i - 1))
+        } else {
+            self.hits.range(..p).next_back().or_else(|| self.hits.iter().next_back()).map(|(&q, v)| (q, v.len() - 1))
+        };
+        self.reveal = true;
+    }
 }
 
 /// The title bar: compact, as Windows 11 draws its own (a multiple of 4, so that it is a whole
@@ -107,6 +172,8 @@ struct PaintPage {
     h: i32,
     under: Vec<PaintTile>,
     tiles: Vec<PaintTile>,
+    /// Search hits on this page: x, y, w, h (device pixels, view-relative) and whether current.
+    marks: Vec<(f32, f32, f32, f32, bool)>,
 }
 
 /// The scroll bar's geometry in logical pixels (top of thumb, thumb height, track height).
@@ -150,6 +217,9 @@ pub struct Reader {
     printing: bool,
     asking: bool,
     first_page_shown: bool,
+    find: Finder,
+    find_input: Entity<TextInput>,
+    find_theme: Option<theme::Kind>,
 }
 
 impl Reader {
@@ -201,6 +271,16 @@ impl Reader {
             true
         });
 
+        let find_input = cx.new(|cx| TextInput::new("Find in document", cx));
+        cx.subscribe(&find_input, |this, input, _: &input::Changed, cx| {
+            let q = input.read(cx).content.to_string();
+            if q != this.find.query {
+                this.find.query = q;
+                this.restart_search(cx);
+            }
+        })
+        .detach();
+
         let opening = path.clone();
         Reader {
             focus,
@@ -235,6 +315,9 @@ impl Reader {
             printing: false,
             asking: false,
             first_page_shown: false,
+            find: Finder::default(),
+            find_input,
+            find_theme: None,
         }
     }
 
@@ -283,6 +366,7 @@ impl Reader {
                 self.wanted.clear();
                 self.title_dirty = true;
                 self.first_page_shown = false;
+                self.restart_search(cx);
             }
             Msg::OpenFailed { doc, path, error } if doc == self.doc_id => {
                 self.doc = None;
@@ -307,6 +391,18 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
+            Msg::Found { id, page, hits } if id == self.find.id => {
+                self.find.total += hits.len();
+                self.find.hits.insert(page, hits);
+                if self.find.current.is_none() {
+                    self.find.current = Some((page, 0));
+                    self.find.reveal = true;
+                }
+            }
+            Msg::Searched { id, done, total } if id == self.find.id => self.find.progress = (done, total),
+            Msg::HitRects { id, page, rects } if id == self.find.id => {
+                self.find.rects.insert(page, rects);
+            }
             Msg::Printed { result } => {
                 self.printing = false;
                 let text = match result {
@@ -318,6 +414,167 @@ impl Reader {
             }
             _ => {}
         }
+    }
+
+    // ---- search ----------------------------------------------------------------------------
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find_input.update(cx, |i, cx| i.select_all_text(cx));
+        let handle = gpui::Focusable::focus_handle(self.find_input.read(cx), cx);
+        window.focus(&handle);
+        if !self.find.query.is_empty() && self.find.hits.is_empty() {
+            self.restart_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        self.find.open = false;
+        self.find.id += 1;
+        self.worker.search(self.find.id, None);
+        let query = std::mem::take(&mut self.find.query);
+        self.find = Finder { id: self.find.id, query, ..Finder::default() };
+        self.find.hits.clear();
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// Starts the search again for the current query (it changed, or another document opened),
+    /// from the page on screen on.
+    fn restart_search(&mut self, cx: &mut Context<Self>) {
+        let id = self.find.id + 1;
+        let query = std::mem::take(&mut self.find.query);
+        let open = self.find.open;
+        self.find = Finder { id, query, open, ..Finder::default() };
+        let folded = search::fold_query(&self.find.query);
+        match &self.doc {
+            Some(doc) if open && !folded.is_empty() => {
+                let n = doc.pages.len() as u32;
+                let start = (self.current_page() as u32).min(n.saturating_sub(1));
+                let order: Vec<u32> = (start..n).chain(0..start).collect();
+                self.find.progress = (0, order.len());
+                self.worker.search(id, Some(SearchJob { id, doc: self.doc_id, query: folded, order, next: 0 }));
+            }
+            _ => self.worker.search(id, None),
+        }
+        cx.notify();
+    }
+
+    fn find_step(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.open {
+            self.open_find(window, cx);
+            return;
+        }
+        self.find.step(dir);
+        cx.notify();
+    }
+
+    /// Asks for the hit rectangles of `pages` that have hits, and brings the current hit into
+    /// view when it changed. Called while preparing a frame.
+    fn find_frame(&mut self, l: &Layout, visible: std::ops::Range<usize>, window: &mut Window) {
+        if self.find.hits.is_empty() {
+            return;
+        }
+        let mut ask: Vec<u32> = visible.map(|p| p as u32).filter(|p| self.find.hits.contains_key(p)).collect();
+        if let Some((p, _)) = self.find.current {
+            ask.push(p);
+        }
+        for p in ask {
+            if !self.find.rects.contains_key(&p) && self.find.asked.insert(p) {
+                let hits = self.find.hits[&p].clone();
+                self.worker.rects(RectsJob { id: self.find.id, doc: self.doc_id, page: p, hits });
+            }
+        }
+        let Some((p, i)) = self.find.current.filter(|_| self.find.reveal) else { return };
+        let Some(page) = l.pages.get(p as usize).copied() else { return };
+        let (vw, vh) = self.view_dev();
+        let margin = (48.0 * self.scale) as f64;
+        let bottom = (layout::BOTTOM * self.scale) as f64;
+        let base = self.target.unwrap_or(self.scroll);
+        let to = match self.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
+            Some(rs) => {
+                let x0 = rs.iter().map(|r| r[0]).fold(1.0f32, f32::min) as f64 * page.w as f64 + page.x as f64;
+                let x1 = rs.iter().map(|r| r[2]).fold(0.0f32, f32::max) as f64 * page.w as f64 + page.x as f64;
+                let y0 = rs.iter().map(|r| r[1]).fold(1.0f32, f32::min) as f64 * page.h as f64 + page.y as f64;
+                let y1 = rs.iter().map(|r| r[3]).fold(0.0f32, f32::max) as f64 * page.h as f64 + page.y as f64;
+                self.find.reveal = false;
+                let y_ok = y0 >= base.1 + margin && y1 <= base.1 + vh - bottom;
+                let x_ok = x0 >= base.0 + margin / 2.0 && x1 <= base.0 + vw - margin / 2.0;
+                if y_ok && x_ok {
+                    return;
+                }
+                let y = if y_ok { base.1 } else { y0 - vh * 0.3 };
+                let x = if x_ok { base.0 } else { x0 - vw * 0.3 };
+                (x, y)
+            }
+            // not measured yet: go to its page now; the exact spot follows when it's known
+            None => {
+                let top = page.y as f64;
+                if top + page.h as f64 > base.1 && top < base.1 + vh {
+                    return;
+                }
+                (base.0, top - (layout::TOP * self.scale) as f64)
+            }
+        };
+        self.target = Some(self.clamp(to));
+        window.request_animation_frame();
+    }
+
+    fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &self.find;
+        let (count, count_color) = if f.query.trim().is_empty() {
+            (String::new(), t.text3)
+        } else if f.total == 0 {
+            (if f.searching() { "…".into() } else { "No results".into() }, if f.searching() { t.text3 } else { t.err })
+        } else {
+            (format!("{} / {}{}", f.ordinal(), f.total, if f.searching() { "+" } else { "" }), t.text2)
+        };
+        let has = f.total > 0;
+        div()
+            .id("findbar")
+            .occlude()
+            .absolute()
+            .top(px(TITLE_H + 8.0))
+            .right(px(24.0))
+            .w(px(360.0))
+            .h(px(36.0))
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .pl(px(10.0))
+            .pr(px(4.0))
+            .rounded(px(10.0))
+            .bg(t.pill)
+            .border_1()
+            .border_color(t.stroke2)
+            .shadow(vec![
+                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+            ])
+            .child(icon("search", 16.0, t.text3))
+            .child(
+                div()
+                    .ml(px(6.0))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(t.text)
+                    .child(self.find_input.clone()),
+            )
+            .child(div().px(px(6.0)).flex_none().font_family(NUM_FONT).text_size(px(12.0)).text_color(count_color).child(count))
+            .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).flex_none().bg(t.stroke2))
+            .child(self.ghost("find-prev", t, 28.0, 28.0, has, false, "Previous (Shift+Enter)".into(),
+                |c| icon("up", 16.0, c).into_any_element(), cx, |this, w, cx| this.find_step(-1, w, cx)))
+            .child(self.ghost("find-next", t, 28.0, 28.0, has, false, "Next (Enter)".into(),
+                |c| icon("down", 16.0, c).into_any_element(), cx, |this, w, cx| this.find_step(1, w, cx)))
+            .child(self.ghost("find-close", t, 28.0, 28.0, true, false, "Close (Esc)".into(),
+                |c| icon("close", 16.0, c).into_any_element(), cx, |this, w, cx| this.close_find(w, cx)))
     }
 
     fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
@@ -638,6 +895,7 @@ impl Reader {
         let (sx, sy) = (self.scroll.0.floor() as i32, self.scroll.1.floor() as i32);
         let (vwi, vhi) = (vw as i32, vh as i32);
         let visible = l.visible(sy, sy + vhi);
+        self.find_frame(&l, visible.clone(), window);
         let ahead = vhi / 2;
         let near = l.visible(sy - ahead, sy + vhi + ahead);
         let (cx_, cy_) = (sx + vwi / 2, sy + vhi / 2);
@@ -733,7 +991,23 @@ impl Reader {
                     }
                 }
             }
-            pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles });
+            let mut marks = vec![];
+            if let Some(rects) = self.find.rects.get(&(i as u32)) {
+                for (n, hit) in rects.iter().enumerate() {
+                    let current = self.find.current == Some((i as u32, n));
+                    for r in hit {
+                        let pad = 1.5 * scale;
+                        marks.push((
+                            (p.x - sx) as f32 + r[0] * p.w as f32 - pad,
+                            (p.y - sy) as f32 + r[1] * p.h as f32 - pad,
+                            (r[2] - r[0]) * p.w as f32 + 2.0 * pad,
+                            (r[3] - r[1]) * p.h as f32 + 2.0 * pad,
+                            current,
+                        ));
+                    }
+                }
+            }
+            pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles, marks });
         }
 
         want.sort_by_key(|(p, _)| *p);
@@ -991,6 +1265,10 @@ impl Reader {
                     .flex_none()
                     .items_center()
                     .gap(px(2.0))
+                    .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.find.open, "Find (Ctrl+F)".into(),
+                        |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
+                            if this.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
+                        }))
                     .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
                         |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
                     .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing, false, "Print (Ctrl+P)".into(),
@@ -1120,6 +1398,14 @@ impl Render for Reader {
             };
             window.set_window_title(&title);
         }
+        if self.find_theme != Some(t.kind) {
+            self.find_theme = Some(t.kind);
+            let colors = [t.text, t.text3, t.accent_fg, with_alpha(t.btn, 0.32)];
+            self.find_input.update(cx, |i, cx| {
+                i.colors = colors;
+                cx.notify();
+            });
+        }
         let vp = window.viewport_size();
         self.scale = window.scale_factor();
         self.view = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
@@ -1154,6 +1440,15 @@ impl Render for Reader {
                         for tl in p.under.iter().chain(p.tiles.iter()) {
                             let _ = window.paint_image(r(tl.x, tl.y, tl.w, tl.h), Corners::default(), tl.image.clone(), 0, false);
                         }
+                        for &(x, y, w, h, current) in &p.marks {
+                            let b = r(x, y, w, h);
+                            let q = if current {
+                                gpui::fill(b, gpui::rgba(0xff8a0070)).border_widths(px(1.5)).border_color(gpui::rgba(0xe25c00ff))
+                            } else {
+                                gpui::fill(b, gpui::rgba(0xffc40052))
+                            };
+                            window.paint_quad(q.corner_radii(px(2.5)));
+                        }
                         if page_edge.a > 0.0 {
                             window.paint_quad(gpui::outline(rect, page_edge, gpui::BorderStyle::Solid));
                         }
@@ -1171,6 +1466,7 @@ impl Render for Reader {
         div()
             .id("root")
             .key_context("Reader")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1196,6 +1492,10 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, w, _| { this.save_window(w); w.remove_window() }))
+            .on_action(cx.listener(|this, _: &Find, w, cx| if this.doc.is_some() { this.open_find(w, cx) }))
+            .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.doc.is_some() { this.find_step(1, w, cx) }))
+            .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.doc.is_some() { this.find_step(-1, w, cx) }))
+            .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.close_find(w, cx)))
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| { if this.drag.take().is_some() { cx.notify() } }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -1211,6 +1511,7 @@ impl Render for Reader {
                     // (focus lives here, not on the root: a focusable root would claim every
                     // click, title bar included, and Windows could no longer move or maximize)
                     .track_focus(&self.focus)
+                    .key_context("Doc")
                     .relative()
                     .flex_1()
                     .w_full()
@@ -1272,6 +1573,7 @@ impl Render for Reader {
                         )
                     }),
             )
+            .when(self.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
     }
 }
 
