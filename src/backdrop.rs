@@ -69,8 +69,11 @@ pub fn apply(window: &Window, dark: bool, glass: bool) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mode as *const _ as _, 4);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+        // The material reaches in from the bottom edge, further than any window is tall, and not
+        // from the top: with the whole window as "frame" (-1 all round) Windows also paints its
+        // own minimize / maximize / close glyphs into a maximized window, beside Skyleaf's.
         let m = if glass {
-            MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 }
+            MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0x7FFF }
         } else {
             MARGINS::default()
         };
