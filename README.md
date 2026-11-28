@@ -1,0 +1,55 @@
+# Skyleaf
+
+A small, fast PDF reader for Windows 11 — for reading and printing, nothing else. Rust + GPUI
+(Zed's GPU UI framework) for the window, PDFium (Chrome's PDF engine) for the pages. Same design
+family as Skyfold: Light, Dark and OLED themes, Windows' acrylic material, thin line icons.
+
+## Use
+
+- **Open:** the folder button or Ctrl+O, drop a PDF on the window, or "Open with → Skyleaf"
+  (any PDF path on the command line: `skyleaf.exe file.pdf`).
+- **Move around:** mouse wheel or touchpad, drag the page with the mouse, the scroll bar on the
+  right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End.
+- **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
+  bottom (a click on the percentage = actual size). Ctrl+0 fit width (the default), Ctrl+1 actual
+  size, Ctrl+2 fit page.
+- **Print:** the printer button or Ctrl+P (Windows' print dialog; pages are drawn straight to the
+  printer at its resolution, landscape pages turned to fit, oversized pages shrunk).
+- **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the
+  window size, in `%APPDATA%\Skyleaf\settings.txt`.
+
+## Build and run
+
+Needs Rust (MSVC toolchain), Visual Studio 2022 Build Tools and the Windows 10/11 SDK.
+
+```powershell
+cargo build --release
+.\target\release\skyleaf.exe some.pdf
+```
+
+The build copies `vendor\pdfium\pdfium.dll` next to the exe; the two files are the whole app.
+`pdfium.dll` is not in git (7.8 MB): get `pdfium-win-x64.tgz` from
+[bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) (chromium/8179,
+the build without V8/XFA) and put `bin\pdfium.dll` into `vendor\pdfium\`.
+
+Tests: `cargo test` (layout and tile maths, settings, print placement, and real PDFium rendering of
+a generated PDF into a bitmap and into a GDI device context).
+
+Start-up measurements: `.\tools\bench.ps1 -Pdf file.pdf -Exe target\release\skyleaf.exe`
+(test PDFs: `python tools\make_test_pdf.py target\testpdf`). The app icon is drawn by
+`cargo run --example make_icon`.
+
+## How it is fast
+
+- PDFium loads and the file is parsed on the PDF thread while GPUI is still creating the window.
+  Files are read lazily (only what is shown), not loaded whole.
+- Pages are cut into tiles of at most 1024 × 1024 device pixels, rendered at exactly the screen's
+  pixels for the current zoom and DPI and shown 1:1 — sharp at every zoom, and 800 % renders only
+  what is on screen. While new tiles come, the previous size is shown stretched instead of blank.
+- `vendor/gpui` is GPUI 0.2.2 with one fix: it created its Direct3D device twice at start-up
+  (~90 ms each on this PC's NVIDIA driver). See `vendor/gpui/SKYLEAF-PATCH.md`.
+
+## Licences
+
+Skyleaf: Apache-2.0. GPUI: Apache-2.0. PDFium and its parts: BSD-3-Clause / Apache-2.0 and
+others, see `vendor/pdfium/LICENSE` and `vendor/pdfium/licenses/`.

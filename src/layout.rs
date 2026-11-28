@@ -1,0 +1,258 @@
+//! Where the pages go, in whole device pixels (so every page and tile sits exactly on the screen's
+//! pixel grid and is shown 1:1, never stretched), how big they are at a zoom, and how they are cut
+//! into tiles. Pure maths, no GPUI: tested below.
+
+use std::ops::Range;
+
+/// Logical pixels per PDF point at 100 % (a point is 1/72 inch, a logical pixel 1/96 inch).
+pub const PT_TO_PX: f32 = 96.0 / 72.0;
+/// Space between pages, beside the widest page, above the first and below the last (room for the
+/// floating size bar), in logical pixels.
+pub const GAP: f32 = 12.0;
+pub const SIDE: f32 = 24.0;
+pub const TOP: f32 = 12.0;
+pub const BOTTOM: f32 = 72.0;
+/// Largest tile side in device pixels.
+pub const TILE: i32 = 1024;
+
+pub const MIN_ZOOM: f32 = 0.1;
+pub const MAX_ZOOM: f32 = 8.0;
+/// What − and + step through (as Edge and Acrobat do).
+pub const STEPS: [f32; 19] = [
+    0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub pages: Vec<PageBox>,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn page_px(pt: (f32, f32), zoom: f32, scale: f32) -> (i32, i32) {
+    let k = zoom * PT_TO_PX * scale;
+    (((pt.0 * k).round() as i32).max(1), ((pt.1 * k).round() as i32).max(1))
+}
+
+fn dev(v: f32, scale: f32) -> i32 {
+    (v * scale).round() as i32
+}
+
+/// Pages one under another, each centred; `view_w` is the viewport's width in device pixels.
+pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout {
+    let (gap, side, top, bottom) = (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale));
+    let sizes: Vec<(i32, i32)> = pts.iter().map(|&p| page_px(p, zoom, scale)).collect();
+    let widest = sizes.iter().map(|s| s.0).max().unwrap_or(0);
+    let width = (widest + 2 * side).max(view_w);
+    let mut y = top;
+    let mut pages = Vec::with_capacity(sizes.len());
+    for (w, h) in sizes {
+        pages.push(PageBox { x: (width - w) / 2, y, w, h });
+        y += h + gap;
+    }
+    let height = if pages.is_empty() { 0 } else { y - gap + bottom };
+    Layout { pages, width, height }
+}
+
+/// The zoom at which the widest page fills the viewport's width (logical pixels).
+pub fn fit_width(pts: &[(f32, f32)], view_w: f32) -> f32 {
+    let widest = pts.iter().map(|p| p.0).fold(1.0, f32::max);
+    ((view_w - 2.0 * SIDE) / (widest * PT_TO_PX)).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// The zoom at which one whole page fits in the viewport.
+pub fn fit_page(pt: (f32, f32), view_w: f32, view_h: f32) -> f32 {
+    let by_w = (view_w - 2.0 * SIDE) / (pt.0 * PT_TO_PX);
+    let by_h = (view_h - TOP - BOTTOM) / (pt.1 * PT_TO_PX);
+    by_w.min(by_h).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// The next step up (`dir` > 0) or down from `zoom`.
+pub fn step(zoom: f32, dir: i32) -> f32 {
+    let eps = 0.004;
+    if dir > 0 {
+        STEPS.iter().copied().find(|&s| s > zoom + eps).unwrap_or(MAX_ZOOM)
+    } else {
+        STEPS.iter().rev().copied().find(|&s| s < zoom - eps).unwrap_or(MIN_ZOOM)
+    }
+}
+
+impl Layout {
+    /// The page at height `y` (or the one just above it, in a gap).
+    pub fn page_at(&self, y: i32) -> usize {
+        match self.pages.binary_search_by(|p| p.y.cmp(&y)) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// Pages that reach into the band y0..y1.
+    pub fn visible(&self, y0: i32, y1: i32) -> Range<usize> {
+        if self.pages.is_empty() {
+            return 0..0;
+        }
+        let first = self.page_at(y0);
+        let first = if self.pages[first].y + self.pages[first].h <= y0 { first + 1 } else { first };
+        let mut last = self.page_at(y1);
+        if self.pages[last].y >= y1 && last > 0 {
+            last -= 1;
+        }
+        first.min(self.pages.len())..(last + 1).max(first).min(self.pages.len())
+    }
+
+    pub fn max_scroll(&self, view_w: i32, view_h: i32) -> (f64, f64) {
+        ((self.width - view_w).max(0) as f64, (self.height - view_h).max(0) as f64)
+    }
+}
+
+/// How a page of `w` × `h` device pixels is cut: as few tiles as possible, all the same size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    pub nx: i32,
+    pub ny: i32,
+    pub tw: i32,
+    pub th: i32,
+}
+
+pub fn grid(w: i32, h: i32) -> Grid {
+    let nx = (w + TILE - 1) / TILE;
+    let ny = (h + TILE - 1) / TILE;
+    Grid { nx, ny, tw: (w + nx - 1) / nx, th: (h + ny - 1) / ny }
+}
+
+impl Grid {
+    /// Tile (tx, ty) of a page w × h: x, y, width, height (the last row and column may be smaller).
+    pub fn rect(&self, w: i32, h: i32, tx: i32, ty: i32) -> (i32, i32, i32, i32) {
+        let (x, y) = (tx * self.tw, ty * self.th);
+        (x, y, self.tw.min(w - x), self.th.min(h - y))
+    }
+}
+
+/// A point of the document that should stay where it is on screen while the layout changes (the
+/// spot under the pointer when zooming, the top of the view when the window is resized).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub page: usize,
+    pub fx: f64,
+    pub fy: f64,
+    pub view_x: f64,
+    pub view_y: f64,
+}
+
+impl Anchor {
+    pub fn at(layout: &Layout, scroll: (f64, f64), view_x: f64, view_y: f64) -> Option<Anchor> {
+        if layout.pages.is_empty() {
+            return None;
+        }
+        let (x, y) = (scroll.0 + view_x, scroll.1 + view_y);
+        let page = layout.page_at(y.floor() as i32);
+        let p = layout.pages[page];
+        Some(Anchor { page, fx: (x - p.x as f64) / p.w as f64, fy: (y - p.y as f64) / p.h as f64, view_x, view_y })
+    }
+
+    /// The scroll position that puts the anchor back under its spot in `layout`.
+    pub fn scroll_in(&self, layout: &Layout) -> (f64, f64) {
+        let p = layout.pages[self.page.min(layout.pages.len() - 1)];
+        (p.x as f64 + self.fx * p.w as f64 - self.view_x, p.y as f64 + self.fy * p.h as f64 - self.view_y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A4: (f32, f32) = (595.0, 842.0);
+
+    #[test]
+    fn a4_at_100_percent_is_its_real_size() {
+        assert_eq!(page_px(A4, 1.0, 1.0), (793, 1123));
+        assert_eq!(page_px(A4, 1.0, 1.5), (1190, 1684));
+        assert_eq!(page_px(A4, 0.0001, 1.0), (1, 1));
+    }
+
+    #[test]
+    fn pages_stack_centred_on_whole_pixels() {
+        let l = layout(&[A4, (842.0, 595.0), A4], 1.0, 1.25, 800);
+        let wide = page_px((842.0, 595.0), 1.0, 1.25).0;
+        assert_eq!(l.width, wide + 2 * 30);
+        assert_eq!(l.pages[0].y, 15);
+        assert_eq!(l.pages[1].y, l.pages[0].y + l.pages[0].h + 15);
+        assert_eq!(l.pages[1].x, 30);
+        assert_eq!(l.pages[0].x, (l.width - l.pages[0].w) / 2);
+        assert_eq!(l.height, l.pages[2].y + l.pages[2].h + 90);
+        // a wide viewport centres them in it
+        let l = layout(&[A4], 0.5, 1.0, 2000);
+        assert_eq!(l.width, 2000);
+        assert_eq!(l.pages[0].x, (2000 - 397) / 2);
+    }
+
+    #[test]
+    fn fits() {
+        let z = fit_width(&[A4], 1000.0);
+        assert!((page_px(A4, z, 1.0).0 - (1000 - 48)).abs() <= 1);
+        let z = fit_page(A4, 1000.0, 800.0);
+        assert!(page_px(A4, z, 1.0).1 <= 800 - 84);
+        assert_eq!(fit_width(&[A4], 0.0), MIN_ZOOM);
+    }
+
+    #[test]
+    fn steps_up_and_down() {
+        assert_eq!(step(1.0, 1), 1.1);
+        assert_eq!(step(1.0, -1), 0.9);
+        assert_eq!(step(1.03, -1), 1.0);
+        assert_eq!(step(1.03, 1), 1.1);
+        assert_eq!(step(8.0, 1), MAX_ZOOM);
+        assert_eq!(step(0.1, -1), MIN_ZOOM);
+    }
+
+    #[test]
+    fn finds_visible_pages() {
+        let l = layout(&[A4; 10], 1.0, 1.0, 900);
+        assert_eq!(l.visible(0, 500), 0..1);
+        let p3 = l.pages[3];
+        assert_eq!(l.visible(p3.y + 10, p3.y + p3.h + 50), 3..5);
+        // a band that ends inside the gap after page 3 shows only page 3
+        assert_eq!(l.visible(p3.y + 10, p3.y + p3.h + 5), 3..4);
+        assert_eq!(l.visible(l.height - 10, l.height + 1000), 10..10);
+        assert_eq!(l.page_at(-50), 0);
+        assert_eq!(l.page_at(p3.y + p3.h + 3), 3);
+    }
+
+    #[test]
+    fn tiles_cover_the_page_exactly() {
+        for &(w, h) in &[(500, 700), (1024, 1024), (1025, 3000), (4000, 5657)] {
+            let g = grid(w, h);
+            assert!(g.tw <= TILE && g.th <= TILE);
+            let mut area = 0;
+            for ty in 0..g.ny {
+                for tx in 0..g.nx {
+                    let (_, _, tw, th) = g.rect(w, h, tx, ty);
+                    assert!(tw > 0 && th > 0);
+                    area += (tw * th) as i64;
+                }
+            }
+            assert_eq!(area, (w * h) as i64);
+        }
+        assert_eq!(grid(1025, 10), Grid { nx: 2, ny: 1, tw: 513, th: 10 });
+    }
+
+    #[test]
+    fn anchor_keeps_the_spot_under_the_pointer() {
+        let l1 = layout(&[A4; 5], 1.0, 1.0, 1000);
+        let a = Anchor::at(&l1, (0.0, 2000.0), 400.0, 300.0).unwrap();
+        let l2 = layout(&[A4; 5], 2.0, 1.0, 1000);
+        let s = a.scroll_in(&l2);
+        let b = Anchor::at(&l2, s, 400.0, 300.0).unwrap();
+        assert_eq!(a.page, b.page);
+        assert!((a.fx - b.fx).abs() < 1e-6 && (a.fy - b.fy).abs() < 1e-6);
+    }
+}

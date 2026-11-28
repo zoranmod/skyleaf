@@ -1,0 +1,8 @@
+# GPUI 0.2.2 (crates.io), patched for Skyleaf
+
+Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) except:
+
+- `src/platform/windows/directx_devices.rs`: the Direct3D 11 device created while choosing the GPU
+  is kept, instead of being thrown away and created again. On this PC (NVIDIA RTX 3060 Ti) each
+  device costs about 90-100 ms, so this saves roughly a third of Skyleaf's start-up.
+- Removed the examples (4.8 MB of sample code and images) and their [[example]] entries.

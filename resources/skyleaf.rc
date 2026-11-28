@@ -1,0 +1,27 @@
+#define RT_MANIFEST 24
+1 RT_MANIFEST "skyleaf.manifest.xml"
+1 ICON "skyleaf.ico"
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Skyleaf"
+      VALUE "FileDescription", "Skyleaf PDF reader"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "InternalName", "skyleaf"
+      VALUE "OriginalFilename", "skyleaf.exe"
+      VALUE "ProductName", "Skyleaf"
+      VALUE "ProductVersion", "0.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

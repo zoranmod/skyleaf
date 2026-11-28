@@ -1,0 +1,537 @@
+//! PDFium, loaded at run time from the pdfium.dll next to the exe, and the one thread that uses it
+//! (PDFium is not thread-safe). The window asks for tiles; this thread renders the newest wishes
+//! first, opens documents and prints, and sends the results back over a channel.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_char, c_void};
+use std::fs::File;
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::RenderImage;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+use windows::core::{HSTRING, PCSTR};
+
+use crate::trace;
+
+type FDoc = *mut c_void;
+type FPage = *mut c_void;
+type FBitmap = *mut c_void;
+
+#[repr(C)]
+struct FileAccess {
+    len: u32, // (C `unsigned long`: 32 bits on Windows)
+    get_block: unsafe extern "C" fn(*mut c_void, u32, *mut u8, u32) -> i32,
+    param: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SizeF {
+    w: f32,
+    h: f32,
+}
+
+const FPDF_ANNOT: i32 = 0x01;
+const FPDF_PRINTING: i32 = 0x800;
+const BITMAP_BGRA: i32 = 4;
+
+/// The PDFium functions Skyleaf uses.
+pub struct Api {
+    module: HMODULE,
+    destroy: unsafe extern "system" fn(),
+    load_custom: unsafe extern "system" fn(*mut FileAccess, *const c_char) -> FDoc,
+    last_error: unsafe extern "system" fn() -> u32,
+    page_count: unsafe extern "system" fn(FDoc) -> i32,
+    page_size: unsafe extern "system" fn(FDoc, i32, *mut SizeF) -> i32,
+    load_page: unsafe extern "system" fn(FDoc, i32) -> FPage,
+    close_page: unsafe extern "system" fn(FPage),
+    close_doc: unsafe extern "system" fn(FDoc),
+    bitmap_create: unsafe extern "system" fn(i32, i32, i32, *mut c_void, i32) -> FBitmap,
+    bitmap_fill: unsafe extern "system" fn(FBitmap, i32, i32, i32, i32, u32) -> i32,
+    bitmap_destroy: unsafe extern "system" fn(FBitmap),
+    render_bitmap: unsafe extern "system" fn(FBitmap, FPage, i32, i32, i32, i32, i32, i32),
+    render_dc: unsafe extern "system" fn(*mut c_void, FPage, i32, i32, i32, i32, i32, i32) -> i32,
+    meta_text: unsafe extern "system" fn(FDoc, *const c_char, *mut c_void, u32) -> u32,
+}
+
+impl Api {
+    /// Loads `pdfium.dll` from `dir` (a full path: never whatever DLL of that name Windows finds).
+    pub fn load(dir: &Path) -> Result<Api, String> {
+        let path = dir.join("pdfium.dll");
+        let module = unsafe { LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
+            .map_err(|e| format!("pdfium.dll could not be loaded from {} ({e})", dir.display()))?;
+        macro_rules! sym {
+            ($name:literal) => {{
+                let f = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) };
+                match f {
+                    Some(f) => unsafe { std::mem::transmute(f) },
+                    None => {
+                        unsafe { let _ = FreeLibrary(module); }
+                        return Err(format!("pdfium.dll has no {}", $name));
+                    }
+                }
+            }};
+        }
+        let init: unsafe extern "system" fn() = sym!("FPDF_InitLibrary");
+        let api = Api {
+            module,
+            destroy: sym!("FPDF_DestroyLibrary"),
+            load_custom: sym!("FPDF_LoadCustomDocument"),
+            last_error: sym!("FPDF_GetLastError"),
+            page_count: sym!("FPDF_GetPageCount"),
+            page_size: sym!("FPDF_GetPageSizeByIndexF"),
+            load_page: sym!("FPDF_LoadPage"),
+            close_page: sym!("FPDF_ClosePage"),
+            close_doc: sym!("FPDF_CloseDocument"),
+            bitmap_create: sym!("FPDFBitmap_CreateEx"),
+            bitmap_fill: sym!("FPDFBitmap_FillRect"),
+            bitmap_destroy: sym!("FPDFBitmap_Destroy"),
+            render_bitmap: sym!("FPDF_RenderPageBitmap"),
+            render_dc: sym!("FPDF_RenderPage"),
+            meta_text: sym!("FPDF_GetMetaText"),
+        };
+        unsafe { init() };
+        Ok(api)
+    }
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        unsafe {
+            (self.destroy)();
+            let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
+/// Why a file did not open, in words for the person.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpenError {
+    Engine(String),
+    File(String),
+    NotPdf,
+    Password,
+    Security,
+    TooLarge,
+}
+
+impl OpenError {
+    pub fn title(&self) -> &'static str {
+        match self {
+            OpenError::Password => "This PDF is protected with a password",
+            OpenError::Engine(_) => "Skyleaf can't read PDFs right now",
+            _ => "This file can't be opened",
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            OpenError::Engine(e) => format!("Its PDF engine is missing or damaged: {e}. Reinstalling Skyleaf should fix this."),
+            OpenError::File(e) => format!("Windows couldn't read it: {e}"),
+            OpenError::NotPdf => "It isn't a PDF, or the PDF is damaged.".into(),
+            OpenError::Password => "Skyleaf doesn't open password-protected PDFs yet.".into(),
+            OpenError::Security => "It uses a kind of protection Skyleaf doesn't support.".into(),
+            OpenError::TooLarge => "It is larger than 4 GB.".into(),
+        }
+    }
+}
+
+struct Reader {
+    file: File,
+}
+
+unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size: u32) -> i32 {
+    let reader = unsafe { &*(param as *const Reader) };
+    let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
+    let mut done = 0usize;
+    while done < out.len() {
+        match reader.file.seek_read(&mut out[done..], pos as u64 + done as u64) {
+            Ok(0) => return 0,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return 0,
+        }
+    }
+    1
+}
+
+/// An open document. PDFium reads the file lazily through `get_block`: opening a 500 MB PDF reads
+/// only its cross-reference table and the pages that are shown.
+pub struct Document {
+    raw: FDoc,
+    _reader: Box<Reader>,
+    _access: Box<FileAccess>,
+    pub pages: Vec<(f32, f32)>,
+    open_pages: HashMap<i32, FPage>,
+    recent_pages: VecDeque<i32>,
+}
+
+const OPEN_PAGES: usize = 12;
+
+impl Document {
+    pub fn open(api: &Api, path: &Path) -> Result<Document, OpenError> {
+        let file = File::open(path).map_err(|e| OpenError::File(e.to_string()))?;
+        let len = file.metadata().map_err(|e| OpenError::File(e.to_string()))?.len();
+        if len > u32::MAX as u64 {
+            return Err(OpenError::TooLarge);
+        }
+        let mut reader = Box::new(Reader { file });
+        let mut access = Box::new(FileAccess {
+            len: len as u32,
+            get_block,
+            param: &mut *reader as *mut Reader as *mut c_void,
+        });
+        let raw = unsafe { (api.load_custom)(&mut *access, std::ptr::null()) };
+        if raw.is_null() {
+            return Err(match unsafe { (api.last_error)() } {
+                2 => OpenError::File("the file could not be read".into()),
+                4 => OpenError::Password,
+                5 => OpenError::Security,
+                _ => OpenError::NotPdf,
+            });
+        }
+        let count = unsafe { (api.page_count)(raw) }.max(0);
+        let mut pages = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut s = SizeF::default();
+            let ok = unsafe { (api.page_size)(raw, i, &mut s) } != 0;
+            pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w, s.h) } else { (612.0, 792.0) });
+        }
+        let doc = Document { raw, _reader: reader, _access: access, pages, open_pages: HashMap::new(), recent_pages: VecDeque::new() };
+        if doc.pages.is_empty() {
+            doc.close(api);
+            return Err(OpenError::NotPdf);
+        }
+        Ok(doc)
+    }
+
+    pub fn title(&self, api: &Api) -> Option<String> {
+        let tag = c"Title".as_ptr();
+        let need = unsafe { (api.meta_text)(self.raw, tag, std::ptr::null_mut(), 0) };
+        if need <= 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; need as usize / 2];
+        unsafe { (api.meta_text)(self.raw, tag, buf.as_mut_ptr() as *mut c_void, need) };
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let s = String::from_utf16_lossy(&buf).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn page(&mut self, api: &Api, index: i32) -> Option<FPage> {
+        if let Some(&p) = self.open_pages.get(&index) {
+            self.recent_pages.retain(|&i| i != index);
+            self.recent_pages.push_back(index);
+            return Some(p);
+        }
+        let p = unsafe { (api.load_page)(self.raw, index) };
+        if p.is_null() {
+            return None;
+        }
+        if self.recent_pages.len() >= OPEN_PAGES {
+            if let Some(old) = self.recent_pages.pop_front() {
+                if let Some(op) = self.open_pages.remove(&old) {
+                    unsafe { (api.close_page)(op) };
+                }
+            }
+        }
+        self.open_pages.insert(index, p);
+        self.recent_pages.push_back(index);
+        Some(p)
+    }
+
+    /// One tile of a page drawn `page_w` × `page_h` device pixels: the rectangle x, y, w, h of it,
+    /// as BGRA on white (GPUI's image format, so nothing is converted).
+    pub fn render_tile(&mut self, api: &Api, req: &TileReq) -> Option<Vec<u8>> {
+        let page = self.page(api, req.key.page as i32)?;
+        let (w, h) = (req.w, req.h);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let bmp = (api.bitmap_create)(w, h, BITMAP_BGRA, buf.as_mut_ptr() as *mut c_void, w * 4);
+            if bmp.is_null() {
+                return None;
+            }
+            (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
+            (api.render_bitmap)(bmp, page, -req.x, -req.y, req.key.page_w as i32, req.key.page_h as i32, 0, FPDF_ANNOT);
+            (api.bitmap_destroy)(bmp);
+        }
+        Some(buf)
+    }
+
+    /// Draws a page into a printer's device context (vector output at the printer's resolution).
+    pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32) -> bool {
+        let Some(page) = self.page(api, index as i32) else { return false };
+        unsafe { (api.render_dc)(dc, page, x, y, w, h, rotate, FPDF_ANNOT | FPDF_PRINTING) != 0 }
+    }
+
+    pub fn close(mut self, api: &Api) {
+        for (_, p) in self.open_pages.drain() {
+            unsafe { (api.close_page)(p) };
+        }
+        unsafe { (api.close_doc)(self.raw) };
+    }
+}
+
+/// A tile: which document, page and drawing size, and which cell of that page's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    pub doc: u64,
+    pub page: u32,
+    pub page_w: u32,
+    pub page_h: u32,
+    pub tx: u16,
+    pub ty: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileReq {
+    pub key: TileKey,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub struct DocInfo {
+    pub path: PathBuf,
+    pub pages: Vec<(f32, f32)>,
+    pub title: Option<String>,
+}
+
+pub enum Msg {
+    Opened { doc: u64, info: DocInfo },
+    OpenFailed { doc: u64, path: PathBuf, error: OpenError },
+    Tile { key: TileKey, image: Arc<RenderImage>, bytes: usize },
+    Printed { result: Result<usize, String> },
+}
+
+pub struct PrintJob {
+    pub doc: u64,
+    pub dc: isize,
+    pub pages: Vec<u32>,
+    pub name: String,
+}
+
+#[derive(Default)]
+struct State {
+    open: Option<(u64, PathBuf)>,
+    wanted: Vec<TileReq>,
+    print: Option<PrintJob>,
+    quit: bool,
+}
+
+/// The window's side of the PDF thread.
+pub struct Worker {
+    shared: Arc<(Mutex<State>, Condvar)>,
+    pub rx: flume::Receiver<Msg>,
+}
+
+impl Worker {
+    /// Starts the thread, which loads PDFium at once (while the window is still being created).
+    pub fn start(dll_dir: PathBuf) -> Worker {
+        let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let (tx, rx) = flume::unbounded();
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name("pdf".into())
+            .spawn(move || run(dll_dir, s, tx))
+            .expect("pdf thread");
+        Worker { shared, rx }
+    }
+
+    fn with(&self, f: impl FnOnce(&mut State)) {
+        let (m, c) = &*self.shared;
+        f(&mut m.lock().unwrap());
+        c.notify_one();
+    }
+
+    pub fn open(&self, doc: u64, path: PathBuf) {
+        self.with(|s| {
+            s.open = Some((doc, path));
+            s.wanted.clear();
+        });
+    }
+
+    /// The tiles the window wants now, most important first (replaces the earlier wishes).
+    pub fn want(&self, tiles: Vec<TileReq>) {
+        self.with(|s| s.wanted = tiles);
+    }
+
+    pub fn print(&self, job: PrintJob) {
+        self.with(|s| s.print = Some(job));
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.with(|s| s.quit = true);
+    }
+}
+
+enum Task {
+    Open(u64, PathBuf),
+    Tile(TileReq),
+    Print(PrintJob),
+}
+
+fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
+    let api = Api::load(&dll_dir);
+    trace::mark("pdfium loaded");
+    let mut doc: Option<(u64, Document)> = None;
+    // tiles finished a moment ago: the window may ask again before it has seen them
+    let mut recent: VecDeque<(TileKey, Instant)> = VecDeque::new();
+    loop {
+        let task = {
+            let (m, c) = &*shared;
+            let mut s = m.lock().unwrap();
+            loop {
+                if s.quit {
+                    if let (Ok(api), Some((_, d))) = (&api, doc.take()) {
+                        d.close(api);
+                    }
+                    return;
+                }
+                if let Some((id, p)) = s.open.take() {
+                    break Task::Open(id, p);
+                }
+                if !s.wanted.is_empty() {
+                    break Task::Tile(s.wanted.remove(0));
+                }
+                if let Some(job) = s.print.take() {
+                    break Task::Print(job);
+                }
+                s = c.wait(s).unwrap();
+            }
+        };
+        match task {
+            Task::Open(id, path) => {
+                let api = match &api {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = tx.send(Msg::OpenFailed { doc: id, path, error: OpenError::Engine(e.clone()) });
+                        continue;
+                    }
+                };
+                if let Some((_, d)) = doc.take() {
+                    d.close(api);
+                }
+                recent.clear();
+                match Document::open(api, &path) {
+                    Ok(d) => {
+                        trace::mark("document parsed");
+                        let info = DocInfo { path, pages: d.pages.clone(), title: d.title(api) };
+                        doc = Some((id, d));
+                        let _ = tx.send(Msg::Opened { doc: id, info });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Msg::OpenFailed { doc: id, path, error });
+                    }
+                }
+            }
+            Task::Tile(req) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if req.key.doc != *id {
+                    continue;
+                }
+                let now = Instant::now();
+                while recent.front().is_some_and(|(_, t)| now - *t > Duration::from_secs(2)) {
+                    recent.pop_front();
+                }
+                if recent.iter().any(|(k, _)| *k == req.key) {
+                    continue;
+                }
+                if let Some(bytes) = d.render_tile(api, &req) {
+                    let n = bytes.len();
+                    let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("tile size");
+                    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
+                    recent.push_back((req.key, now));
+                    let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
+                }
+            }
+            Task::Print(job) => {
+                let result = match (&api, doc.as_mut()) {
+                    (Ok(api), Some((id, d))) if *id == job.doc => crate::print::print_pages(api, d, &job, || {
+                        // let the screen go first between pages
+                        let (m, _) = &*shared;
+                        let s = m.lock().unwrap();
+                        s.quit || s.open.is_some()
+                    }),
+                    _ => Err("The document was closed.".into()),
+                };
+                let _ = tx.send(Msg::Printed { result });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// PDFium is not thread-safe and tests run in parallel: one test at a time uses it.
+    pub(crate) static PDFIUM: Mutex<()> = Mutex::new(());
+
+    /// A one-page PDF (200 × 100 pt) with a black square at (20, 20)–(70, 70) in PDF coordinates.
+    pub(crate) fn tiny_pdf() -> Vec<u8> {
+        let content = "0 0 0 rg 20 20 50 50 re f";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![];
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{}\nendobj\n", i + 1, o).as_bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        out
+    }
+
+    fn dll_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")
+    }
+
+    #[test]
+    fn opens_and_renders_a_tile() {
+        let _one = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).expect("pdfium");
+        let dir = std::env::temp_dir().join(format!("skyleaf-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.pdf");
+        std::fs::write(&path, tiny_pdf()).unwrap();
+
+        let mut doc = Document::open(&api, &path).expect("open");
+        assert_eq!(doc.pages, vec![(200.0, 100.0)]);
+        // the page at 2 px per point is 400 × 200; take the tile 0..200 × 0..200 (the left half)
+        let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0 };
+        let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
+        let at = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
+        // the square spans x 40..140 and (from the top) y 60..160 at this size
+        assert_eq!(at(90, 110), &[0, 0, 0, 255]);
+        assert_eq!(at(10, 10), &[255, 255, 255, 255]);
+        assert_eq!(at(150, 110), &[255, 255, 255, 255]);
+        // an offset tile sees the same page moved: x 100..300 holds the square's right part
+        let px2 = doc.render_tile(&api, &TileReq { key, x: 100, y: 0, w: 200, h: 200 }).unwrap();
+        assert_eq!(&px2[(110 * 200 + 20) * 4..(110 * 200 + 20) * 4 + 4], &[0, 0, 0, 255]);
+        assert_eq!(&px2[(110 * 200 + 60) * 4..(110 * 200 + 60) * 4 + 4], &[255, 255, 255, 255]);
+        doc.close(&api);
+
+        std::fs::write(&path, b"not a pdf at all").unwrap();
+        assert_eq!(Document::open(&api, &path).err(), Some(OpenError::NotPdf));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
