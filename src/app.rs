@@ -57,7 +57,9 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub const TITLE_H: f32 = 44.0;
+/// The title bar: compact, as Windows 11 draws its own (a multiple of 4, so that it is a whole
+/// number of device pixels at 125, 150 and 175 % too and pages stay on the pixel grid).
+pub const TITLE_H: f32 = 36.0;
 /// A mouse wheel's "line" (Windows sends three per notch: about 100 px a notch, as in Edge).
 const LINE: f32 = 33.0;
 /// Rendered tiles kept beyond what is on screen (CPU copy; the GPU holds the same again).
@@ -845,9 +847,9 @@ impl Render for Tip {
             .font_family(UI_FONT)
             .text_size(px(12.0))
             .px(px(8.0))
-            .py(px(5.0))
+            .py(px(4.0))
             .rounded(px(6.0))
-            .bg(with_alpha(t.pill, 0.98))
+            .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
             .text_color(t.text)
@@ -893,7 +895,7 @@ impl Reader {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(7.0))
+            .rounded(px(6.0))
             .when(chosen, |d| {
                 d.bg(t.chosen).shadow(vec![BoxShadow {
                     color: t.shadow1,
@@ -916,8 +918,8 @@ impl Reader {
         let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         div()
             .id(id)
-            .h(px(34.0))
-            .px(px(20.0))
+            .h(px(32.0))
+            .px(px(16.0))
             .flex()
             .items_center()
             .justify_center()
@@ -926,8 +928,9 @@ impl Reader {
             .border_1()
             .border_color(with_alpha(lighter(btn, -0.12), 0.9))
             .text_color(t.btn_text)
-            .text_size(px(13.5))
+            .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
+            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
             .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(hover, 0.05), 0.), linear_color_stop(hover, 1.))))
             .active(move |s| s.bg(pressed))
             .child(label)
@@ -975,11 +978,12 @@ impl Reader {
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .pl(px(14.0))
+                    .gap(px(8.0))
+                    .pl(px(12.0))
+                    .pr(px(8.0))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(icon("mark", 18.0, t.accent_fg))
-                    .child(div().text_size(px(12.5)).text_color(t.text2).truncate().child(title)),
+                    .child(icon("mark", 16.0, t.accent_fg))
+                    .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child(title)),
             )
             .child(
                 div()
@@ -987,16 +991,26 @@ impl Reader {
                     .flex_none()
                     .items_center()
                     .gap(px(2.0))
-                    .px(px(6.0))
-                    .child(self.ghost("open", t, 36.0, 32.0, true, false, "Open a PDF (Ctrl+O)".into(),
-                        |c| icon("open", 18.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-                    .child(self.ghost("print", t, 36.0, 32.0, has_doc && !self.printing, false, "Print (Ctrl+P)".into(),
-                        |c| icon("print", 18.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
-                    .child(self.ghost("theme", t, 36.0, 32.0, true, false,
+                    .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
+                        |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
+                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing, false, "Print (Ctrl+P)".into(),
+                        |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
+                    .child(self.ghost("theme", t, 32.0, 28.0, true, false,
                         format!("Theme: {} (click for the next)", self.settings.theme.name()),
-                        |c| icon("theme", 18.0, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx))),
+                        |c| icon("theme", 16.0, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx))),
             )
-            .child(div().w(px(8.0)).h_full().window_control_area(WindowControlArea::Drag))
+            // a hairline between the app's buttons and Windows' own
+            .child(
+                div()
+                    .w(px(17.0))
+                    .h_full()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2)),
+            )
             .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
             .child(caption("max", max_glyph, WindowControlArea::Max, false))
             .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
@@ -1006,18 +1020,16 @@ impl Reader {
         let pct = (self.zoom * 100.0).round() as i32;
         let pages = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
         let page = self.current_page() + 1;
-        let sep = || div().w(px(1.0)).h(px(18.0)).mx(px(4.0)).bg(t.stroke2);
-        let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.5)).text_color(c).child(s).into_any_element();
-        let text_sign = |s: &'static str| {
-            move |c: Hsla| div().text_size(px(17.0)).text_color(c).line_height(px(20.0)).child(s).into_any_element()
-        };
+        let sep = || div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).flex_none().bg(t.stroke2);
+        let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0)).text_color(c).child(s).into_any_element();
+        let sign = |name: &'static str| move |c: Hsla| icon(name, 16.0, c).into_any_element();
         div()
             .id("sizebar")
             .occlude()
             .flex()
             .items_center()
             .p(px(4.0))
-            .gap(px(1.0))
+            .gap(px(2.0))
             .rounded(px(10.0))
             .bg(t.pill)
             .border_1()
@@ -1031,14 +1043,14 @@ impl Reader {
             .child(self.ghost("fitp", t, 32.0, 28.0, true, self.fit == Fit::Page, "Fit page (Ctrl+2)".into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 30.0, 28.0, self.zoom > layout::MIN_ZOOM + 0.001, false, "Smaller (Ctrl −)".into(),
-                text_sign("−"), cx, |this, _, cx| { let z = layout::step(this.zoom, -1); this.zoom_to(z, None, cx) }))
-            .child(self.ghost("percent", t, 58.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+1); now {pct}%"),
+            .child(self.ghost("smaller", t, 28.0, 28.0, self.zoom > layout::MIN_ZOOM + 0.001, false, "Smaller (Ctrl −)".into(),
+                sign("minus"), cx, |this, _, cx| { let z = layout::step(this.zoom, -1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+1); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
-            .child(self.ghost("larger", t, 30.0, 28.0, self.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
-                text_sign("+"), cx, |this, _, cx| { let z = layout::step(this.zoom, 1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("larger", t, 28.0, 28.0, self.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
+                sign("plus"), cx, |this, _, cx| { let z = layout::step(this.zoom, 1); this.zoom_to(z, None, cx) }))
             .child(sep())
-            .child(div().px(px(8.0)).child(num(format!("{page} / {pages}"), t.text2)))
+            .child(div().pl(px(8.0)).pr(px(10.0)).child(num(format!("{page} / {pages}"), t.text2)))
     }
 
     fn empty_state(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1049,13 +1061,12 @@ impl Reader {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
             .pb(px(TITLE_H))
-            .child(icon("mark", 64.0, t.accent_fg))
-            .child(div().mt(px(6.0)).font_family(DISPLAY_FONT).text_size(px(24.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
-            .child(div().text_size(px(14.0)).text_color(t.text2).child("A small, fast PDF reader."))
-            .child(div().mt(px(14.0)).child(self.primary_button("open-big", "Open a PDF", t, cx)))
-            .child(div().mt(px(4.0)).text_size(px(12.5)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
+            .child(icon("mark-large", 64.0, t.accent_fg))
+            .child(div().mt(px(12.0)).font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
+            .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("A small, fast PDF reader."))
+            .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a PDF", t, cx)))
+            .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
     }
 
     fn error_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1077,12 +1088,12 @@ impl Reader {
                     .border_1()
                     .border_color(t.stroke2)
                     .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
-                    .child(div().flex().items_center().gap(px(10.0))
-                        .child(icon(glyph, 22.0, t.err))
+                    .child(div().flex().items_center().gap(px(8.0))
+                        .child(icon(glyph, 20.0, t.err))
                         .child(div().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(err.title())))
-                    .child(div().text_size(px(13.0)).text_color(t.text2).child(err.detail()))
+                    .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(err.detail()))
                     .child(div().text_size(px(12.0)).text_color(t.text3).truncate().child(name))
-                    .child(div().mt(px(10.0)).flex().justify_end().child(self.primary_button("open-other", "Open another PDF", t, cx))),
+                    .child(div().mt(px(12.0)).flex().justify_end().child(self.primary_button("open-other", "Open another PDF", t, cx))),
             ),
         )
     }
@@ -1234,15 +1245,17 @@ impl Render for Reader {
                         )
                     })
                     .when(has_doc, |d| {
-                        d.child(div().absolute().left_0().right_0().bottom(px(14.0)).flex().justify_center().child(self.size_bar(&t, cx)))
+                        d.child(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(self.size_bar(&t, cx)))
                     })
                     .when(!has_doc && self.opening.is_none() && self.error.is_none(), |d| d.child(self.empty_state(&t, cx)))
                     .children(self.error_card(&t, cx))
                     .when_some(self.toast.clone(), |d, text| {
                         d.child(
-                            div().absolute().left_0().right_0().bottom(px(if has_doc { 66.0 } else { 20.0 })).flex().justify_center().child(
+                            div().absolute().left_0().right_0().bottom(px(if has_doc { 64.0 } else { 20.0 })).flex().justify_center().child(
                                 div()
-                                    .px(px(14.0))
+                                    .id("toast")
+                                    .occlude()
+                                    .px(px(12.0))
                                     .py(px(8.0))
                                     .rounded(px(8.0))
                                     .bg(t.pill)
@@ -1250,7 +1263,10 @@ impl Render for Reader {
                                     .border_color(t.stroke2)
                                     .text_size(px(13.0))
                                     .text_color(t.text)
-                                    .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
+                                    .shadow(vec![
+                                        BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                                        BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+                                    ])
                                     .child(text),
                             ),
                         )

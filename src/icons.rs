@@ -19,8 +19,11 @@ const ICONS: &[(&str, &str)] = &[
     icon("theme", r#"<circle cx="10" cy="10" r="7"/><path d="M10 3a7 7 0 0 1 0 14z" fill="black" stroke="none"/>"#),
     icon("error", r#"<circle cx="10" cy="10" r="7.5"/><path d="M10 6v5M10 13.8v.2"/>"#),
     icon("lock", r#"<rect x="4.5" y="8.5" width="11" height="8.5" rx="2"/><path d="M7 8.5V6.5a3 3 0 0 1 6 0v2"/>"#),
-    // the Skyleaf mark: a page with a turned corner, and a small cloud on it (Skyfold's family)
-    icon("mark", r#"<path d="M5.2 2.5h6.3l4 4v10a1 1 0 0 1-1 1H5.2a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1z"/><path d="M11.5 2.5v3.2a.8.8 0 0 0 .8.8h3.2"/><path d="M7.4 14h5a1.6 1.6 0 0 0 .1-3.2 2.3 2.3 0 0 0-4.4-.5 1.85 1.85 0 0 0-.7 3.7z"/>"#),
+    // the Skyleaf mark: a page with a turned corner, and a small cloud on it (Skyfold's family);
+    // examples/make_icon.rs draws the same shapes for the app icon
+    icon("mark", r#"<path d="M6.1 2.5h5.4l4 4v9.4a1.6 1.6 0 0 1-1.6 1.6H6.1a1.6 1.6 0 0 1-1.6-1.6V4.1a1.6 1.6 0 0 1 1.6-1.6z"/><path d="M11.5 2.5v2.9a1.1 1.1 0 0 0 1.1 1.1h2.9"/><path d="M8.2 14h3.7a1.35 1.35 0 0 0 .15-2.69 1.95 1.95 0 0 0-3.7-.45 1.6 1.6 0 0 0-.15 3.14z"/>"#),
+    // the same drawn large (the empty window), with a finer line: at 1.6 it would look heavy
+    icon("mark-large", r#"<g stroke-width="1.1"><path d="M6.1 2.5h5.4l4 4v9.4a1.6 1.6 0 0 1-1.6 1.6H6.1a1.6 1.6 0 0 1-1.6-1.6V4.1a1.6 1.6 0 0 1 1.6-1.6z"/><path d="M11.5 2.5v2.9a1.1 1.1 0 0 0 1.1 1.1h2.9"/><path d="M8.2 14h3.7a1.35 1.35 0 0 0 .15-2.69 1.95 1.95 0 0 0-3.7-.45 1.6 1.6 0 0 0-.15 3.14z"/></g>"#),
 ];
 
 pub fn svg(name: &str) -> Option<String> {

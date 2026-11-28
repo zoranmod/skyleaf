@@ -71,7 +71,8 @@ pub struct Theme {
     pub pressed: Hsla,
     pub stroke: Hsla,
     pub stroke2: Hsla,
-    /// The floating bars and cards.
+    /// The floating bars and cards (opaque: what is under them is a page, and its text showing
+    /// through made the numbers hard to read).
     pub pill: Hsla,
     pub chosen: Hsla,
     pub shadow1: Hsla,
@@ -126,7 +127,7 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
                 pressed: ca(0, 0, 0, 0.08),
                 stroke: ca(0, 0, 0, 0.06),
                 stroke2: ca(0, 0, 0, 0.11),
-                pill: if glass { ca(246, 247, 250, 0.95) } else { ca(255, 255, 255, 0.98) },
+                pill: if glass { c(0xf6f7fa) } else { c(0xffffff) },
                 chosen: c(0xffffff),
                 shadow1: ca(0, 0, 0, 0.07),
                 shadow2: ca(20, 30, 60, 0.13),
@@ -155,7 +156,7 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
                 pressed: ca(255, 255, 255, 0.05),
                 stroke: ca(255, 255, 255, 0.07),
                 stroke2: ca(255, 255, 255, 0.12),
-                pill: if glass { ca(36, 39, 46, 0.94) } else { ca(42, 46, 53, 0.98) },
+                pill: if glass { c(0x24272e) } else { c(0x2a2e35) },
                 chosen: ca(255, 255, 255, 0.11),
                 shadow1: ca(0, 0, 0, 0.30),
                 shadow2: ca(0, 0, 0, 0.35),
@@ -184,7 +185,7 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
                 pressed: ca(255, 255, 255, 0.06),
                 stroke: ca(255, 255, 255, 0.08),
                 stroke2: ca(255, 255, 255, 0.14),
-                pill: ca(28, 28, 30, if glass { 0.95 } else { 1.0 }),
+                pill: c(0x1c1c1e),
                 chosen: ca(255, 255, 255, 0.12),
                 shadow1: ca(0, 0, 0, 0.5),
                 shadow2: ca(0, 0, 0, 0.6),
