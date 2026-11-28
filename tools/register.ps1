@@ -1,0 +1,70 @@
+<#
+Registers Skyleaf for the current user (no admin rights): it appears under "Open with" for PDFs
+and in Settings > Apps > Default apps, and gets a Start menu shortcut. Windows lets only the
+person choose the default app, so at the end it opens Skyleaf's page in Default apps for that.
+
+    powershell -File tools\register.ps1 [-Exe path\to\skyleaf.exe]    # register
+    powershell -File tools\register.ps1 -Remove                         # undo all of it
+
+Everything goes under HKCU\Software (Classes\Skyleaf.PDF, Classes\Applications\skyleaf.exe,
+Classes\.pdf\OpenWithProgids, Skyleaf\Capabilities, RegisteredApplications) plus the shortcut.
+#>
+param([string]$Exe = "$env:LOCALAPPDATA\Programs\Skyleaf\skyleaf.exe", [switch]$Remove, [switch]$NoSettings)
+
+$classes = 'HKCU:\Software\Classes'
+$progId = 'Skyleaf.PDF'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Skyleaf.lnk'
+
+Add-Type -Namespace Skyleaf -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
+
+if ($Remove) {
+    Remove-Item "$classes\$progId" -Recurse -ErrorAction SilentlyContinue
+    Remove-Item "$classes\Applications\skyleaf.exe" -Recurse -ErrorAction SilentlyContinue
+    Remove-ItemProperty "$classes\.pdf\OpenWithProgids" -Name $progId -ErrorAction SilentlyContinue
+    Remove-Item 'HKCU:\Software\Skyleaf' -Recurse -ErrorAction SilentlyContinue
+    Remove-ItemProperty 'HKCU:\Software\RegisteredApplications' -Name 'Skyleaf' -ErrorAction SilentlyContinue
+    Remove-Item $shortcut -ErrorAction SilentlyContinue
+    [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    'Skyleaf unregistered.'
+    return
+}
+
+$Exe = (Resolve-Path $Exe).Path
+$open = "`"$Exe`" `"%1`""
+$icon = "`"$Exe`",0"
+
+function Set-Key($path, $values) {
+    New-Item $path -Force | Out-Null
+    foreach ($k in $values.Keys) { New-ItemProperty $path -Name $k -Value $values[$k] -PropertyType String -Force | Out-Null }
+}
+
+# the file type Skyleaf offers for .pdf
+Set-Key "$classes\$progId" @{ '(default)' = 'PDF Document'; 'FriendlyTypeName' = 'PDF Document' }
+Set-Key "$classes\$progId\DefaultIcon" @{ '(default)' = $icon }
+Set-Key "$classes\$progId\shell\open\command" @{ '(default)' = $open }
+Set-Key "$classes\$progId\Application" @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationIcon' = $icon }
+Set-Key "$classes\.pdf\OpenWithProgids" @{ $progId = '' }
+
+# the app itself, for "Open with"
+Set-Key "$classes\Applications\skyleaf.exe" @{ 'FriendlyAppName' = 'Skyleaf' }
+Set-Key "$classes\Applications\skyleaf.exe\SupportedTypes" @{ '.pdf' = '' }
+Set-Key "$classes\Applications\skyleaf.exe\DefaultIcon" @{ '(default)' = $icon }
+Set-Key "$classes\Applications\skyleaf.exe\shell\open\command" @{ '(default)' = $open }
+
+# Default apps in Settings
+Set-Key 'HKCU:\Software\Skyleaf\Capabilities' @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationDescription' = 'A small, fast PDF reader'; 'ApplicationIcon' = $icon }
+Set-Key 'HKCU:\Software\Skyleaf\Capabilities\FileAssociations' @{ '.pdf' = $progId }
+Set-Key 'HKCU:\Software\RegisteredApplications' @{ 'Skyleaf' = 'Software\Skyleaf\Capabilities' }
+
+# Start menu
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut($shortcut)
+$lnk.TargetPath = $Exe
+$lnk.WorkingDirectory = Split-Path $Exe
+$lnk.IconLocation = "$Exe,0"
+$lnk.Description = 'A small, fast PDF reader'
+$lnk.Save()
+
+[Skyleaf.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)  # file associations changed
+"Skyleaf registered: $Exe"
+if (-not $NoSettings) { Start-Process 'ms-settings:defaultapps?registeredAppUser=Skyleaf' }
