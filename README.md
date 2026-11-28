@@ -4,6 +4,8 @@ A small, fast PDF reader for Windows 11 — for reading and printing, nothing el
 (Zed's GPU UI framework) for the window, PDFium (Chrome's PDF engine) for the pages. Same design
 family as Skyfold: Light, Dark and OLED themes, Windows' acrylic material, thin line icons.
 
+![Skyleaf, Dark theme](docs/screenshot-dark.png)
+
 ## Use
 
 - **Open:** the folder button or Ctrl+O, drop a PDF on the window, or "Open with → Skyleaf"
