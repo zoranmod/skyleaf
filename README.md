@@ -6,6 +6,21 @@ family as Skyfold: Light, Dark and OLED themes, Windows' acrylic material, thin 
 
 ![Skyleaf, Dark theme](docs/screenshot-dark.png)
 
+## Download and install
+
+Get `Skyleaf-<version>-win-x64.zip` from [Releases](https://github.com/zoranmod/skyleaf/releases)
+and unzip it to a folder that stays put, for example
+`%LOCALAPPDATA%\Programs\Skyleaf`. That's all: Skyleaf is portable — `skyleaf.exe` and
+`pdfium.dll` are the whole app, no installer, nothing in the registry. It needs Windows 10 1703 or
+later (the see-through material on Windows 11 22H2 and later).
+
+**Open PDFs with Skyleaf by default:** right-click any PDF → **Open with** → **Choose another app**
+→ **Choose an app on your PC** → pick `skyleaf.exe` → **Always**. (Windows only lets you, not an
+app, choose the default.)
+
+The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the first time
+("More info" → "Run anyway").
+
 ## Use
 
 - **Open:** the folder button or Ctrl+O, drop a PDF on the window, or "Open with → Skyleaf"
