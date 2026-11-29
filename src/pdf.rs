@@ -750,6 +750,7 @@ struct State {
     /// Small pages wished for by the side panel (doc, page, w, h), most important first.
     thumbs: Vec<(u64, u32, i32, i32)>,
     outline: Option<u64>,
+    close: Vec<u64>,
     quit: bool,
 }
 
@@ -781,11 +782,14 @@ impl Worker {
     pub fn open(&self, doc: u64, path: PathBuf, password: Option<String>) {
         self.with(|s| {
             s.open = Some((doc, path, password));
-            s.wanted.clear();
-            s.layers.clear();
-            s.copy = None;
-            s.thumbs.clear();
-            s.outline = None;
+        });
+    }
+
+    /// Closes document `doc` (its tab closed, or another file opened in it).
+    pub fn close(&self, doc: u64) {
+        self.with(|s| {
+            s.close.push(doc);
+            s.wanted.retain(|r| r.key.doc != doc);
         });
     }
 
@@ -855,6 +859,7 @@ impl Drop for Worker {
 }
 
 enum Task {
+    Close(u64),
     Open(u64, PathBuf, Option<String>),
     Thumb(u64, u32, i32, i32),
     Outline(u64),
@@ -869,7 +874,8 @@ enum Task {
 fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
     let api = Api::load(&dll_dir);
     trace::mark("pdfium loaded");
-    let mut doc: Option<(u64, Document)> = None;
+    // every open document (one per tab), by id
+    let mut docs: HashMap<u64, Document> = HashMap::new();
     // tiles finished a moment ago: the window may ask again before it has seen them
     let mut recent: VecDeque<(TileKey, Instant)> = VecDeque::new();
     loop {
@@ -881,10 +887,15 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             }
             loop {
                 if s.quit {
-                    if let (Ok(api), Some((_, d))) = (&api, doc.take()) {
-                        d.close(api);
+                    if let Ok(api) = &api {
+                        for (_, d) in docs.drain() {
+                            d.close(api);
+                        }
                     }
                     return;
+                }
+                if let Some(id) = s.close.pop() {
+                    break Task::Close(id);
                 }
                 if let Some((id, p, pw)) = s.open.take() {
                     break Task::Open(id, p, pw);
@@ -919,6 +930,12 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             }
         };
         match task {
+            Task::Close(id) => {
+                if let (Ok(api), Some(d)) = (&api, docs.remove(&id)) {
+                    d.close(api);
+                }
+                recent.retain(|(k, _)| k.doc != id);
+            }
             Task::Open(id, path, password) => {
                 let api = match &api {
                     Ok(a) => a,
@@ -927,15 +944,12 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                         continue;
                     }
                 };
-                if let Some((_, d)) = doc.take() {
-                    d.close(api);
-                }
-                recent.clear();
+
                 match Document::open(api, &path, password.as_deref()) {
                     Ok(d) => {
                         trace::mark("document parsed");
                         let info = DocInfo { path, pages: d.pages.clone(), title: d.title(api) };
-                        doc = Some((id, d));
+                        docs.insert(id, d);
                         let _ = tx.send(Msg::Opened { doc: id, info });
                     }
                     Err(error) => {
@@ -944,10 +958,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Tile(req) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if req.key.doc != *id {
-                    continue;
-                }
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&req.key.doc)) else { continue };
                 let now = Instant::now();
                 while recent.front().is_some_and(|(_, t)| now - *t > Duration::from_secs(2)) {
                     recent.pop_front();
@@ -964,8 +975,8 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Thumb(d_id, page, w, h) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if d_id != *id || page as usize >= d.pages.len() || w <= 0 || h <= 0 || w > 2048 || h > 2048 {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
+                if page as usize >= d.pages.len() || w <= 0 || h <= 0 || w > 2048 || h > 2048 {
                     continue;
                 }
                 let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0 };
@@ -976,42 +987,33 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Outline(d_id) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_ref()) else { continue };
-                if d_id != *id {
-                    continue;
-                }
+                let (Ok(api), Some(d)) = (&api, docs.get(&d_id)) else { continue };
                 let items = Arc::new(d.outline(api));
                 let _ = tx.send(Msg::Outline { doc: d_id, items });
             }
             Task::Layer(d_id, page) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if d_id != *id || page as usize >= d.pages.len() {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
+                if page as usize >= d.pages.len() {
                     continue;
                 }
                 let layer = Arc::new(d.layer(api, page));
                 let _ = tx.send(Msg::Layer { doc: d_id, page, layer });
             }
             Task::Copy(d_id, from, to) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if d_id != *id {
-                    continue;
-                }
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
                 let text = d.text_between(api, from, to);
                 let _ = tx.send(Msg::Copied { doc: d_id, text });
             }
             Task::Rects(job) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if job.doc != *id || job.page as usize >= d.pages.len() {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
+                if job.page as usize >= d.pages.len() {
                     continue;
                 }
                 let rects = d.hit_rects(api, job.page, &job.hits);
                 let _ = tx.send(Msg::HitRects { id: job.id, page: job.page, rects });
             }
             Task::Search(mut job) => {
-                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
-                if job.doc != *id {
-                    continue;
-                }
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
                 // a slice of pages at a time (~10 ms), so tiles and new wishes never wait long
                 let started = Instant::now();
                 while job.next < job.order.len() && started.elapsed() < Duration::from_millis(10) {
@@ -1035,8 +1037,8 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Print(mut job) => {
-                let result = match (&api, doc.as_mut()) {
-                    (Ok(api), Some((id, d))) if *id == job.doc => crate::print::step(api, d, &mut job),
+                let result = match (&api, docs.get_mut(&job.doc)) {
+                    (Ok(api), Some(d)) => crate::print::step(api, d, &mut job),
                     _ => Some(Err("The document was closed.".into())),
                 };
                 match result {

@@ -6,6 +6,7 @@ mod backdrop;
 mod dialog;
 mod icons;
 mod input;
+mod ipc;
 mod layout;
 mod pdf;
 mod positions;
@@ -25,6 +26,12 @@ fn main() {
     // the first argument that isn't a switch: the file ("Open with", drag onto the exe, command line)
     let path = std::env::args_os().skip(1).map(PathBuf::from).find(|p| !p.to_string_lossy().starts_with("--"));
     let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
+    // a Skyleaf already running takes the file, in a new tab
+    let inbox = match ipc::start(path.as_deref()) {
+        ipc::Start::Forwarded => return,
+        ipc::Start::First(rx) => Some(rx),
+        ipc::Start::Alone => None,
+    };
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
 
     // PDFium loads and the file is parsed on the PDF thread while the window is being made
@@ -45,7 +52,10 @@ fn main() {
             }
         })
         .detach();
-        app::new_window(cx, worker, path, settings);
+        let window = app::new_window(cx, worker, path, settings);
+        if let (Some(window), Some(inbox)) = (window, inbox) {
+            app::listen(window, inbox, cx);
+        }
         cx.activate(true);
         trace::mark("window created");
     });

@@ -32,7 +32,7 @@ actions!(
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
-        GoToPage
+        GoToPage, NextTab, PrevTab, CloseTab
     ]
 );
 
@@ -55,7 +55,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-0", ZoomReset, r),
         KeyBinding::new("ctrl-1", ActualSize, r),
         KeyBinding::new("ctrl-2", FitPage, r),
-        KeyBinding::new("ctrl-w", CloseWindow, r),
+        KeyBinding::new("ctrl-w", CloseTab, r),
+        KeyBinding::new("ctrl-f4", CloseTab, r),
+        KeyBinding::new("ctrl-tab", NextTab, r),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, r),
         KeyBinding::new("pagedown", PageDown, d),
         KeyBinding::new("space", PageDown, d),
         KeyBinding::new("pageup", PageUp, d),
@@ -269,14 +272,12 @@ struct Bar {
     track: f32,
 }
 
-pub struct Reader {
-    focus: FocusHandle,
-    worker: Worker,
+/// Everything about one open document (one tab): what it is, where it is scrolled to and how
+/// big, its search, selection and side panel.
+struct TabState {
     /// The document shown (its id), and the one being opened.
     doc_id: u64,
     opening_id: u64,
-    /// Tiles dropped this frame (the PDF thread is told, so it renders them again when asked).
-    forgotten: Vec<TileKey>,
     doc: Option<DocInfo>,
     opening: Option<PathBuf>,
     error: Option<(OpenError, PathBuf)>,
@@ -287,6 +288,52 @@ pub struct Reader {
     last_step: Option<Instant>,
     layout: Option<(LayoutKey, Rc<Layout>)>,
     anchor: Option<Anchor>,
+    bar: Option<Bar>,
+    first_page_shown: bool,
+    find: Finder,
+    layers: HashMap<u32, Arc<Layer>>,
+    layers_asked: HashSet<u32>,
+    selection: Option<Selection>,
+    page_edit: bool,
+    password: Option<PasswordPrompt>,
+    restore: Option<(usize, f64)>,
+    side: Side,
+}
+
+impl TabState {
+    fn new(fit: Fit, zoom: f32, opening_id: u64, opening: Option<PathBuf>) -> TabState {
+        TabState {
+            doc_id: 0,
+            opening_id: opening_id,
+            doc: None,
+            opening: opening,
+            error: None,
+            fit: fit,
+            zoom: zoom,
+            scroll: (0.0, 0.0),
+            target: None,
+            last_step: None,
+            layout: None,
+            anchor: None,
+            bar: None,
+            first_page_shown: false,
+            find: Finder::default(),
+            layers: HashMap::new(),
+            layers_asked: HashSet::new(),
+            selection: None,
+            page_edit: false,
+            password: None,
+            restore: None,
+            side: Side::new(),
+        }
+    }
+}
+
+pub struct Reader {
+    focus: FocusHandle,
+    worker: Worker,
+    /// Tiles dropped this frame (the PDF thread is told, so it renders them again when asked).
+    forgotten: Vec<TileKey>,
     tiles: HashMap<TileKey, Tile>,
     tile_bytes: usize,
     to_drop: Vec<Arc<RenderImage>>,
@@ -300,32 +347,33 @@ pub struct Reader {
     drag: Option<Drag>,
     view: (f32, f32),
     scale: f32,
-    bar: Option<Bar>,
     toast: Option<SharedString>,
     toast_id: u64,
     printing: bool,
     asking: bool,
-    first_page_shown: bool,
     /// The last press on the page: when, where and how many in a row (double, triple click).
     clicks: Option<(Instant, (f32, f32), u32)>,
-    find: Finder,
     find_input: Entity<TextInput>,
     find_theme: Option<theme::Kind>,
-    layers: HashMap<u32, Arc<Layer>>,
-    layers_asked: HashSet<u32>,
-    selection: Option<Selection>,
     /// A link pressed and not yet released (followed on release if the pointer stayed put).
     press: Option<(Target, (f32, f32))>,
     hover: Hover,
     menu: Option<(f32, f32)>,
     page_input: Entity<TextInput>,
-    page_edit: bool,
     pw_input: Entity<TextInput>,
-    password: Option<PasswordPrompt>,
     focus_pw: bool,
+    /// Give the page the keyboard on the next frame (a tab was switched).
+    focus_doc: bool,
     positions: Positions,
-    restore: Option<(usize, f64)>,
-    side: Side,
+    /// The tab shown (live), and all tabs in order (the live one's slot holds a placeholder).
+    t: TabState,
+    tabs: Vec<TabState>,
+    cur: usize,
+    /// Ids for documents and searches, unique across tabs.
+    next_id: u64,
+    search_seq: u64,
+    /// Set while a message is handled for a tab that isn't shown (no focus, no worker search).
+    background: bool,
 }
 
 impl Reader {
@@ -380,8 +428,8 @@ impl Reader {
         let find_input = cx.new(|cx| TextInput::new("Find in document", cx));
         cx.subscribe(&find_input, |this, input, _: &input::Changed, cx| {
             let q = input.read(cx).content.to_string();
-            if q != this.find.query {
-                this.find.query = q;
+            if q != this.t.find.query {
+                this.t.find.query = q;
                 this.restart_search(cx);
             }
         })
@@ -404,19 +452,7 @@ impl Reader {
         Reader {
             focus,
             worker,
-            doc_id: 0,
-            opening_id: if path.is_some() { 1 } else { 0 },
             forgotten: vec![],
-            doc: None,
-            opening,
-            error: None,
-            fit,
-            zoom,
-            scroll: (0.0, 0.0),
-            target: None,
-            last_step: None,
-            layout: None,
-            anchor: None,
             tiles: HashMap::new(),
             tile_bytes: 0,
             to_drop: vec![],
@@ -430,30 +466,27 @@ impl Reader {
             drag: None,
             view: (0.0, 0.0),
             scale: 1.0,
-            bar: None,
             toast: None,
             toast_id: 0,
             printing: false,
             asking: false,
-            first_page_shown: false,
             clicks: None,
-            find: Finder::default(),
             find_input,
             find_theme: None,
-            layers: HashMap::new(),
-            layers_asked: HashSet::new(),
-            selection: None,
             press: None,
             hover: Hover::None,
             menu: None,
             page_input,
-            page_edit: false,
             pw_input,
-            password: None,
             focus_pw: false,
+            focus_doc: false,
             positions: Positions::load(),
-            restore: None,
-            side: Side::new(),
+            t: TabState::new(fit, zoom, if path.is_some() { 1 } else { 0 }, opening),
+            tabs: vec![TabState::new(Fit::Width, 1.0, 0, None)],
+            cur: 0,
+            next_id: 2,
+            search_seq: 0,
+            background: false,
         }
     }
 
@@ -463,10 +496,10 @@ impl Reader {
 
     /// The zoom to remember: a fit mode, or the size it was set to.
     fn zoom_setting(&self) -> Zoom {
-        match self.fit {
+        match self.t.fit {
             Fit::Width => Zoom::Width,
             Fit::Page => Zoom::Page,
-            Fit::Free => Zoom::Fixed(self.zoom),
+            Fit::Free => Zoom::Fixed(self.t.zoom),
         }
     }
 
@@ -486,15 +519,20 @@ impl Reader {
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
         self.remember_position();
+        for i in 0..self.tabs.len() {
+            if i != self.cur {
+                self.with_tab(i, |r| r.remember_position());
+            }
+        }
         self.positions.save();
     }
 
     /// Notes where the open document is shown (the page at the top of the view, and how far
     /// down it), so it reopens there.
     fn remember_position(&mut self) {
-        let (Some(doc), Some((_, l))) = (&self.doc, &self.layout) else { return };
+        let (Some(doc), Some((_, l))) = (&self.t.doc, &self.t.layout) else { return };
         let (vw, _) = self.view_dev();
-        if let Some(a) = Anchor::at(l, self.scroll, vw / 2.0, (layout::TOP * self.scale) as f64) {
+        if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (layout::TOP * self.scale) as f64) {
             self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32);
         }
     }
@@ -502,73 +540,253 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.password = None;
+        let key = path.to_string_lossy().to_lowercase();
+        let same = |t: &TabState| {
+            t.doc.as_ref().map(|d| &d.path).or(t.opening.as_ref()).is_some_and(|p| p.to_string_lossy().to_lowercase() == key)
+        };
+        if same(&self.t) {
+            return;
+        }
+        if let Some(i) = (0..self.tabs.len()).find(|&i| i != self.cur && same(&self.tabs[i])) {
+            self.switch_to(i, cx);
+            return;
+        }
+        if self.t.doc.is_some() || self.t.opening.is_some() {
+            self.new_tab(cx);
+        }
+        self.t.password = None;
         self.open_with(path, None, cx);
+    }
+
+    // ---- tabs --------------------------------------------------------------------------------
+
+    /// Runs `f` with tab `i` as the live tab (for a tab not shown), then puts things back.
+    fn with_tab<R>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        if i == self.cur {
+            return f(self);
+        }
+        std::mem::swap(&mut self.t, &mut self.tabs[i]);
+        let was = std::mem::replace(&mut self.background, true);
+        let r = f(self);
+        self.background = was;
+        std::mem::swap(&mut self.t, &mut self.tabs[i]);
+        r
+    }
+
+    /// Shows tab `i`.
+    fn switch_to(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i == self.cur || i >= self.tabs.len() {
+            return;
+        }
+        self.remember_position();
+        std::mem::swap(&mut self.t, &mut self.tabs[self.cur]);
+        std::mem::swap(&mut self.t, &mut self.tabs[i]);
+        self.cur = i;
+        self.after_switch(cx);
+    }
+
+    /// The window's shared parts follow the tab now shown.
+    fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.title_dirty = true;
+        self.press = None;
+        self.hover = Hover::None;
+        self.menu = None;
+        self.drag = None;
+        self.t.page_edit = false;
+        let q = self.t.find.query.clone();
+        self.find_input.update(cx, |i, cx| i.set_text(&q, cx));
+        self.pw_input.update(cx, |i, cx| i.set_text("", cx));
+        self.focus_pw = self.t.password.is_some();
+        self.focus_doc = !self.focus_pw;
+        self.worker.thumbs(vec![]);
+        self.t.side.wanted.clear();
+        self.t.side.target = 0.0;
+        self.t.side.t = 0.0;
+        if self.t.find.open {
+            self.restart_search(cx);
+        } else {
+            self.search_seq += 1;
+            self.worker.search(self.search_seq, None);
+        }
+        cx.notify();
+    }
+
+    /// A new empty tab after the current one, shown.
+    fn new_tab(&mut self, cx: &mut Context<Self>) {
+        let (fit, zoom) = (self.t.fit, self.t.zoom);
+        self.tabs.insert(self.cur + 1, TabState::new(fit, zoom, 0, None));
+        self.switch_to(self.cur + 1, cx);
+    }
+
+    /// Closes tab `i` (its document and what was drawn for it). The last tab leaves the window
+    /// empty, ready for another file.
+    fn close_tab(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if i != self.cur {
+            self.with_tab(i, |r| r.remember_position());
+            let ids = (self.tabs[i].doc_id, self.tabs[i].opening_id);
+            self.tabs.remove(i);
+            if i < self.cur {
+                self.cur -= 1;
+            }
+            self.forget_doc(ids.0, ids.1);
+            cx.notify();
+            return;
+        }
+        self.remember_position();
+        self.positions.save();
+        let ids = (self.t.doc_id, self.t.opening_id);
+        if self.tabs.len() == 1 {
+            let (fit, zoom) = (self.t.fit, self.t.zoom);
+            for (_, th) in self.t.side.thumbs.drain() {
+                self.to_drop.push(th.image);
+            }
+            self.t = TabState::new(fit, zoom, 0, None);
+            self.forget_doc(ids.0, ids.1);
+            self.after_switch(cx);
+            return;
+        }
+        for (_, th) in self.t.side.thumbs.drain() {
+            self.to_drop.push(th.image);
+        }
+        let next = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
+        std::mem::swap(&mut self.t, &mut self.tabs[next]);
+        self.tabs.remove(i);
+        self.cur = if next > i { next - 1 } else { next };
+        self.forget_doc(ids.0, ids.1);
+        self.after_switch(cx);
+    }
+
+    /// Closes a document on the PDF thread and drops its tiles.
+    fn forget_doc(&mut self, doc_id: u64, opening_id: u64) {
+        for id in [doc_id, opening_id] {
+            if id != 0 {
+                self.worker.close(id);
+                let keys: Vec<TileKey> = self.tiles.keys().filter(|k| k.doc == id).copied().collect();
+                for k in keys {
+                    if let Some(t) = self.tiles.remove(&k) {
+                        self.tile_bytes -= t.bytes;
+                        self.to_drop.push(t.image);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether document `id` belongs to an open tab.
+    fn has_doc(&self, id: u64) -> bool {
+        self.t.doc_id == id || self.tabs.iter().any(|t| t.doc_id == id)
+    }
+
+    /// The tab a message belongs to: by document id (or the id being opened).
+    fn tab_of(&self, id: u64, opening: bool) -> Option<usize> {
+        let m = |t: &TabState| if opening { t.opening_id == id } else { t.doc_id == id };
+        if m(&self.t) {
+            return Some(self.cur);
+        }
+        (0..self.tabs.len()).find(|&i| i != self.cur && m(&self.tabs[i]))
+    }
+
+    fn tab_name(t: &TabState) -> String {
+        match (&t.doc, &t.opening) {
+            (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => "New tab".into(),
+        }
     }
 
     fn open_with(&mut self, path: PathBuf, password: Option<String>, cx: &mut Context<Self>) {
         self.remember_position();
         self.positions.save();
-        self.opening_id = self.opening_id.max(self.doc_id) + 1;
-        self.worker.open(self.opening_id, path.clone(), password);
-        self.opening = Some(path);
-        self.error = None;
+        self.next_id += 1;
+        self.t.opening_id = self.next_id;
+        self.worker.open(self.t.opening_id, path.clone(), password);
+        self.t.opening = Some(path);
+        self.t.error = None;
         cx.notify();
     }
 
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        let route = match &msg {
+            Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
+            Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
+            _ => None,
+        };
+        match route {
+            Some(Some(i)) if i != self.cur => self.with_tab(i, |r| r.on_msg_live(msg, cx)),
+            Some(None) => {
+                if let Msg::Thumb { image, .. } = msg {
+                    self.to_drop.push(image);
+                }
+            }
+            _ => self.on_msg_live(msg, cx),
+        }
+    }
+
+    fn on_msg_live(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
-            Msg::Opened { doc, info } if doc == self.opening_id => {
+            Msg::Opened { doc, info } if doc == self.t.opening_id => {
                 trace::mark("window has document");
-                self.doc_id = doc;
-                self.doc = Some(info);
-                self.opening = None;
-                self.error = None;
+                if self.t.doc_id != 0 && self.t.doc_id != doc {
+                    let old = self.t.doc_id;
+                    self.forget_doc(old, 0);
+                }
+                self.t.doc_id = doc;
+                self.t.doc = Some(info);
+                self.t.opening = None;
+                self.t.error = None;
                 // (fit and zoom stay as they are: a new document opens as the last one was left)
-                self.scroll = (0.0, 0.0);
-                self.target = None;
-                self.layout = None;
-                self.anchor = None;
-                self.wanted.clear();
+                self.t.scroll = (0.0, 0.0);
+                self.t.target = None;
+                self.t.layout = None;
+                self.t.anchor = None;
                 self.title_dirty = true;
-                self.first_page_shown = false;
-                self.layers.clear();
-                self.layers_asked.clear();
-                self.selection = None;
-                self.press = None;
-                self.hover = Hover::None;
-                self.menu = None;
-                self.page_edit = false;
-                self.password = None;
-                if let Some(d) = &self.doc {
-                    self.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
+                self.t.first_page_shown = false;
+                self.t.layers.clear();
+                self.t.layers_asked.clear();
+                self.t.selection = None;
+                if !self.background {
+                    self.wanted.clear();
+                    self.press = None;
+                    self.hover = Hover::None;
+                    self.menu = None;
+                }
+                self.t.page_edit = false;
+                self.t.password = None;
+                if let Some(d) = &self.t.doc {
+                    self.t.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
                 }
                 self.restart_search(cx);
-                for (_, th) in self.side.thumbs.drain() {
+                for (_, th) in self.t.side.thumbs.drain() {
                     self.to_drop.push(th.image);
                 }
-                self.side = Side::new();
+                self.t.side = Side::new();
             }
-            Msg::OpenFailed { doc, path, error } if doc == self.opening_id => {
-                // (the PDF thread has closed the document shown before)
-                self.doc_id = doc;
-                self.doc = None;
-                self.opening = None;
-                self.selection = None;
+            Msg::OpenFailed { doc, path, error } if doc == self.t.opening_id => {
+                if self.t.doc_id != 0 && self.t.doc_id != doc {
+                    let old = self.t.doc_id;
+                    self.forget_doc(old, 0);
+                }
+                self.t.doc_id = doc;
+                self.t.doc = None;
+                self.t.opening = None;
+                self.t.selection = None;
                 if error == OpenError::Password && trace::bench_file().is_none() {
                     // ask for the password (again, if one was just tried)
-                    let wrong = self.password.as_ref().is_some_and(|p| p.path == path);
-                    if !wrong {
+                    let wrong = self.t.password.as_ref().is_some_and(|p| p.path == path);
+                    if !wrong && !self.background {
                         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
                     }
-                    self.password = Some(PasswordPrompt { path, wrong });
-                    self.focus_pw = true;
-                    self.error = None;
+                    self.t.password = Some(PasswordPrompt { path, wrong });
+                    self.focus_pw = !self.background;
+                    self.t.error = None;
                 } else {
-                    self.password = None;
-                    self.error = Some((error, path));
+                    self.t.password = None;
+                    self.t.error = Some((error, path));
                 }
-                self.layout = None;
+                self.t.layout = None;
                 self.title_dirty = true;
                 if trace::bench_file().is_some() {
                     trace::mark("open failed");
@@ -576,7 +794,7 @@ impl Reader {
                     cx.quit();
                 }
             }
-            Msg::Tile { key, image, bytes } if key.doc == self.doc_id => {
+            Msg::Tile { key, image, bytes } if self.has_doc(key.doc) => {
                 if self.tiles.is_empty() {
                     trace::mark("first tile");
                 }
@@ -587,17 +805,17 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
-            Msg::Thumb { doc, page, w, h, image } if doc == self.doc_id => {
-                if let Some(old) = self.side.thumbs.insert(page, Thumb { w, h, image, used: self.frame }) {
+            Msg::Thumb { doc, page, w, h, image } if doc == self.t.doc_id => {
+                if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, image, used: self.frame }) {
                     self.to_drop.push(old.image);
                 }
             }
             Msg::Thumb { image, .. } => self.to_drop.push(image),
-            Msg::Outline { doc, items } if doc == self.doc_id => self.side.outline = Some(items),
-            Msg::Layer { doc, page, layer } if doc == self.doc_id => {
-                self.layers.insert(page, layer);
+            Msg::Outline { doc, items } if doc == self.t.doc_id => self.t.side.outline = Some(items),
+            Msg::Layer { doc, page, layer } if doc == self.t.doc_id => {
+                self.t.layers.insert(page, layer);
             }
-            Msg::Copied { doc, text } if doc == self.doc_id => {
+            Msg::Copied { doc, text } if doc == self.t.doc_id => {
                 let n = text.chars().filter(|c| !c.is_whitespace()).count();
                 if n == 0 {
                     self.show_toast("There's no text to copy here (the page may be a scan)".into(), cx);
@@ -606,17 +824,17 @@ impl Reader {
                     self.show_toast("Copied".into(), cx);
                 }
             }
-            Msg::Found { id, page, hits } if id == self.find.id => {
-                self.find.total += hits.len();
-                self.find.hits.insert(page, hits);
-                if self.find.current.is_none() {
-                    self.find.current = Some((page, 0));
-                    self.find.reveal = true;
+            Msg::Found { id, page, hits } if id == self.t.find.id => {
+                self.t.find.total += hits.len();
+                self.t.find.hits.insert(page, hits);
+                if self.t.find.current.is_none() {
+                    self.t.find.current = Some((page, 0));
+                    self.t.find.reveal = true;
                 }
             }
-            Msg::Searched { id, done, total } if id == self.find.id => self.find.progress = (done, total),
-            Msg::HitRects { id, page, rects } if id == self.find.id => {
-                self.find.rects.insert(page, rects);
+            Msg::Searched { id, done, total } if id == self.t.find.id => self.t.find.progress = (done, total),
+            Msg::HitRects { id, page, rects } if id == self.t.find.id => {
+                self.t.find.rects.insert(page, rects);
             }
             Msg::Printed { result } => {
                 self.printing = false;
@@ -634,26 +852,27 @@ impl Reader {
     // ---- search ----------------------------------------------------------------------------
 
     fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find.open = true;
+        self.t.find.open = true;
         self.find_input.update(cx, |i, cx| i.select_all_text(cx));
         let handle = gpui::Focusable::focus_handle(self.find_input.read(cx), cx);
         window.focus(&handle);
-        if !self.find.query.is_empty() && self.find.hits.is_empty() {
+        if !self.t.find.query.is_empty() && self.t.find.hits.is_empty() {
             self.restart_search(cx);
         }
         cx.notify();
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.find.open {
+        if !self.t.find.open {
             return;
         }
-        self.find.open = false;
-        self.find.id += 1;
-        self.worker.search(self.find.id, None);
-        let query = std::mem::take(&mut self.find.query);
-        self.find = Finder { id: self.find.id, query, ..Finder::default() };
-        self.find.hits.clear();
+        self.t.find.open = false;
+        self.search_seq += 1;
+        self.t.find.id = self.search_seq;
+        self.worker.search(self.t.find.id, None);
+        let query = std::mem::take(&mut self.t.find.query);
+        self.t.find = Finder { id: self.t.find.id, query, ..Finder::default() };
+        self.t.find.hits.clear();
         window.focus(&self.focus);
         cx.notify();
     }
@@ -661,18 +880,22 @@ impl Reader {
     /// Starts the search again for the current query (it changed, or another document opened),
     /// from the page on screen on.
     fn restart_search(&mut self, cx: &mut Context<Self>) {
-        let id = self.find.id + 1;
-        let query = std::mem::take(&mut self.find.query);
-        let open = self.find.open;
-        self.find = Finder { id, query, open, ..Finder::default() };
-        let folded = search::fold_query(&self.find.query);
-        match &self.doc {
+        self.search_seq += 1;
+        let id = self.search_seq;
+        let query = std::mem::take(&mut self.t.find.query);
+        let open = self.t.find.open;
+        self.t.find = Finder { id, query, open, ..Finder::default() };
+        let folded = search::fold_query(&self.t.find.query);
+        if self.background {
+            return; // (a tab not shown searches when it is shown again)
+        }
+        match &self.t.doc {
             Some(doc) if open && !folded.is_empty() => {
                 let n = doc.pages.len() as u32;
                 let start = (self.current_page() as u32).min(n.saturating_sub(1));
                 let order: Vec<u32> = (start..n).chain(0..start).collect();
-                self.find.progress = (0, order.len());
-                self.worker.search(id, Some(SearchJob { id, doc: self.doc_id, query: folded, order, next: 0 }));
+                self.t.find.progress = (0, order.len());
+                self.worker.search(id, Some(SearchJob { id, doc: self.t.doc_id, query: folded, order, next: 0 }));
             }
             _ => self.worker.search(id, None),
         }
@@ -680,43 +903,43 @@ impl Reader {
     }
 
     fn find_step(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.find.open {
+        if !self.t.find.open {
             self.open_find(window, cx);
             return;
         }
-        self.find.step(dir);
+        self.t.find.step(dir);
         cx.notify();
     }
 
     /// Asks for the hit rectangles of `pages` that have hits, and brings the current hit into
     /// view when it changed. Called while preparing a frame.
     fn find_frame(&mut self, l: &Layout, visible: std::ops::Range<usize>, window: &mut Window) {
-        if self.find.hits.is_empty() {
+        if self.t.find.hits.is_empty() {
             return;
         }
-        let mut ask: Vec<u32> = visible.map(|p| p as u32).filter(|p| self.find.hits.contains_key(p)).collect();
-        if let Some((p, _)) = self.find.current {
+        let mut ask: Vec<u32> = visible.map(|p| p as u32).filter(|p| self.t.find.hits.contains_key(p)).collect();
+        if let Some((p, _)) = self.t.find.current {
             ask.push(p);
         }
         for p in ask {
-            if !self.find.rects.contains_key(&p) && self.find.asked.insert(p) {
-                let hits = self.find.hits[&p].clone();
-                self.worker.rects(RectsJob { id: self.find.id, doc: self.doc_id, page: p, hits });
+            if !self.t.find.rects.contains_key(&p) && self.t.find.asked.insert(p) {
+                let hits = self.t.find.hits[&p].clone();
+                self.worker.rects(RectsJob { id: self.t.find.id, doc: self.t.doc_id, page: p, hits });
             }
         }
-        let Some((p, i)) = self.find.current.filter(|_| self.find.reveal) else { return };
+        let Some((p, i)) = self.t.find.current.filter(|_| self.t.find.reveal) else { return };
         let Some(page) = l.pages.get(p as usize).copied() else { return };
         let (vw, vh) = self.view_dev();
         let margin = (48.0 * self.scale) as f64;
         let bottom = (layout::BOTTOM * self.scale) as f64;
-        let base = self.target.unwrap_or(self.scroll);
-        let to = match self.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
+        let base = self.t.target.unwrap_or(self.t.scroll);
+        let to = match self.t.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
             Some(rs) => {
                 let x0 = rs.iter().map(|r| r[0]).fold(1.0f32, f32::min) as f64 * page.w as f64 + page.x as f64;
                 let x1 = rs.iter().map(|r| r[2]).fold(0.0f32, f32::max) as f64 * page.w as f64 + page.x as f64;
                 let y0 = rs.iter().map(|r| r[1]).fold(1.0f32, f32::min) as f64 * page.h as f64 + page.y as f64;
                 let y1 = rs.iter().map(|r| r[3]).fold(0.0f32, f32::max) as f64 * page.h as f64 + page.y as f64;
-                self.find.reveal = false;
+                self.t.find.reveal = false;
                 let y_ok = y0 >= base.1 + margin && y1 <= base.1 + vh - bottom;
                 let x_ok = x0 >= base.0 + margin / 2.0 && x1 <= base.0 + vw - margin / 2.0;
                 if y_ok && x_ok {
@@ -735,12 +958,12 @@ impl Reader {
                 (base.0, top - (layout::TOP * self.scale) as f64)
             }
         };
-        self.target = Some(self.clamp(to));
+        self.t.target = Some(self.clamp(to));
         window.request_animation_frame();
     }
 
     fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let f = &self.find;
+        let f = &self.t.find;
         let (count, count_color) = if f.query.trim().is_empty() {
             (String::new(), t.text3)
         } else if f.total == 0 {
@@ -797,12 +1020,12 @@ impl Reader {
     /// The page under a window position and the point on it as fractions (0..1). With `clamp`,
     /// a point beside or between pages counts for the nearest page (and is kept on it).
     fn page_point(&self, x: f32, y: f32, clamp: bool) -> Option<(usize, f32, f32)> {
-        let (_, l) = self.layout.as_ref()?;
+        let (_, l) = self.t.layout.as_ref()?;
         if l.pages.is_empty() {
             return None;
         }
-        let dx = x as f64 * self.scale as f64 + self.scroll.0;
-        let dy = (y - TITLE_H) as f64 * self.scale as f64 + self.scroll.1;
+        let dx = x as f64 * self.scale as f64 + self.t.scroll.0;
+        let dy = (y - TITLE_H) as f64 * self.scale as f64 + self.t.scroll.1;
         let mut i = l.page_at(dy as i32);
         if clamp && i + 1 < l.pages.len() {
             // in the gap below a page: the nearer of the two
@@ -824,20 +1047,20 @@ impl Reader {
     fn request_layers(&mut self, visible: std::ops::Range<usize>) {
         for p in visible.clone() {
             let p = p as u32;
-            if !self.layers.contains_key(&p) && self.layers_asked.insert(p) {
-                self.worker.layer(self.doc_id, p);
+            if !self.t.layers.contains_key(&p) && self.t.layers_asked.insert(p) {
+                self.worker.layer(self.t.doc_id, p);
             }
         }
-        if self.layers.len() > 48 {
+        if self.t.layers.len() > 48 {
             let keep = |p: u32| (p as i64 - visible.start as i64).abs() < 24;
-            self.layers.retain(|&p, _| keep(p));
-            self.layers_asked.retain(|&p| keep(p));
+            self.t.layers.retain(|&p, _| keep(p));
+            self.t.layers_asked.retain(|&p| keep(p));
         }
     }
 
     fn on_doc_right(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        if self.doc.is_some() {
+        if self.t.doc.is_some() {
             self.menu = Some((ev.position.x.into(), ev.position.y.into()));
             cx.notify();
         }
@@ -846,14 +1069,14 @@ impl Reader {
     fn follow(&mut self, target: Target, cx: &mut Context<Self>) {
         match target {
             Target::Page { page, y } => {
-                let Some((_, l)) = &self.layout else { return };
+                let Some((_, l)) = &self.t.layout else { return };
                 let Some(p) = l.pages.get(page as usize).copied() else { return };
                 let top = (layout::TOP * self.scale) as f64;
                 let y = match y {
                     Some(f) => p.y as f64 + f as f64 * p.h as f64 - top,
                     None => p.y as f64 - top,
                 };
-                let x = self.target.unwrap_or(self.scroll).0;
+                let x = self.t.target.unwrap_or(self.t.scroll).0;
                 self.scroll_to((x, y), true, cx);
             }
             Target::Uri(uri) => {
@@ -867,24 +1090,24 @@ impl Reader {
     }
 
     fn copy_selection(&mut self) {
-        if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+        if let Some(sel) = self.t.selection.filter(|s| !s.is_empty()) {
             let (a, b) = sel.ordered();
-            self.worker.copy(self.doc_id, a, b);
+            self.worker.copy(self.t.doc_id, a, b);
         }
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else { return };
+        let Some(doc) = &self.t.doc else { return };
         let last = doc.pages.len().saturating_sub(1) as u32;
-        self.selection = Some(Selection { anchor: Caret { page: 0, pos: 0 }, focus: Caret { page: last, pos: u32::MAX } });
+        self.t.selection = Some(Selection { anchor: Caret { page: 0, pos: 0 }, focus: Caret { page: last, pos: u32::MAX } });
         cx.notify();
     }
 
     fn start_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_none() {
+        if self.t.doc.is_none() {
             return;
         }
-        self.page_edit = true;
+        self.t.page_edit = true;
         let n = (self.current_page() + 1).to_string();
         self.page_input.update(cx, |i, cx| i.set_text(&n, cx));
         let handle = gpui::Focusable::focus_handle(self.page_input.read(cx), cx);
@@ -893,14 +1116,14 @@ impl Reader {
     }
 
     fn end_page_edit(&mut self, go: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.page_edit {
+        if !self.t.page_edit {
             return;
         }
-        self.page_edit = false;
+        self.t.page_edit = false;
         if go {
             let text = self.page_input.read(cx).content.to_string();
             let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-            if let (Ok(n), Some(doc)) = (digits.parse::<usize>(), &self.doc) {
+            if let (Ok(n), Some(doc)) = (digits.parse::<usize>(), &self.t.doc) {
                 let page = n.clamp(1, doc.pages.len()) - 1;
                 self.go_to_page(page, cx);
             }
@@ -910,7 +1133,7 @@ impl Reader {
     }
 
     fn submit_password(&mut self, cx: &mut Context<Self>) {
-        let Some(prompt) = &self.password else { return };
+        let Some(prompt) = &self.t.password else { return };
         let pw = self.pw_input.read(cx).content.to_string();
         if pw.is_empty() {
             return;
@@ -922,19 +1145,19 @@ impl Reader {
 
     fn cancel_password(&mut self, cx: &mut Context<Self>) {
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
-        if let Some(p) = self.password.take() {
-            self.error = Some((OpenError::Password, p.path));
+        if let Some(p) = self.t.password.take() {
+            self.t.error = Some((OpenError::Password, p.path));
             cx.notify();
         }
     }
 
     /// Enter in a text field: go to the page typed, open with the password, or find the next hit.
     fn on_submit(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page_edit {
+        if self.t.page_edit {
             self.end_page_edit(true, window, cx);
-        } else if self.password.is_some() {
+        } else if self.t.password.is_some() {
             self.submit_password(cx);
-        } else if self.find.open {
+        } else if self.t.find.open {
             self.find_step(if back { -1 } else { 1 }, window, cx);
         }
     }
@@ -943,19 +1166,19 @@ impl Reader {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
             cx.notify();
-        } else if self.page_edit {
+        } else if self.t.page_edit {
             self.end_page_edit(false, window, cx);
-        } else if self.password.is_some() {
+        } else if self.t.password.is_some() {
             self.cancel_password(cx);
-        } else if self.find.open {
+        } else if self.t.find.open {
             self.close_find(window, cx);
-        } else if self.selection.take().is_some() {
+        } else if self.t.selection.take().is_some() {
             cx.notify();
         }
     }
 
     fn context_menu(&self, t: &Theme, at: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
-        let can_copy = self.selection.is_some_and(|s| !s.is_empty());
+        let can_copy = self.t.selection.is_some_and(|s| !s.is_empty());
         let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
             let (hover, text, text3) = (t.hover, t.text, t.text3);
             div()
@@ -1032,7 +1255,7 @@ impl Reader {
     }
 
     fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let prompt = self.password.as_ref()?;
+        let prompt = self.t.password.as_ref()?;
         let name = prompt.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         Some(
@@ -1106,30 +1329,30 @@ impl Reader {
 
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
     fn poke_side(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else { return };
-        if doc.pages.len() < 2 && self.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
+        let Some(doc) = &self.t.doc else { return };
+        if doc.pages.len() < 2 && self.t.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
             return;
         }
-        self.side.poked = Instant::now();
-        if self.side.target < 1.0 {
-            self.side.target = 1.0;
+        self.t.side.poked = Instant::now();
+        if self.t.side.target < 1.0 {
+            self.t.side.target = 1.0;
             cx.notify();
         }
-        if !self.side.outline_asked {
-            self.side.outline_asked = true;
-            self.worker.outline(self.doc_id);
+        if !self.t.side.outline_asked {
+            self.t.side.outline_asked = true;
+            self.worker.outline(self.t.doc_id);
         }
-        if !self.side.hide_pending {
-            self.side.hide_pending = true;
+        if !self.t.side.hide_pending {
+            self.t.side.hide_pending = true;
             cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let done = this
                     .update(cx, |r, cx| {
-                        if r.side.hovered || r.drag.is_some() || r.side.poked.elapsed() < HIDE_AFTER {
+                        if r.t.side.hovered || r.drag.is_some() || r.t.side.poked.elapsed() < HIDE_AFTER {
                             return false;
                         }
-                        r.side.target = 0.0;
-                        r.side.hide_pending = false;
+                        r.t.side.target = 0.0;
+                        r.t.side.hide_pending = false;
                         cx.notify();
                         true
                     })
@@ -1143,9 +1366,9 @@ impl Reader {
     }
 
     fn side_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.side.hovered = hovered;
+        self.t.side.hovered = hovered;
         if hovered {
-            self.side.target = 1.0;
+            self.t.side.target = 1.0;
         } else {
             self.poke_side(cx);
         }
@@ -1155,7 +1378,7 @@ impl Reader {
     /// Moves the panel toward where it is heading: in with ease-out over ~0.2 s, away a little
     /// slower. Costs nothing while it rests.
     fn step_side(&mut self, window: &mut Window) {
-        let s = &mut self.side;
+        let s = &mut self.t.side;
         if s.t == s.target {
             s.last_step = None;
             return;
@@ -1169,7 +1392,7 @@ impl Reader {
 
     /// The size a page is drawn at in the panel (logical pixels).
     fn thumb_size(&self, page: usize) -> (f32, f32) {
-        let (w, h) = self.doc.as_ref().and_then(|d| d.pages.get(page).copied()).unwrap_or((612.0, 792.0));
+        let (w, h) = self.t.doc.as_ref().and_then(|d| d.pages.get(page).copied()).unwrap_or((612.0, 792.0));
         let k = (THUMB_BOX.0 / w).min(THUMB_BOX.1 / h);
         ((w * k).round().max(8.0), (h * k).round().max(8.0))
     }
@@ -1184,13 +1407,13 @@ impl Reader {
             .map(|i| {
                 let (w, h) = self.thumb_size(i);
                 let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-                let image = match self.side.thumbs.get_mut(&(i as u32)) {
+                let image = match self.t.side.thumbs.get_mut(&(i as u32)) {
                     Some(th) if th.w == dw && th.h == dh => {
                         th.used = self.frame;
                         Some(th.image.clone())
                     }
                     _ => {
-                        missing.push((self.doc_id, i as u32, dw, dh));
+                        missing.push((self.t.doc_id, i as u32, dw, dh));
                         None
                     }
                 };
@@ -1232,17 +1455,17 @@ impl Reader {
             })
             .collect();
         // a few rows beyond the view too, so scrolling the list shows pages at once
-        let n = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
+        let n = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
         for i in range.end..(range.end + 3).min(n) {
             let (w, h) = self.thumb_size(i);
             let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-            if !self.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh) {
-                missing.push((self.doc_id, i as u32, dw, dh));
+            if !self.t.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh) {
+                missing.push((self.t.doc_id, i as u32, dw, dh));
             }
         }
         let pages: Vec<u32> = missing.iter().map(|m| m.1).collect();
-        if pages != self.side.wanted {
-            self.side.wanted = pages;
+        if pages != self.t.side.wanted {
+            self.t.side.wanted = pages;
             self.worker.thumbs(missing);
         }
         rows
@@ -1250,13 +1473,13 @@ impl Reader {
 
     /// The outline entry the reader is in: the last one starting at or before the current page.
     fn current_section(&self) -> Option<usize> {
-        let items = self.side.outline.as_ref()?;
+        let items = self.t.side.outline.as_ref()?;
         let page = self.current_page() as u32;
         items.iter().rposition(|it| matches!(it.target, Some(Target::Page { page: p, .. }) if p <= page))
     }
 
     fn toc_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(items) = self.side.outline.clone() else { return vec![] };
+        let Some(items) = self.t.side.outline.clone() else { return vec![] };
         let here = self.current_section();
         range
             .filter_map(|i| items.get(i).map(|it| (i, it.clone())))
@@ -1289,22 +1512,22 @@ impl Reader {
     }
 
     fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let e = 1.0 - (1.0 - self.side.t).powi(3); // ease-out
+        let e = 1.0 - (1.0 - self.t.side.t).powi(3); // ease-out
         let x = 12.0 - (1.0 - e) * (SIDE_W + 24.0);
-        let pages = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
-        let has_toc = self.side.outline.as_ref().is_some_and(|o| !o.is_empty());
-        let contents = self.side.contents && has_toc;
-        let toc_len = self.side.outline.as_ref().map(|o| o.len()).unwrap_or(0);
+        let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
+        let has_toc = self.t.side.outline.as_ref().is_some_and(|o| !o.is_empty());
+        let contents = self.t.side.contents && has_toc;
+        let toc_len = self.t.side.outline.as_ref().map(|o| o.len()).unwrap_or(0);
         // keep the current page (or section) in the middle of the list while reading
         let current = self.current_page();
-        if !self.side.hovered && self.side.followed != Some((current, contents)) {
-            self.side.followed = Some((current, contents));
+        if !self.t.side.hovered && self.t.side.followed != Some((current, contents)) {
+            self.t.side.followed = Some((current, contents));
             if contents {
                 if let Some(s) = self.current_section() {
-                    self.side.toc.scroll_to_item(s, ScrollStrategy::Center);
+                    self.t.side.toc.scroll_to_item(s, ScrollStrategy::Center);
                 }
             } else {
-                self.side.pages.scroll_to_item(current, ScrollStrategy::Center);
+                self.t.side.pages.scroll_to_item(current, ScrollStrategy::Center);
             }
         }
         let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
@@ -1324,8 +1547,8 @@ impl Reader {
                 .when(!on, move |d| d.hover(move |s| s.bg(hover)))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.side.contents = id == "tab-toc";
-                    this.side.followed = None;
+                    this.t.side.contents = id == "tab-toc";
+                    this.t.side.followed = None;
                     cx.notify();
                 }))
         };
@@ -1371,12 +1594,12 @@ impl Reader {
             .child(
                 div().flex_1().min_h_0().child(if contents {
                     uniform_list("toc", toc_len, cx.processor(move |this, range, _, cx| this.toc_rows(range, &theme2, cx)))
-                        .track_scroll(self.side.toc.clone())
+                        .track_scroll(self.t.side.toc.clone())
                         .size_full()
                         .into_any_element()
                 } else {
                     uniform_list("pages", pages, cx.processor(move |this, range, _, cx| this.thumb_rows(range, &theme, cx)))
-                        .track_scroll(self.side.pages.clone())
+                        .track_scroll(self.t.side.pages.clone())
                         .size_full()
                         .into_any_element()
                 }),
@@ -1385,13 +1608,13 @@ impl Reader {
 
     /// Frees small pages beyond MAX_THUMBS, the least recently shown first.
     fn evict_thumbs(&mut self, window: &mut Window) {
-        if self.side.thumbs.len() <= MAX_THUMBS {
+        if self.t.side.thumbs.len() <= MAX_THUMBS {
             return;
         }
-        let mut old: Vec<(u64, u32)> = self.side.thumbs.iter().map(|(p, th)| (th.used, *p)).collect();
+        let mut old: Vec<(u64, u32)> = self.t.side.thumbs.iter().map(|(p, th)| (th.used, *p)).collect();
         old.sort_unstable();
-        for (_, p) in old.into_iter().take(self.side.thumbs.len() - MAX_THUMBS) {
-            if let Some(th) = self.side.thumbs.remove(&p) {
+        for (_, p) in old.into_iter().take(self.t.side.thumbs.len() - MAX_THUMBS) {
+            if let Some(th) = self.t.side.thumbs.remove(&p) {
                 let _ = window.drop_image(th.image);
             }
         }
@@ -1438,7 +1661,7 @@ impl Reader {
     }
 
     fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else { return };
+        let Some(doc) = &self.t.doc else { return };
         if self.printing || self.asking {
             return;
         }
@@ -1447,7 +1670,7 @@ impl Reader {
         let count = doc.pages.len() as u32;
         let current = self.current_page() as u32;
         let name = doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
-        let doc_id = self.doc_id;
+        let doc_id = self.t.doc_id;
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
@@ -1459,7 +1682,7 @@ impl Reader {
                 r.asking = false;
                 // (a choice not used, e.g. another document opened meanwhile, deletes its DC)
                 if let Some(mut c) = chosen {
-                    if r.doc_id == doc_id {
+                    if r.t.doc_id == doc_id {
                         let n = c.pages.len();
                         let (dc, pages) = (c.take_dc(), std::mem::take(&mut c.pages));
                         r.worker.print(PrintJob {
@@ -1488,14 +1711,14 @@ impl Reader {
     }
 
     fn current_page(&self) -> usize {
-        match &self.layout {
-            Some((_, l)) => l.page_at((self.scroll.1 + self.view_dev().1 / 2.0) as i32),
+        match &self.t.layout {
+            Some((_, l)) => l.page_at((self.t.scroll.1 + self.view_dev().1 / 2.0) as i32),
             None => 0,
         }
     }
 
     fn clamp(&self, s: (f64, f64)) -> (f64, f64) {
-        let Some((_, l)) = &self.layout else { return (0.0, 0.0) };
+        let Some((_, l)) = &self.t.layout else { return (0.0, 0.0) };
         let (vw, vh) = self.view_dev();
         let (mx, my) = l.max_scroll(vw as i32, vh as i32);
         (s.0.clamp(0.0, mx), s.1.clamp(0.0, my))
@@ -1504,39 +1727,39 @@ impl Reader {
     /// Scroll by (dx, dy) device pixels; `smooth` glides there (wheel notches, keys).
     fn scroll_by(&mut self, dx: f64, dy: f64, smooth: bool, cx: &mut Context<Self>) {
         self.poke_side(cx);
-        let from = if smooth { self.target.unwrap_or(self.scroll) } else { self.scroll };
+        let from = if smooth { self.t.target.unwrap_or(self.t.scroll) } else { self.t.scroll };
         self.scroll_to((from.0 + dx, from.1 + dy), smooth, cx);
     }
 
     fn scroll_to(&mut self, to: (f64, f64), smooth: bool, cx: &mut Context<Self>) {
         let to = self.clamp(to);
         if smooth {
-            self.target = Some(to);
+            self.t.target = Some(to);
         } else {
-            self.target = None;
-            self.scroll = to;
+            self.t.target = None;
+            self.t.scroll = to;
         }
         cx.notify();
     }
 
     fn zoom_to(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
-        let Some((_, l)) = &self.layout else { return };
+        let Some((_, l)) = &self.t.layout else { return };
         let (vw, vh) = self.view_dev();
         let (ax, ay) = at.unwrap_or((vw / 2.0, vh / 2.0));
-        let base = self.target.take().unwrap_or(self.scroll);
-        self.scroll = base;
-        self.anchor = Anchor::at(l, base, ax, ay);
-        self.zoom = zoom.clamp(layout::MIN_ZOOM, layout::MAX_ZOOM);
-        self.fit = Fit::Free;
+        let base = self.t.target.take().unwrap_or(self.t.scroll);
+        self.t.scroll = base;
+        self.t.anchor = Anchor::at(l, base, ax, ay);
+        self.t.zoom = zoom.clamp(layout::MIN_ZOOM, layout::MAX_ZOOM);
+        self.t.fit = Fit::Free;
         cx.notify();
     }
 
     fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
-        if let Some((_, l)) = &self.layout {
+        if let Some((_, l)) = &self.t.layout {
             // keep the page in view, its top at the top of the window
             let page = self.current_page();
             let (vw, _) = self.view_dev();
-            self.anchor = Some(Anchor {
+            self.t.anchor = Some(Anchor {
                 page,
                 fx: 0.5,
                 fy: 0.0,
@@ -1545,8 +1768,8 @@ impl Reader {
             });
             let _ = l;
         }
-        self.target = None;
-        self.fit = fit;
+        self.t.target = None;
+        self.t.fit = fit;
         cx.notify();
     }
 
@@ -1556,15 +1779,15 @@ impl Reader {
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        let Some((_, l)) = &self.layout else { return };
+        let Some((_, l)) = &self.t.layout else { return };
         let Some(p) = l.pages.get(page) else { return };
         let y = p.y as f64 - (layout::TOP * self.scale) as f64;
-        let x = self.target.unwrap_or(self.scroll).0;
+        let x = self.t.target.unwrap_or(self.t.scroll).0;
         self.scroll_to((x, y), true, cx);
     }
 
     fn sideways(&mut self, dir: i32, cx: &mut Context<Self>) {
-        let wide = self.layout.as_ref().is_some_and(|(_, l)| l.width as f64 > self.view_dev().0);
+        let wide = self.t.layout.as_ref().is_some_and(|(_, l)| l.width as f64 > self.view_dev().0);
         if wide {
             self.scroll_by(dir as f64 * (LINE * 2.0 * self.scale) as f64, 0.0, true, cx);
         } else {
@@ -1576,7 +1799,7 @@ impl Reader {
     }
 
     fn on_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_none() {
+        if self.t.doc.is_none() {
             return;
         }
         let d = ev.delta.pixel_delta(px(LINE));
@@ -1588,7 +1811,7 @@ impl Reader {
                     (f32::from(ev.position.x) * self.scale) as f64,
                     ((f32::from(ev.position.y) - TITLE_H) * self.scale) as f64,
                 );
-                self.zoom_to(self.zoom * factor, Some(at), cx);
+                self.zoom_to(self.t.zoom * factor, Some(at), cx);
             }
             return;
         }
@@ -1599,7 +1822,7 @@ impl Reader {
     fn on_doc_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         self.menu = None;
-        if self.doc.is_none() {
+        if self.t.doc.is_none() {
             return;
         }
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
@@ -1612,7 +1835,7 @@ impl Reader {
         };
         self.clicks = Some((now, pos, count));
         let hit = self.page_point(pos.0, pos.1, false);
-        let layer = hit.and_then(|(p, _, _)| self.layers.get(&(p as u32)).cloned());
+        let layer = hit.and_then(|(p, _, _)| self.t.layers.get(&(p as u32)).cloned());
         if let (Some((page, fx, fy)), Some(layer)) = (hit, layer) {
             let page = page as u32;
             if let Some(link) = layer.link_at(fx, fy).filter(|_| count == 1 && !ev.modifiers.shift) {
@@ -1624,26 +1847,26 @@ impl Reader {
                     n if n >= 3 => layer.line_at(i),
                     _ => {
                         let c = Caret { page, pos: layer.caret_near(fx, fy) };
-                        match self.selection.filter(|_| ev.modifiers.shift) {
-                            Some(s) => self.selection = Some(Selection { anchor: s.anchor, focus: c }),
-                            None => self.selection = Some(Selection { anchor: c, focus: c }),
+                        match self.t.selection.filter(|_| ev.modifiers.shift) {
+                            Some(s) => self.t.selection = Some(Selection { anchor: s.anchor, focus: c }),
+                            None => self.t.selection = Some(Selection { anchor: c, focus: c }),
                         }
                         self.drag = Some(Drag::Select);
-                        self.target = None;
+                        self.t.target = None;
                         cx.notify();
                         return;
                     }
                 };
-                self.selection = Some(Selection { anchor: Caret { page, pos: a }, focus: Caret { page, pos: b } });
+                self.t.selection = Some(Selection { anchor: Caret { page, pos: a }, focus: Caret { page, pos: b } });
                 cx.notify();
                 return;
             }
         }
         if self.press.is_none() && !ev.modifiers.shift {
-            self.selection = None;
+            self.t.selection = None;
         }
-        self.drag = Some(Drag::Pan { mouse: pos, scroll: self.scroll });
-        self.target = None;
+        self.drag = Some(Drag::Pan { mouse: pos, scroll: self.t.scroll });
+        self.t.target = None;
         cx.notify();
     }
 
@@ -1673,9 +1896,9 @@ impl Reader {
 
     fn hover_at(&self, x: f32, y: f32) -> Hover {
         let mut hover = Hover::None;
-        if self.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.password.is_none() {
+        if self.t.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.t.password.is_none() {
             if let Some((p, fx, fy)) = self.page_point(x, y, false) {
-                if let Some(layer) = self.layers.get(&(p as u32)) {
+                if let Some(layer) = self.t.layers.get(&(p as u32)) {
                     if let Some(link) = layer.link_at(fx, fy) {
                         hover = Hover::Link(match &link.target {
                             Target::Uri(u) => Some(u.clone()),
@@ -1691,7 +1914,7 @@ impl Reader {
     }
 
     fn on_bar_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let (Some(bar), Some((_, l))) = (self.bar, &self.layout) else { return };
+        let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
         let y = f32::from(ev.position.y) - TITLE_H;
         if y >= bar.top && y <= bar.top + bar.len {
             self.drag = Some(Drag::Thumb { grab: y - bar.top });
@@ -1701,7 +1924,7 @@ impl Reader {
             let max = (l.height as f64 - vh).max(0.0);
             let f = ((y - bar.len / 2.0 - BAR_PAD) / (bar.track - bar.len).max(1.0)).clamp(0.0, 1.0) as f64;
             self.drag = Some(Drag::Thumb { grab: bar.len / 2.0 });
-            let x = self.scroll.0;
+            let x = self.t.scroll.0;
             self.scroll_to((x, f * max), false, cx);
         }
         cx.notify();
@@ -1738,7 +1961,7 @@ impl Reader {
                     self.scroll_by(0.0, ((pos.1 - (bottom - edge)) * self.scale) as f64, false, cx);
                 }
                 if let Some((p, fx, fy)) = self.page_point(pos.0, pos.1, true) {
-                    if let (Some(layer), Some(sel)) = (self.layers.get(&(p as u32)), self.selection.as_mut()) {
+                    if let (Some(layer), Some(sel)) = (self.t.layers.get(&(p as u32)), self.t.selection.as_mut()) {
                         sel.focus = Caret { page: p as u32, pos: layer.caret_near(fx, fy) };
                     }
                 }
@@ -1752,12 +1975,12 @@ impl Reader {
             }
             Drag::Thumb { grab } => {
                 self.poke_side(cx);
-                let (Some(bar), Some((_, l))) = (self.bar, &self.layout) else { return };
+                let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
                 let (_, vh) = self.view_dev();
                 let max = (l.height as f64 - vh).max(0.0);
                 let y = f32::from(ev.position.y) - TITLE_H - grab - BAR_PAD;
                 let f = (y / (bar.track - bar.len).max(1.0)).clamp(0.0, 1.0) as f64;
-                let x = self.scroll.0;
+                let x = self.t.scroll.0;
                 self.scroll_to((x, f * max), false, cx);
             }
         }
@@ -1777,21 +2000,21 @@ impl Reader {
 
     /// Glides the scroll position toward its target (frame-rate independent).
     fn step_animation(&mut self, window: &mut Window) {
-        let Some(t) = self.target else {
-            self.last_step = None;
+        let Some(t) = self.t.target else {
+            self.t.last_step = None;
             return;
         };
         let now = Instant::now();
-        let dt = self.last_step.map(|l| (now - l).as_secs_f64()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
-        self.last_step = Some(now);
+        let dt = self.t.last_step.map(|l| (now - l).as_secs_f64()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
+        self.t.last_step = Some(now);
         let k = 1.0 - (-dt * 18.0).exp();
-        let (dx, dy) = (t.0 - self.scroll.0, t.1 - self.scroll.1);
+        let (dx, dy) = (t.0 - self.t.scroll.0, t.1 - self.t.scroll.1);
         if dx.abs() < 0.5 && dy.abs() < 0.5 {
-            self.scroll = t;
-            self.target = None;
-            self.last_step = None;
+            self.t.scroll = t;
+            self.t.target = None;
+            self.t.last_step = None;
         } else {
-            self.scroll = (self.scroll.0 + dx * k, self.scroll.1 + dy * k);
+            self.t.scroll = (self.t.scroll.0 + dx * k, self.t.scroll.1 + dy * k);
             window.request_animation_frame();
         }
     }
@@ -1803,53 +2026,53 @@ impl Reader {
         for img in self.to_drop.drain(..) {
             let _ = window.drop_image(img);
         }
-        let Some(doc) = &self.doc else {
+        let Some(doc) = &self.t.doc else {
             self.evict_all(window);
             return (vec![], None);
         };
         let (vw_l, vh_l) = self.view;
         let scale = self.scale;
         let (vw, vh) = self.view_dev();
-        let current = self.layout.as_ref().map(|(_, l)| l.page_at((self.scroll.1 + vh / 2.0) as i32)).unwrap_or(0);
-        self.zoom = match self.fit {
+        let current = self.t.layout.as_ref().map(|(_, l)| l.page_at((self.t.scroll.1 + vh / 2.0) as i32)).unwrap_or(0);
+        self.t.zoom = match self.t.fit {
             Fit::Width => layout::fit_width(&doc.pages, vw_l),
             Fit::Page => layout::fit_page(doc.pages[current.min(doc.pages.len() - 1)], vw_l, vh_l),
-            Fit::Free => self.zoom,
+            Fit::Free => self.t.zoom,
         };
-        let key = LayoutKey { doc: self.doc_id, zoom: self.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32 };
-        if self.layout.as_ref().map(|(k, _)| *k) != Some(key) {
-            let new = Rc::new(layout::layout(&doc.pages, self.zoom, scale, vw as i32));
-            if let Some((old_key, old)) = &self.layout {
-                let anchor = self.anchor.take().or_else(|| {
-                    if old_key.doc != key.doc || self.scroll.1 < 1.0 {
+        let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32 };
+        if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
+            let new = Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32));
+            if let Some((old_key, old)) = &self.t.layout {
+                let anchor = self.t.anchor.take().or_else(|| {
+                    if old_key.doc != key.doc || self.t.scroll.1 < 1.0 {
                         None
                     } else {
-                        Anchor::at(old, self.scroll, vw / 2.0, 0.0)
+                        Anchor::at(old, self.t.scroll, vw / 2.0, 0.0)
                     }
                 });
                 if let Some(a) = anchor {
-                    self.scroll = a.scroll_in(&new);
-                    self.target = None;
+                    self.t.scroll = a.scroll_in(&new);
+                    self.t.target = None;
                 }
             }
-            if self.layout.is_none() {
-                if let Some((page, f)) = self.restore.take() {
+            if self.t.layout.is_none() {
+                if let Some((page, f)) = self.t.restore.take() {
                     if let Some(p) = new.pages.get(page) {
-                        self.scroll.1 = p.y as f64 + f * p.h as f64 - (layout::TOP * scale) as f64;
-                        self.target = None;
+                        self.t.scroll.1 = p.y as f64 + f * p.h as f64 - (layout::TOP * scale) as f64;
+                        self.t.target = None;
                     }
                 }
             }
-            self.layout = Some((key, new));
+            self.t.layout = Some((key, new));
         }
-        self.anchor = None;
-        self.scroll = self.clamp(self.scroll);
-        if let Some(t) = self.target {
-            self.target = Some(self.clamp(t));
+        self.t.anchor = None;
+        self.t.scroll = self.clamp(self.t.scroll);
+        if let Some(t) = self.t.target {
+            self.t.target = Some(self.clamp(t));
         }
-        let l = self.layout.as_ref().unwrap().1.clone();
+        let l = self.t.layout.as_ref().unwrap().1.clone();
 
-        let (sx, sy) = (self.scroll.0.floor() as i32, self.scroll.1.floor() as i32);
+        let (sx, sy) = (self.t.scroll.0.floor() as i32, self.t.scroll.1.floor() as i32);
         let (vwi, vhi) = (vw as i32, vh as i32);
         let visible = l.visible(sy, sy + vhi);
         self.find_frame(&l, visible.clone(), window);
@@ -1891,7 +2114,7 @@ impl Reader {
                         continue;
                     }
                     let key = TileKey {
-                        doc: self.doc_id,
+                        doc: self.t.doc_id,
                         page: i as u32,
                         page_w: p.w as u32,
                         page_h: p.h as u32,
@@ -1953,9 +2176,9 @@ impl Reader {
                 }
             }
             let mut marks = vec![];
-            if let Some(rects) = self.find.rects.get(&(i as u32)) {
+            if let Some(rects) = self.t.find.rects.get(&(i as u32)) {
                 for (n, hit) in rects.iter().enumerate() {
-                    let current = self.find.current == Some((i as u32, n));
+                    let current = self.t.find.current == Some((i as u32, n));
                     for r in hit {
                         let pad = 1.5 * scale;
                         marks.push((
@@ -1968,7 +2191,7 @@ impl Reader {
                     }
                 }
             }
-            if let (Some(sel), Some(layer)) = (self.selection, self.layers.get(&(i as u32))) {
+            if let (Some(sel), Some(layer)) = (self.t.selection, self.t.layers.get(&(i as u32))) {
                 let (a, b) = sel.on_page(i as u32, layer.chars.len() as u32);
                 for r in layer.rects(a, b) {
                     marks.push((
@@ -1990,8 +2213,8 @@ impl Reader {
             self.worker.want(want.into_iter().map(|(_, r)| r).collect());
         }
 
-        if all_visible_ready && !visible.is_empty() && !self.first_page_shown {
-            self.first_page_shown = true;
+        if all_visible_ready && !visible.is_empty() && !self.t.first_page_shown {
+            self.t.first_page_shown = true;
             trace::mark("first page drawn");
             if trace::bench_file().is_some() {
                 window.on_next_frame(|_, cx| {
@@ -2013,7 +2236,7 @@ impl Reader {
             let track = vh_l - 2.0 * BAR_PAD;
             let len = (track * (vh / l.height as f64) as f32).max(32.0).min(track);
             let max = (l.height - vhi).max(1) as f64;
-            let top = BAR_PAD + ((self.scroll.1 / max) as f32) * (track - len);
+            let top = BAR_PAD + ((self.t.scroll.1 / max) as f32) * (track - len);
             Some(Bar { top, len, track })
         } else {
             None
@@ -2030,8 +2253,9 @@ impl Reader {
             .iter()
             .filter(|(k, t)| {
                 t.used != frame
-                    && (k.doc != self.doc_id
-                        || l.pages.get(k.page as usize).is_none_or(|p| p.w as u32 != k.page_w || p.h as u32 != k.page_h))
+                    && (!self.has_doc(k.doc)
+                        || (k.doc == self.t.doc_id
+                            && l.pages.get(k.page as usize).is_none_or(|p| p.w as u32 != k.page_w || p.h as u32 != k.page_h)))
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2196,12 +2420,12 @@ impl Reader {
     }
 
     fn title_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = match (&self.doc, &self.opening) {
+        let title: SharedString = match (&self.t.doc, &self.t.opening) {
             (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
             _ => "Skyleaf".into(),
         };
-        let has_doc = self.doc.is_some();
+        let has_doc = self.t.doc.is_some();
         let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
             let (hover, pressed, text) = (t.hover, t.pressed, t.text);
@@ -2229,29 +2453,32 @@ impl Reader {
             .flex()
             .flex_none()
             .items_center()
-            .child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pl(px(12.0))
-                    .pr(px(8.0))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(icon("mark", 16.0, t.accent_fg))
-                    .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child(title)),
-            )
+            .when(self.tabs.len() < 2, |d| {
+                d.child(
+                    div()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pl(px(12.0))
+                        .pr(px(8.0))
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(icon("mark", 16.0, t.accent_fg))
+                        .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child(title)),
+                )
+            })
+            .when(self.tabs.len() >= 2, |d| d.child(self.tab_strip(t, cx)))
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(2.0))
-                    .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.find.open, "Find (Ctrl+F)".into(),
+                    .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.t.find.open, "Find (Ctrl+F)".into(),
                         |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
-                            if this.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
+                            if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
                         }))
                     .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
                         |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
@@ -2278,9 +2505,84 @@ impl Reader {
             .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
     }
 
+    /// The tabs, in the title bar: the one shown raised on the glass, the others quiet; a close
+    /// button on the shown one and under the pointer; a middle click closes too. The space left
+    /// over moves the window, as the title bar does.
+    fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.tabs.len();
+        let tab = |i: usize, cx: &mut Context<Self>| {
+            let state = if i == self.cur { &self.t } else { &self.tabs[i] };
+            let name = Self::tab_name(state);
+            let active = i == self.cur;
+            let busy = state.opening.is_some();
+            let (hover, chosen, text, text2, accent) = (t.hover, t.chosen, t.text, t.text2, t.accent_fg);
+            let group: SharedString = format!("tab{i}").into();
+            div()
+                .id(("tab", i))
+                .group(group.clone())
+                .h(px(28.0))
+                .w(px(184.0))
+                .min_w(px(64.0))
+                .flex_shrink()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded(px(7.0))
+                .when(active, move |d| {
+                    d.bg(chosen).shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
+                })
+                .when(!active, move |d| d.hover(move |s| s.bg(hover)))
+                .child(icon("mark", 14.0, if active { accent } else { with_alpha(text2, 0.6) }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(if active { text } else { text2 })
+                        .when(busy, |d| d.opacity(0.6))
+                        .child(name.clone()),
+                )
+                .child(
+                    div()
+                        .id(("tab-close", i))
+                        .size(px(20.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                        .hover(move |s| s.bg(hover))
+                        .child(icon("close", 12.0, text2))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(i, cx);
+                        })),
+                )
+                .tooltip(tip(name, t))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.switch_to(i, cx)))
+                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_tab(i, cx)))
+        };
+        let tabs: Vec<_> = (0..n).map(|i| tab(i, cx)).collect();
+        div()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .child(div().w(px(8.0)).h_full().flex_none().window_control_area(WindowControlArea::Drag))
+            .child(div().flex().flex_shrink().min_w_0().items_center().gap(px(2.0)).children(tabs))
+            .child(self.ghost("new-tab", t, 28.0, 28.0, true, false, "Open another PDF in a new tab (Ctrl+O)".into(),
+                |c| icon("plus", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
+            .child(div().h_full().flex_1().min_w(px(24.0)).window_control_area(WindowControlArea::Drag))
+    }
+
     fn size_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let pct = (self.zoom * 100.0).round() as i32;
-        let pages = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
+        let pct = (self.t.zoom * 100.0).round() as i32;
+        let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
         let page = self.current_page() + 1;
         let sep = || div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).flex_none().bg(t.stroke2);
         let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0)).text_color(c).child(s).into_any_element();
@@ -2300,19 +2602,19 @@ impl Reader {
                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
-            .child(self.ghost("fitw", t, 32.0, 28.0, true, self.fit == Fit::Width, "Fit width (Ctrl+0)".into(),
+            .child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width (Ctrl+0)".into(),
                 |c| icon("fit-width", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx)))
-            .child(self.ghost("fitp", t, 32.0, 28.0, true, self.fit == Fit::Page, "Fit page (Ctrl+2)".into(),
+            .child(self.ghost("fitp", t, 32.0, 28.0, true, self.t.fit == Fit::Page, "Fit page (Ctrl+2)".into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 28.0, 28.0, self.zoom > layout::MIN_ZOOM + 0.001, false, "Smaller (Ctrl −)".into(),
-                sign("minus"), cx, |this, _, cx| { let z = layout::step(this.zoom, -1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("smaller", t, 28.0, 28.0, self.t.zoom > layout::MIN_ZOOM + 0.001, false, "Smaller (Ctrl −)".into(),
+                sign("minus"), cx, |this, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
             .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+1); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
-            .child(self.ghost("larger", t, 28.0, 28.0, self.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
-                sign("plus"), cx, |this, _, cx| { let z = layout::step(this.zoom, 1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("larger", t, 28.0, 28.0, self.t.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
+                sign("plus"), cx, |this, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
             .child(sep())
-            .child(if self.page_edit {
+            .child(if self.t.page_edit {
                 div()
                     .id("page-edit")
                     .pl(px(6.0))
@@ -2378,7 +2680,7 @@ impl Reader {
     }
 
     fn error_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (err, path) = self.error.as_ref()?;
+        let (err, path) = self.t.error.as_ref()?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let glyph = if *err == OpenError::Password { "lock" } else { "error" };
         Some(
@@ -2416,7 +2718,7 @@ impl Render for Reader {
         }
         if self.title_dirty {
             self.title_dirty = false;
-            let title = match &self.doc {
+            let title = match &self.t.doc {
                 Some(d) => {
                     let name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     match &d.title {
@@ -2438,6 +2740,10 @@ impl Render for Reader {
                 });
             }
         }
+        if self.focus_doc {
+            self.focus_doc = false;
+            window.focus(&self.focus);
+        }
         if self.focus_pw {
             self.focus_pw = false;
             let handle = gpui::Focusable::focus_handle(self.pw_input.read(cx), cx);
@@ -2455,7 +2761,7 @@ impl Render for Reader {
             let m = window.mouse_position();
             self.hover = self.hover_at(m.x.into(), m.y.into());
         }
-        self.bar = bar;
+        self.t.bar = bar;
 
         let page_shadow = t.page_shadow;
         let page_edge = t.page_edge;
@@ -2505,7 +2811,7 @@ impl Render for Reader {
         let dragging_pan = matches!(self.drag, Some(Drag::Pan { .. }));
         let drop_bg = t.drop;
         let thumb = t.thumb;
-        let has_doc = self.doc.is_some();
+        let has_doc = self.t.doc.is_some();
 
         div()
             .id("root")
@@ -2521,8 +2827,8 @@ impl Render for Reader {
             .when(dragging_pan, |d| d.cursor(CursorStyle::ClosedHand))
             .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
             .on_action(cx.listener(|this, _: &Print, w, cx| this.ask_print(w, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { let z = layout::step(this.zoom, 1); this.zoom_to(z, None, cx) }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { let z = layout::step(this.zoom, -1); this.zoom_to(z, None, cx) }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_fit(Fit::Width, cx)))
             .on_action(cx.listener(|this, _: &ActualSize, _, cx| this.zoom_to(1.0, None, cx)))
             .on_action(cx.listener(|this, _: &FitPage, _, cx| this.set_fit(Fit::Page, cx)))
@@ -2532,13 +2838,32 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
             .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
             .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
-            .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
-            .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
+            .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
+            .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, w, _| { this.save_window(w); w.remove_window() }))
-            .on_action(cx.listener(|this, _: &Find, w, cx| if this.doc.is_some() { this.open_find(w, cx) }))
-            .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.doc.is_some() { this.find_step(1, w, cx) }))
-            .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.doc.is_some() { this.find_step(-1, w, cx) }))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if this.tabs.len() > 1 {
+                    let i = this.cur;
+                    this.close_tab(i, cx);
+                } else {
+                    this.save_window(w);
+                    w.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                let n = this.tabs.len();
+                let i = (this.cur + 1) % n;
+                this.switch_to(i, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                let n = this.tabs.len();
+                let i = (this.cur + n - 1) % n;
+                this.switch_to(i, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
+            .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
+            .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.t.doc.is_some() { this.find_step(-1, w, cx) }))
             .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &CopyText, _, _| this.copy_selection()))
             .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
@@ -2548,8 +2873,11 @@ impl Render for Reader {
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(p) = paths.paths().first() {
+                // every PDF dropped opens (in tabs of their own)
+                for p in paths.paths() {
                     this.open(p.clone(), cx);
+                }
+                if !paths.paths().is_empty() {
                     window.activate_window();
                 }
             }))
@@ -2600,11 +2928,11 @@ impl Render for Reader {
                                 ),
                         )
                     })
-                    .when(has_doc && self.side.t > 0.0, |d| d.child(self.side_panel(&t, cx)))
+                    .when(has_doc && self.t.side.t > 0.0, |d| d.child(self.side_panel(&t, cx)))
                     .when(has_doc, |d| {
                         d.child(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(self.size_bar(&t, cx)))
                     })
-                    .when(!has_doc && self.opening.is_none() && self.error.is_none() && self.password.is_none(), |d| {
+                    .when(!has_doc && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
                         d.child(self.empty_state(&t, cx))
                     })
                     .children(self.error_card(&t, cx))
@@ -2651,12 +2979,36 @@ impl Render for Reader {
                         )
                     }),
             )
-            .when(self.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
+            .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
     }
 }
 
-pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Option<Entity<Reader>> {
+/// Files handed over by another Skyleaf (opened from Explorer while this one runs) open in tabs
+/// here, and the window comes to the front.
+pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::ipc::Request>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while let Ok(first) = inbox.recv_async().await {
+            let mut batch = vec![first];
+            while let Ok(m) = inbox.try_recv() {
+                batch.push(m);
+            }
+            let alive = window.update(cx, |r, window, cx| {
+                for p in batch.into_iter().flatten() {
+                    r.open(p, cx);
+                }
+                window.activate_window();
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let size_ = size(px(settings.width), px(settings.height));
     let bounds = Bounds::centered(None, size_, cx);
@@ -2673,5 +3025,5 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
             |window, cx| cx.new(|cx| Reader::new(window, cx, worker, path, settings)),
         )
         .ok()?;
-    handle.update(cx, |_, _, cx| cx.entity()).ok()
+    Some(handle)
 }
