@@ -36,7 +36,8 @@ pub fn fold(c: char) -> char {
         // typographic look-alikes
         '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
         '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
-        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{00AD}' => '-',
+        // (PDFium marks a hyphen that breaks a word across lines with U+0002 / U+FFFE)
+        '\u{2}' | '\u{FFFE}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '\u{00AD}' => '-',
         '\u{FB01}' => 'f', // (ligatures rarely reach here: PDFium splits most)
         _ => c,
     }

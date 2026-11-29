@@ -21,6 +21,19 @@ type FDoc = *mut c_void;
 type FPage = *mut c_void;
 type FBitmap = *mut c_void;
 type FText = *mut c_void;
+type FLink = *mut c_void;
+type FDest = *mut c_void;
+type FAction = *mut c_void;
+type FWebLinks = *mut c_void;
+
+#[repr(C)]
+#[derive(Default)]
+struct RectF {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
 
 #[repr(C)]
 struct FileAccess {
@@ -64,6 +77,22 @@ pub struct Api {
     text_count_rects: unsafe extern "system" fn(FText, i32, i32) -> i32,
     text_rect: unsafe extern "system" fn(FText, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
     page_to_device: unsafe extern "system" fn(FPage, i32, i32, i32, i32, i32, f64, f64, *mut i32, *mut i32) -> i32,
+    text_loose_box: unsafe extern "system" fn(FText, i32, *mut RectF) -> i32,
+    link_enumerate: unsafe extern "system" fn(FPage, *mut i32, *mut FLink) -> i32,
+    link_rect: unsafe extern "system" fn(FLink, *mut RectF) -> i32,
+    link_dest: unsafe extern "system" fn(FDoc, FLink) -> FDest,
+    link_action: unsafe extern "system" fn(FLink) -> FAction,
+    action_type: unsafe extern "system" fn(FAction) -> u32,
+    action_dest: unsafe extern "system" fn(FDoc, FAction) -> FDest,
+    action_uri: unsafe extern "system" fn(FDoc, FAction, *mut c_void, u32) -> u32,
+    dest_page: unsafe extern "system" fn(FDoc, FDest) -> i32,
+    dest_location: unsafe extern "system" fn(FDest, *mut i32, *mut i32, *mut i32, *mut f32, *mut f32, *mut f32) -> i32,
+    web_load: unsafe extern "system" fn(FText) -> FWebLinks,
+    web_count: unsafe extern "system" fn(FWebLinks) -> i32,
+    web_url: unsafe extern "system" fn(FWebLinks, i32, *mut u16, i32) -> i32,
+    web_count_rects: unsafe extern "system" fn(FWebLinks, i32) -> i32,
+    web_rect: unsafe extern "system" fn(FWebLinks, i32, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
+    web_close: unsafe extern "system" fn(FWebLinks),
 }
 
 impl Api {
@@ -108,6 +137,22 @@ impl Api {
             text_count_rects: sym!("FPDFText_CountRects"),
             text_rect: sym!("FPDFText_GetRect"),
             page_to_device: sym!("FPDF_PageToDevice"),
+            text_loose_box: sym!("FPDFText_GetLooseCharBox"),
+            link_enumerate: sym!("FPDFLink_Enumerate"),
+            link_rect: sym!("FPDFLink_GetAnnotRect"),
+            link_dest: sym!("FPDFLink_GetDest"),
+            link_action: sym!("FPDFLink_GetAction"),
+            action_type: sym!("FPDFAction_GetType"),
+            action_dest: sym!("FPDFAction_GetDest"),
+            action_uri: sym!("FPDFAction_GetURIPath"),
+            dest_page: sym!("FPDFDest_GetDestPageIndex"),
+            dest_location: sym!("FPDFDest_GetLocationInPage"),
+            web_load: sym!("FPDFLink_LoadWebLinks"),
+            web_count: sym!("FPDFLink_CountWebLinks"),
+            web_url: sym!("FPDFLink_GetURL"),
+            web_count_rects: sym!("FPDFLink_CountRects"),
+            web_rect: sym!("FPDFLink_GetRect"),
+            web_close: sym!("FPDFLink_CloseWebLinks"),
         };
         unsafe { init() };
         Ok(api)
@@ -190,7 +235,7 @@ pub struct Document {
 const OPEN_PAGES: usize = 12;
 
 impl Document {
-    pub fn open(api: &Api, path: &Path) -> Result<Document, OpenError> {
+    pub fn open(api: &Api, path: &Path, password: Option<&str>) -> Result<Document, OpenError> {
         let file = File::open(path).map_err(|e| OpenError::File(e.to_string()))?;
         let len = file.metadata().map_err(|e| OpenError::File(e.to_string()))?.len();
         if len > u32::MAX as u64 {
@@ -202,7 +247,8 @@ impl Document {
             get_block,
             param: &mut *reader as *mut Reader as *mut c_void,
         });
-        let raw = unsafe { (api.load_custom)(&mut *access, std::ptr::null()) };
+        let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
+        let raw = unsafe { (api.load_custom)(&mut *access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
         if raw.is_null() {
             return Err(match unsafe { (api.last_error)() } {
                 2 => OpenError::File("the file could not be read".into()),
@@ -272,7 +318,7 @@ impl Document {
         Some(p)
     }
 
-    /// One tile of a page drawn `page_w` × `page_h` device pixels: the rectangle x, y, w, h of it,
+    /// One tile of a page drawn `page_w` Ã— `page_h` device pixels: the rectangle x, y, w, h of it,
     /// as BGRA on white (GPUI's image format, so nothing is converted).
     pub fn render_tile(&mut self, api: &Api, req: &TileReq) -> Option<Vec<u8>> {
         let page = self.page(api, req.key.page as i32)?;
@@ -365,6 +411,150 @@ impl Document {
         .unwrap_or_else(|| vec![vec![]; hits.len()])
     }
 
+    /// Page `index`'s text layer: every character with its box, and the page's links (link
+    /// annotations, and web addresses written in the text), all as fractions of the page as shown.
+    pub fn layer(&mut self, api: &Api, index: u32) -> crate::select::Layer {
+        use crate::select::{Layer, Link, Target};
+        let (w, h) = self.pages[index as usize];
+        let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
+        let raw = self.raw;
+        let sizes = self.pages.clone();
+        self.with_page(api, index, |p| unsafe {
+            let to = |x: f64, y: f64| {
+                let (mut dx, mut dy) = (0, 0);
+                (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
+                (dx as f32 / sx as f32, dy as f32 / sy as f32)
+            };
+            let rect = |l: f64, t: f64, r: f64, b: f64| {
+                let (x0, y0) = to(l, t);
+                let (x1, y1) = to(r, b);
+                [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+            };
+            let mut layer = Layer::default();
+            // where a destination points: its page and how far down
+            let dest_target = |dest: FDest| -> Option<Target> {
+                if dest.is_null() {
+                    return None;
+                }
+                let page = (api.dest_page)(raw, dest);
+                if page < 0 {
+                    return None;
+                }
+                let (mut hx, mut hy, mut hz) = (0, 0, 0);
+                let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
+                let ok = (api.dest_location)(dest, &mut hx, &mut hy, &mut hz, &mut x, &mut y, &mut z) != 0;
+                let y = if ok && hy != 0 {
+                    let (pw, ph) = sizes.get(page as usize).copied().unwrap_or((w, h));
+                    Some(1.0 - (y / ph.max(1.0)).clamp(0.0, 1.0)).filter(|_| pw > 0.0)
+                } else {
+                    None
+                };
+                Some(Target::Page { page: page as u32, y })
+            };
+            // link annotations
+            let mut pos = 0i32;
+            let mut link: FLink = std::ptr::null_mut();
+            while (api.link_enumerate)(p, &mut pos, &mut link) != 0 && !link.is_null() {
+                let mut r = RectF::default();
+                if (api.link_rect)(link, &mut r) == 0 {
+                    continue;
+                }
+                let mut target = dest_target((api.link_dest)(raw, link));
+                if target.is_none() {
+                    let action = (api.link_action)(link);
+                    if !action.is_null() {
+                        target = match (api.action_type)(action) {
+                            1 => dest_target((api.action_dest)(raw, action)),
+                            3 => {
+                                let n = (api.action_uri)(raw, action, std::ptr::null_mut(), 0);
+                                let mut buf = vec![0u8; n as usize];
+                                if n > 0 {
+                                    (api.action_uri)(raw, action, buf.as_mut_ptr() as *mut c_void, n);
+                                }
+                                while buf.last() == Some(&0) {
+                                    buf.pop();
+                                }
+                                let uri = String::from_utf8_lossy(&buf).trim().to_string();
+                                (!uri.is_empty()).then_some(Target::Uri(uri))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                if let Some(target) = target {
+                    let rr = rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
+                    layer.links.push(Link { rects: vec![rr], target });
+                }
+            }
+            let tp = (api.text_load)(p);
+            if tp.is_null() {
+                return layer;
+            }
+            let n = (api.text_count)(tp).max(0);
+            layer.chars.reserve(n as usize);
+            layer.boxes.reserve(n as usize);
+            for i in 0..n {
+                layer.chars.push(char::from_u32((api.text_unicode)(tp, i)).unwrap_or(' '));
+                let mut r = RectF::default();
+                let ok = (api.text_loose_box)(tp, i, &mut r) != 0 && r.right > r.left && r.top != r.bottom;
+                layer.boxes.push(if ok { rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64) } else { [0.0; 4] });
+            }
+            // web addresses written in the text
+            let web = (api.web_load)(tp);
+            if !web.is_null() {
+                for k in 0..(api.web_count)(web) {
+                    let len = (api.web_url)(web, k, std::ptr::null_mut(), 0);
+                    if len <= 1 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len as usize];
+                    (api.web_url)(web, k, buf.as_mut_ptr(), len);
+                    while buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    let url = String::from_utf16_lossy(&buf);
+                    let rects: Vec<[f32; 4]> = (0..(api.web_count_rects)(web, k))
+                        .filter_map(|j| {
+                            let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
+                            ((api.web_rect)(web, k, j, &mut l, &mut t, &mut r, &mut b) != 0).then(|| rect(l, t, r, b))
+                        })
+                        .collect();
+                    if !rects.is_empty() {
+                        layer.links.push(Link { rects, target: Target::Uri(url) });
+                    }
+                }
+                (api.web_close)(web);
+            }
+            (api.text_close)(tp);
+            layer
+        })
+        .unwrap_or_default()
+    }
+
+    /// The text between two carets, as it goes to the clipboard (pages joined by line breaks).
+    pub fn text_between(&mut self, api: &Api, from: crate::select::Caret, to: crate::select::Caret) -> String {
+        let last = (self.pages.len() as u32).saturating_sub(1);
+        let mut parts = vec![];
+        for page in from.page.min(last)..=to.page.min(last) {
+            let part = self
+                .with_page(api, page, |p| unsafe {
+                    let tp = (api.text_load)(p);
+                    if tp.is_null() {
+                        return String::new();
+                    }
+                    let n = (api.text_count)(tp).max(0) as u32;
+                    let a = if page == from.page { from.pos.min(n) } else { 0 };
+                    let b = if page == to.page { to.pos.min(n) } else { n };
+                    let t = crate::select::clean((a..b.max(a)).map(|i| char::from_u32((api.text_unicode)(tp, i as i32)).unwrap_or(' ')));
+                    (api.text_close)(tp);
+                    t
+                })
+                .unwrap_or_default();
+            parts.push(part);
+        }
+        parts.join("\r\n")
+    }
+
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
     pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32) -> bool {
         let Some(page) = self.page(api, index as i32) else { return false };
@@ -416,6 +606,10 @@ pub enum Msg {
     Searched { id: u64, done: usize, total: usize },
     /// Where the hits of search `id` lie on `page` (see Document::hit_rects).
     HitRects { id: u64, page: u32, rects: Vec<Vec<[f32; 4]>> },
+    /// A page's text layer (characters, their boxes, links).
+    Layer { doc: u64, page: u32, layer: Arc<crate::select::Layer> },
+    /// Text for the clipboard.
+    Copied { doc: u64, text: String },
 }
 
 /// A search over the open document: the folded query, and the pages in the order to go through
@@ -444,7 +638,9 @@ pub struct PrintJob {
 
 #[derive(Default)]
 struct State {
-    open: Option<(u64, PathBuf)>,
+    open: Option<(u64, PathBuf, Option<String>)>,
+    layers: Vec<(u64, u32)>,
+    copy: Option<(u64, crate::select::Caret, crate::select::Caret)>,
     wanted: Vec<TileReq>,
     print: Option<PrintJob>,
     search: Option<SearchJob>,
@@ -478,11 +674,27 @@ impl Worker {
         c.notify_one();
     }
 
-    pub fn open(&self, doc: u64, path: PathBuf) {
+    pub fn open(&self, doc: u64, path: PathBuf, password: Option<String>) {
         self.with(|s| {
-            s.open = Some((doc, path));
+            s.open = Some((doc, path, password));
             s.wanted.clear();
+            s.layers.clear();
+            s.copy = None;
         });
+    }
+
+    /// Asks for a page's text layer.
+    pub fn layer(&self, doc: u64, page: u32) {
+        self.with(|s| {
+            if !s.layers.contains(&(doc, page)) {
+                s.layers.push((doc, page))
+            }
+        });
+    }
+
+    /// Asks for the text between two carets (for the clipboard).
+    pub fn copy(&self, doc: u64, from: crate::select::Caret, to: crate::select::Caret) {
+        self.with(|s| s.copy = Some((doc, from, to)));
     }
 
     /// The tiles the window wants now, most important first (replaces the earlier wishes).
@@ -520,7 +732,9 @@ impl Drop for Worker {
 }
 
 enum Task {
-    Open(u64, PathBuf),
+    Open(u64, PathBuf, Option<String>),
+    Layer(u64, u32),
+    Copy(u64, crate::select::Caret, crate::select::Caret),
     Tile(TileReq),
     Rects(RectsJob),
     Search(SearchJob),
@@ -544,14 +758,21 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     }
                     return;
                 }
-                if let Some((id, p)) = s.open.take() {
-                    break Task::Open(id, p);
+                if let Some((id, p, pw)) = s.open.take() {
+                    break Task::Open(id, p, pw);
+                }
+                if let Some((d, a, b)) = s.copy.take() {
+                    break Task::Copy(d, a, b);
                 }
                 if !s.wanted.is_empty() {
                     break Task::Tile(s.wanted.remove(0));
                 }
                 if !s.rects.is_empty() {
                     break Task::Rects(s.rects.remove(0));
+                }
+                if !s.layers.is_empty() {
+                    let (d, p) = s.layers.remove(0);
+                    break Task::Layer(d, p);
                 }
                 if let Some(job) = s.search.take() {
                     break Task::Search(job);
@@ -563,7 +784,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             }
         };
         match task {
-            Task::Open(id, path) => {
+            Task::Open(id, path, password) => {
                 let api = match &api {
                     Ok(a) => a,
                     Err(e) => {
@@ -575,7 +796,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     d.close(api);
                 }
                 recent.clear();
-                match Document::open(api, &path) {
+                match Document::open(api, &path, password.as_deref()) {
                     Ok(d) => {
                         trace::mark("document parsed");
                         let info = DocInfo { path, pages: d.pages.clone(), title: d.title(api) };
@@ -606,6 +827,22 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     recent.push_back((req.key, now));
                     let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
                 }
+            }
+            Task::Layer(d_id, page) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if d_id != *id || page as usize >= d.pages.len() {
+                    continue;
+                }
+                let layer = Arc::new(d.layer(api, page));
+                let _ = tx.send(Msg::Layer { doc: d_id, page, layer });
+            }
+            Task::Copy(d_id, from, to) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if d_id != *id {
+                    continue;
+                }
+                let text = d.text_between(api, from, to);
+                let _ = tx.send(Msg::Copied { doc: d_id, text });
             }
             Task::Rects(job) => {
                 let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
@@ -665,7 +902,7 @@ pub(crate) mod tests {
     /// PDFium is not thread-safe and tests run in parallel: one test at a time uses it.
     pub(crate) static PDFIUM: Mutex<()> = Mutex::new(());
 
-    /// A one-page PDF (200 × 100 pt) with a black square at (20, 20)–(70, 70) in PDF coordinates.
+    /// A one-page PDF (200 Ã— 100 pt) with a black square at (20, 20)â€“(70, 70) in PDF coordinates.
     pub(crate) fn tiny_pdf() -> Vec<u8> {
         let content = "0 0 0 rg 20 20 50 50 re f";
         let objs = [
@@ -689,7 +926,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// A one-page PDF (200 × 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
+    /// A one-page PDF (200 Ã— 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
     fn text_pdf() -> Vec<u8> {
         let content = "BT /F1 12 Tf 20 50 Td (Hello Skyleaf, hello) Tj ET";
         let objs = [
@@ -720,7 +957,7 @@ pub(crate) mod tests {
         let api = Api::load(&dll_dir()).expect("pdfium");
         let path = std::env::temp_dir().join(format!("skyleaf-text-test-{}.pdf", std::process::id()));
         std::fs::write(&path, text_pdf()).unwrap();
-        let mut doc = Document::open(&api, &path).expect("open");
+        let mut doc = Document::open(&api, &path, None).expect("open");
         let hits = crate::search::find_all(doc.text(&api, 0), &crate::search::fold_query("HELLO"));
         assert_eq!(hits.len(), 2);
         let rects = doc.hit_rects(&api, 0, &hits);
@@ -746,9 +983,9 @@ pub(crate) mod tests {
         let path = dir.join("tiny.pdf");
         std::fs::write(&path, tiny_pdf()).unwrap();
 
-        let mut doc = Document::open(&api, &path).expect("open");
+        let mut doc = Document::open(&api, &path, None).expect("open");
         assert_eq!(doc.pages, vec![(200.0, 100.0)]);
-        // the page at 2 px per point is 400 × 200; take the tile 0..200 × 0..200 (the left half)
+        // the page at 2 px per point is 400 Ã— 200; take the tile 0..200 Ã— 0..200 (the left half)
         let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0 };
         let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
         let at = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
@@ -763,7 +1000,7 @@ pub(crate) mod tests {
         doc.close(&api);
 
         std::fs::write(&path, b"not a pdf at all").unwrap();
-        assert_eq!(Document::open(&api, &path).err(), Some(OpenError::NotPdf));
+        assert_eq!(Document::open(&api, &path, None).err(), Some(OpenError::NotPdf));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -780,7 +1017,7 @@ mod bench {
         let Some(path) = std::env::var_os("SKYLEAF_BENCH_PDF") else { return };
         let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
         let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
-        let mut doc = Document::open(&api, std::path::Path::new(&path)).unwrap();
+        let mut doc = Document::open(&api, std::path::Path::new(&path), None).unwrap();
         let n = doc.pages.len() as u32;
         let t = Instant::now();
         let chars: usize = (0..n).map(|p| doc.text(&api, p).len()).sum();
@@ -790,6 +1027,61 @@ mod bench {
         let hits: usize = (0..n).map(|p| crate::search::find_all(doc.text(&api, p), &q).len()).sum();
         let search = t.elapsed();
         println!("{n} pages, {chars} chars: text read in {index:?}; a search over all of it in {search:?} ({hits} hits)");
+        doc.close(&api);
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// tools/make_test_pdf.py writes target/testpdf/locked.pdf (password "skyleaf").
+    #[test]
+    fn opens_only_with_the_password() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/testpdf/locked.pdf");
+        if !path.exists() {
+            return; // (the test PDFs haven't been made on this machine)
+        }
+        let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        assert_eq!(Document::open(&api, &path, None).err(), Some(OpenError::Password));
+        assert_eq!(Document::open(&api, &path, Some("wrong")).err(), Some(OpenError::Password));
+        let mut doc = Document::open(&api, &path, Some("skyleaf")).expect("opens with the password");
+        let layer = doc.layer(&api, 0);
+        let text: String = layer.chars.iter().collect();
+        assert!(text.contains("Unlocked: Skyleaf"), "{text:?}");
+        // every visible character has a box on the page
+        assert!(layer.boxes.iter().zip(&layer.chars).filter(|(_, c)| !c.is_whitespace()).all(|(b, _)| b[2] > b[0] && b[0] >= 0.0 && b[2] <= 1.0));
+        doc.close(&api);
+    }
+}
+
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use crate::select::Target;
+
+    /// tools/make_test_pdf.py writes target/testpdf/links.pdf: on page 1 a link to page 3 and a
+    /// web address written in the text.
+    #[test]
+    fn finds_links_and_where_they_go() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/testpdf/links.pdf");
+        if !path.exists() {
+            return;
+        }
+        let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let mut doc = Document::open(&api, &path, None).unwrap();
+        let layer = doc.layer(&api, 0);
+        println!("{:#?}", layer.links);
+        let to_page = layer.links.iter().find(|l| matches!(l.target, Target::Page { .. })).expect("page link");
+        assert!(matches!(to_page.target, Target::Page { page: 2, .. }), "{:?}", to_page.target);
+        // the link box is around "Chapter three ... page 3": x 70..300 pt, y 108..128 pt from the top
+        let r = to_page.rects[0];
+        assert!((r[0] - 70.0 / 595.0).abs() < 0.01 && (r[1] - 108.0 / 842.0).abs() < 0.01, "{r:?}");
+        let web = layer.links.iter().find(|l| matches!(&l.target, Target::Uri(u) if u.contains("example.com"))).expect("web link");
+        assert!(web.rects[0][1] > r[3], "the web address is below the contents line");
         doc.close(&api);
     }
 }

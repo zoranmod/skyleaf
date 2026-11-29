@@ -8,8 +8,10 @@ mod icons;
 mod input;
 mod layout;
 mod pdf;
+mod positions;
 mod print;
 mod search;
+mod select;
 mod settings;
 mod theme;
 mod trace;
@@ -28,7 +30,7 @@ fn main() {
     // PDFium loads and the file is parsed on the PDF thread while the window is being made
     let worker = pdf::Worker::start(exe_dir);
     if let Some(p) = &path {
-        worker.open(1, p.clone());
+        worker.open(1, p.clone(), None);
     }
     let settings = settings::Settings::load();
 

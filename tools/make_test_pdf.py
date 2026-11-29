@@ -83,14 +83,112 @@ def text_page(n, w=595.0, h=842.0, seed=0):
     return (w, h, b"\n".join(ops))
 
 
+PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+
+
+def rc4(key, data):
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) % 256
+        s[i], s[j] = s[j], s[i]
+    out = bytearray()
+    i = j = 0
+    for byte in data:
+        i = (i + 1) % 256
+        j = (j + s[i]) % 256
+        s[i], s[j] = s[j], s[i]
+        out.append(byte ^ s[(s[i] + s[j]) % 256])
+    return bytes(out)
+
+
+def locked_pdf(password=b"skyleaf"):
+    """A one-page PDF protected with `password` (the standard 40-bit RC4 handler, R2)."""
+    import hashlib
+    pad = (password + PAD)[:32]
+    owner = rc4(hashlib.md5(pad).digest()[:5], pad)
+    p = (-4).to_bytes(4, "little", signed=True)
+    file_id = hashlib.md5(b"skyleaf-locked").digest()
+    key = hashlib.md5(pad + owner + p + file_id).digest()[:5]
+    user = rc4(key, PAD)
+    content = b"BT /F1 24 Tf 72 700 Td (Unlocked: Skyleaf) Tj ET"
+    obj_key = hashlib.md5(key + (4).to_bytes(3, "little") + (0).to_bytes(2, "little")).digest()[:10]
+    data = rc4(obj_key, content)
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Filter /Standard /V 1 /R 2 /O <" + owner.hex().encode() + b"> /U <" + user.hex().encode() + b"> /P -4 >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for o in offsets:
+        out += b"%010d 00000 n \n" % o
+    fid = file_id.hex().encode()
+    out += b"trailer\n<< /Size %d /Root 1 0 R /Encrypt 6 0 R /ID [<%s> <%s>] >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objs) + 1, fid, fid, xref)
+    return bytes(out)
+
+
+def links_pdf():
+    """Three pages; page 1 has a link to page 3 and a web address (an annotation and plain text)."""
+    objs = []
+
+    def add(body):
+        objs.append(body)
+        return len(objs)
+
+    catalog = add(None)
+    pages_id = add(None)
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    page_ids = [len(objs) + 1 + i * 2 for i in range(3)]  # each page is followed by its contents
+    for n in range(3):
+        if n == 0:
+            text = (b"BT /F1 20 Tf 72 760 Td (Contents) Tj ET "
+                    b"BT /F1 14 Tf 72 720 Td (Chapter three ... page 3) Tj ET "
+                    b"BT /F1 12 Tf 72 680 Td (Web: https://example.com/skyleaf) Tj ET")
+            annots = (b" /Annots [<< /Type /Annot /Subtype /Link /Rect [70 714 300 734] /Border [0 0 0] "
+                      b"/Dest [%d 0 R /XYZ 0 842 0] >>]" % page_ids[2])
+        else:
+            text = b"BT /F1 20 Tf 72 760 Td (Page %d) Tj ET" % (n + 1)
+            annots = b""
+        add(b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 595 842] /Contents %d 0 R "
+            b"/Resources << /Font << /F1 %d 0 R >> >>%s >>" % (pages_id, len(objs) + 2, font, annots))
+        add(b"<< /Length %d >>\nstream\n" % len(text) + text + b"\nendstream")
+    objs[catalog - 1] = b"<< /Type /Catalog /Pages %d 0 R >>" % pages_id
+    objs[pages_id - 1] = b"<< /Type /Pages /Kids [" + b" ".join(b"%d 0 R" % k for k in page_ids) + b"] /Count 3 >>"
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for o in offsets:
+        out += b"%010d 00000 n \n" % o
+    out += b"trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, catalog, xref)
+    return bytes(out)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "links.pdf"), "wb") as f:
+        f.write(links_pdf())
     with open(os.path.join(out, "text.pdf"), "wb") as f:
         f.write(pdf([text_page(i) for i in range(300)]))
     sizes = [(595.0, 842.0), (842.0, 595.0), (612.0, 792.0)]
     with open(os.path.join(out, "mixed.pdf"), "wb") as f:
         f.write(pdf([text_page(i, *sizes[i % 3], seed=5) for i in range(40)]))
+    with open(os.path.join(out, "locked.pdf"), "wb") as f:  # password: skyleaf
+        f.write(locked_pdf())
     print("ok")
 
 

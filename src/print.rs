@@ -140,7 +140,7 @@ mod tests {
         let api = Api::load(&std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let path = std::env::temp_dir().join(format!("skyleaf-print-test-{}.pdf", std::process::id()));
         std::fs::write(&path, crate::pdf::tests::tiny_pdf()).unwrap();
-        let mut doc = Document::open(&api, &path).unwrap();
+        let mut doc = Document::open(&api, &path, None).unwrap();
         unsafe {
             let dc = CreateCompatibleDC(None);
             let mut info = BITMAPINFO::default();

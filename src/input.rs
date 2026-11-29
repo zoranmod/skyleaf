@@ -10,7 +10,10 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
-actions!(text_input, [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy]);
+actions!(
+    text_input,
+    [Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut, Copy, Submit, SubmitBack]
+);
 
 pub const CONTEXT: &str = "TextInput";
 
@@ -30,6 +33,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
+        // (handled by whoever owns the field: search, go to page, password)
+        KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("shift-enter", SubmitBack, c),
     ]);
 }
 
@@ -48,6 +54,8 @@ pub struct TextInput {
     selecting: bool,
     /// Text, placeholder, caret and selection colours (set by the owner from its theme).
     pub colors: [Hsla; 4],
+    /// Shown as dots (a password).
+    pub masked: bool,
 }
 
 impl EventEmitter<Changed> for TextInput {}
@@ -65,7 +73,31 @@ impl TextInput {
             last_bounds: None,
             selecting: false,
             colors: [gpui::black(), gpui::black(), gpui::black(), gpui::black()],
+            masked: false,
         }
+    }
+
+    /// Replaces the text, all of it selected (as a field shows a value to type over).
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string().into();
+        self.selected = 0..self.content.len();
+        self.reversed = false;
+        self.marked = None;
+        cx.notify();
+    }
+
+    /// Where content offset `off` falls in the text as shown (the same, or among the dots).
+    fn to_shown(&self, off: usize) -> usize {
+        if self.masked { self.content[..off.min(self.content.len())].chars().count() * '●'.len_utf8() } else { off }
+    }
+
+    /// The content offset of shown offset `off`.
+    fn from_shown(&self, off: usize) -> usize {
+        if !self.masked {
+            return off;
+        }
+        let n = off / '●'.len_utf8();
+        self.content.char_indices().nth(n).map(|(i, _)| i).unwrap_or(self.content.len())
     }
 
     /// Selects everything (as a search box does when it's opened again).
@@ -123,12 +155,12 @@ impl TextInput {
         }
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -167,7 +199,7 @@ impl TextInput {
         if self.content.is_empty() {
             return 0;
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        self.from_shown(line.closest_index_for_x(position.x - bounds.left()))
     }
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         if self.reversed {
@@ -321,10 +353,16 @@ impl gpui::Element for TextElement {
         let selected = input.selected.clone();
         let cursor = input.cursor();
         let style = window.text_style();
-        let (shown, color) = if content.is_empty() { (input.placeholder.clone(), placeholder_color) } else { (content, text_color) };
+        let (shown, color) = if content.is_empty() {
+            (input.placeholder.clone(), placeholder_color)
+        } else if input.masked {
+            (SharedString::from("●".repeat(content.chars().count())), text_color)
+        } else {
+            (content, text_color)
+        };
         let run = TextRun { len: shown.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
         let runs = match input.marked.as_ref() {
-            Some(m) if !input.content.is_empty() => vec![
+            Some(m) if !input.content.is_empty() && !input.masked => vec![
                 TextRun { len: m.start, ..run.clone() },
                 TextRun { len: m.end - m.start, underline: Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false }), ..run.clone() },
                 TextRun { len: shown.len() - m.end, ..run },
@@ -336,15 +374,15 @@ impl gpui::Element for TextElement {
         };
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(shown, font_size, &runs, None);
-        let caret_x = if input.content.is_empty() { px(0.) } else { line.x_for_index(cursor) };
+        let caret_x = if input.content.is_empty() { px(0.) } else { line.x_for_index(input.to_shown(cursor)) };
         let (selection, cursor) = if selected.is_empty() {
             (None, Some(fill(Bounds::new(point(bounds.left() + caret_x, bounds.top() + px(2.)), size(px(1.5), bounds.size.height - px(4.))), caret_color)))
         } else {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected.start), bounds.top() + px(1.)),
-                        point(bounds.left() + line.x_for_index(selected.end), bounds.bottom() - px(1.)),
+                        point(bounds.left() + line.x_for_index(input.to_shown(selected.start)), bounds.top() + px(1.)),
+                        point(bounds.left() + line.x_for_index(input.to_shown(selected.end)), bounds.bottom() - px(1.)),
                     ),
                     selection_color,
                 )),

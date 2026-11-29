@@ -25,8 +25,16 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
 
 - **Open:** the folder button or Ctrl+O, drop a PDF on the window, or "Open with → Skyleaf"
   (any PDF path on the command line: `skyleaf.exe file.pdf`).
-- **Move around:** mouse wheel or touchpad, drag the page with the mouse, the scroll bar on the
-  right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End.
+- **Move around:** mouse wheel or touchpad, drag an empty part of the page, the scroll bar on the
+  right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End. Click the page
+  number in the bottom bar (or Ctrl+G) to type the page to go to. Each PDF reopens where you left
+  it (`%APPDATA%\Skyleaf\positions.txt`).
+- **Text:** drag over text to select it (across pages too), double-click a word, triple-click a
+  line, Ctrl+A for everything; Ctrl+C or right-click → Copy. Scanned pages have no text to select.
+- **Links:** a table of contents and other links inside the PDF jump to their page; web and e-mail
+  links open in your browser or mail app (other kinds, such as files or programs, never open).
+  The pointer shows a hand over a link and its address appears bottom left.
+- **Passwords:** a protected PDF asks for its password in a small card.
 - **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
   bottom (a click on the percentage = actual size). Ctrl+0 fit width, Ctrl+1 actual size, Ctrl+2
   fit page. The next PDF opens at the zoom the last one was left at (fit width the first time).

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Div, Entity, ExternalPaths,
+    AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Div, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage,
     ScrollDelta, ScrollWheelEvent, SharedString, Stateful, Window, WindowBounds, WindowControlArea, actions, canvas,
     div, linear_color_stop, linear_gradient, point, px, size, svg,
@@ -19,6 +19,8 @@ use gpui::{
 
 use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
+use crate::positions::Positions;
+use crate::select::{Caret, Layer, Selection, Target};
 use crate::pdf::{DocInfo, Msg, OpenError, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
 use crate::settings::{Settings, Zoom};
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
@@ -28,7 +30,8 @@ actions!(
     skyleaf,
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
-        LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind
+        LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
+        GoToPage
     ]
 );
 
@@ -43,8 +46,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f3", FindNext, r),
         KeyBinding::new("shift-f3", FindPrev, r),
         KeyBinding::new("escape", CloseFind, r),
-        KeyBinding::new("enter", FindNext, Some(input::CONTEXT)),
-        KeyBinding::new("shift-enter", FindPrev, Some(input::CONTEXT)),
+        KeyBinding::new("ctrl-g", GoToPage, r),
         KeyBinding::new("ctrl-=", ZoomIn, r),
         KeyBinding::new("ctrl-+", ZoomIn, r),
         KeyBinding::new("ctrl-shift-=", ZoomIn, r),
@@ -67,6 +69,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-end", Bottom, d),
         KeyBinding::new("enter", FindNext, d),
         KeyBinding::new("shift-enter", FindPrev, d),
+        KeyBinding::new("ctrl-c", CopyText, d),
+        KeyBinding::new("ctrl-insert", CopyText, d),
+        KeyBinding::new("ctrl-a", SelectAllText, d),
     ]);
     input::bind_keys(cx);
 }
@@ -147,6 +152,23 @@ struct Tile {
 enum Drag {
     Pan { mouse: (f32, f32), scroll: (f64, f64) },
     Thumb { grab: f32 },
+    /// Selecting text: the selection's focus follows the pointer.
+    Select,
+}
+
+/// What is under the pointer over the document (decides the pointer's shape).
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Hover {
+    #[default]
+    None,
+    Text,
+    Link(Option<String>),
+}
+
+/// The password prompt: for which file, and whether the last try was wrong.
+struct PasswordPrompt {
+    path: PathBuf,
+    wrong: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,7 +195,9 @@ struct PaintPage {
     under: Vec<PaintTile>,
     tiles: Vec<PaintTile>,
     /// Search hits on this page: x, y, w, h (device pixels, view-relative) and whether current.
-    marks: Vec<(f32, f32, f32, f32, bool)>,
+    /// Highlights: x, y, w, h (device pixels, view-relative) and kind (0 hit, 1 current hit,
+    /// 2 selected text).
+    marks: Vec<(f32, f32, f32, f32, u8)>,
 }
 
 /// The scroll bar's geometry in logical pixels (top of thumb, thumb height, track height).
@@ -217,9 +241,25 @@ pub struct Reader {
     printing: bool,
     asking: bool,
     first_page_shown: bool,
+    /// The last press on the page: when, where and how many in a row (double, triple click).
+    clicks: Option<(Instant, (f32, f32), u32)>,
     find: Finder,
     find_input: Entity<TextInput>,
     find_theme: Option<theme::Kind>,
+    layers: HashMap<u32, Arc<Layer>>,
+    layers_asked: HashSet<u32>,
+    selection: Option<Selection>,
+    /// A link pressed and not yet released (followed on release if the pointer stayed put).
+    press: Option<(Target, (f32, f32))>,
+    hover: Hover,
+    menu: Option<(f32, f32)>,
+    page_input: Entity<TextInput>,
+    page_edit: bool,
+    pw_input: Entity<TextInput>,
+    password: Option<PasswordPrompt>,
+    focus_pw: bool,
+    positions: Positions,
+    restore: Option<(usize, f64)>,
 }
 
 impl Reader {
@@ -287,6 +327,13 @@ impl Reader {
             Zoom::Page => (Fit::Page, 1.0),
             Zoom::Fixed(z) => (Fit::Free, z),
         };
+        let page_input = cx.new(|cx| TextInput::new("", cx));
+        let pw_input = cx.new(|cx| {
+            let mut i = TextInput::new("Password", cx);
+            i.masked = true;
+            i
+        });
+
         let opening = path.clone();
         Reader {
             focus,
@@ -321,9 +368,23 @@ impl Reader {
             printing: false,
             asking: false,
             first_page_shown: false,
+            clicks: None,
             find: Finder::default(),
             find_input,
             find_theme: None,
+            layers: HashMap::new(),
+            layers_asked: HashSet::new(),
+            selection: None,
+            press: None,
+            hover: Hover::None,
+            menu: None,
+            page_input,
+            page_edit: false,
+            pw_input,
+            password: None,
+            focus_pw: false,
+            positions: Positions::load(),
+            restore: None,
         }
     }
 
@@ -355,13 +416,32 @@ impl Reader {
         }
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
+        self.remember_position();
+        self.positions.save();
+    }
+
+    /// Notes where the open document is shown (the page at the top of the view, and how far
+    /// down it), so it reopens there.
+    fn remember_position(&mut self) {
+        let (Some(doc), Some((_, l))) = (&self.doc, &self.layout) else { return };
+        let (vw, _) = self.view_dev();
+        if let Some(a) = Anchor::at(l, self.scroll, vw / 2.0, (layout::TOP * self.scale) as f64) {
+            self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32);
+        }
     }
 
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.password = None;
+        self.open_with(path, None, cx);
+    }
+
+    fn open_with(&mut self, path: PathBuf, password: Option<String>, cx: &mut Context<Self>) {
+        self.remember_position();
+        self.positions.save();
         self.doc_id += 1;
-        self.worker.open(self.doc_id, path.clone());
+        self.worker.open(self.doc_id, path.clone(), password);
         self.opening = Some(path);
         self.error = None;
         cx.notify();
@@ -382,12 +462,32 @@ impl Reader {
                 self.wanted.clear();
                 self.title_dirty = true;
                 self.first_page_shown = false;
+                self.layers.clear();
+                self.layers_asked.clear();
+                self.selection = None;
+                self.press = None;
+                self.hover = Hover::None;
+                self.menu = None;
+                self.page_edit = false;
+                self.password = None;
+                if let Some(d) = &self.doc {
+                    self.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
+                }
                 self.restart_search(cx);
             }
             Msg::OpenFailed { doc, path, error } if doc == self.doc_id => {
                 self.doc = None;
                 self.opening = None;
-                self.error = Some((error, path));
+                if error == OpenError::Password && trace::bench_file().is_none() {
+                    // ask for the password (again, if one was just tried)
+                    let wrong = self.password.as_ref().is_some_and(|p| p.path == path);
+                    self.password = Some(PasswordPrompt { path, wrong });
+                    self.focus_pw = true;
+                    self.error = None;
+                } else {
+                    self.password = None;
+                    self.error = Some((error, path));
+                }
                 self.layout = None;
                 self.title_dirty = true;
                 if trace::bench_file().is_some() {
@@ -407,6 +507,18 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
+            Msg::Layer { doc, page, layer } if doc == self.doc_id => {
+                self.layers.insert(page, layer);
+            }
+            Msg::Copied { doc, text } if doc == self.doc_id => {
+                let n = text.chars().filter(|c| !c.is_whitespace()).count();
+                if n == 0 {
+                    self.show_toast("There's no text to copy here (the page may be a scan)".into(), cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.show_toast("Copied".into(), cx);
+                }
+            }
             Msg::Found { id, page, hits } if id == self.find.id => {
                 self.find.total += hits.len();
                 self.find.hits.insert(page, hits);
@@ -591,6 +703,305 @@ impl Reader {
                 |c| icon("down", 16.0, c).into_any_element(), cx, |this, w, cx| this.find_step(1, w, cx)))
             .child(self.ghost("find-close", t, 28.0, 28.0, true, false, "Close (Esc)".into(),
                 |c| icon("close", 16.0, c).into_any_element(), cx, |this, w, cx| this.close_find(w, cx)))
+    }
+
+    // ---- text, links, go to page, password ----------------------------------------------------
+
+    /// The page under a window position and the point on it as fractions (0..1). With `clamp`,
+    /// a point beside or between pages counts for the nearest page (and is kept on it).
+    fn page_point(&self, x: f32, y: f32, clamp: bool) -> Option<(usize, f32, f32)> {
+        let (_, l) = self.layout.as_ref()?;
+        if l.pages.is_empty() {
+            return None;
+        }
+        let dx = x as f64 * self.scale as f64 + self.scroll.0;
+        let dy = (y - TITLE_H) as f64 * self.scale as f64 + self.scroll.1;
+        let mut i = l.page_at(dy as i32);
+        if clamp && i + 1 < l.pages.len() {
+            // in the gap below a page: the nearer of the two
+            let (a, b) = (l.pages[i], l.pages[i + 1]);
+            if dy > (a.y + a.h) as f64 && dy - ((a.y + a.h) as f64) > (b.y as f64 - dy) {
+                i += 1;
+            }
+        }
+        let p = l.pages[i];
+        let fx = ((dx - p.x as f64) / p.w as f64) as f32;
+        let fy = ((dy - p.y as f64) / p.h as f64) as f32;
+        if clamp {
+            return Some((i, fx.clamp(-0.01, 1.01), fy.clamp(-0.01, 1.01)));
+        }
+        (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0).then_some((i, fx, fy))
+    }
+
+    /// Asks for the text layers of the pages shown; forgets far-away ones.
+    fn request_layers(&mut self, visible: std::ops::Range<usize>) {
+        for p in visible.clone() {
+            let p = p as u32;
+            if !self.layers.contains_key(&p) && self.layers_asked.insert(p) {
+                self.worker.layer(self.doc_id, p);
+            }
+        }
+        if self.layers.len() > 48 {
+            let keep = |p: u32| (p as i64 - visible.start as i64).abs() < 24;
+            self.layers.retain(|&p, _| keep(p));
+            self.layers_asked.retain(|&p| keep(p));
+        }
+    }
+
+    fn on_doc_right(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        if self.doc.is_some() {
+            self.menu = Some((ev.position.x.into(), ev.position.y.into()));
+            cx.notify();
+        }
+    }
+
+    fn follow(&mut self, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::Page { page, y } => {
+                let Some((_, l)) = &self.layout else { return };
+                let Some(p) = l.pages.get(page as usize).copied() else { return };
+                let top = (layout::TOP * self.scale) as f64;
+                let y = match y {
+                    Some(f) => p.y as f64 + f as f64 * p.h as f64 - top,
+                    None => p.y as f64 - top,
+                };
+                let x = self.target.unwrap_or(self.scroll).0;
+                self.scroll_to((x, y), true, cx);
+            }
+            Target::Uri(uri) => {
+                if crate::select::safe_uri(&uri) {
+                    cx.open_url(uri.trim());
+                } else {
+                    self.show_toast("Skyleaf only opens web and e-mail links".into(), cx);
+                }
+            }
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+            let (a, b) = sel.ordered();
+            self.worker.copy(self.doc_id, a, b);
+        }
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else { return };
+        let last = doc.pages.len().saturating_sub(1) as u32;
+        self.selection = Some(Selection { anchor: Caret { page: 0, pos: 0 }, focus: Caret { page: last, pos: u32::MAX } });
+        cx.notify();
+    }
+
+    fn start_page_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.is_none() {
+            return;
+        }
+        self.page_edit = true;
+        let n = (self.current_page() + 1).to_string();
+        self.page_input.update(cx, |i, cx| i.set_text(&n, cx));
+        let handle = gpui::Focusable::focus_handle(self.page_input.read(cx), cx);
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn end_page_edit(&mut self, go: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.page_edit {
+            return;
+        }
+        self.page_edit = false;
+        if go {
+            let text = self.page_input.read(cx).content.to_string();
+            let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let (Ok(n), Some(doc)) = (digits.parse::<usize>(), &self.doc) {
+                let page = n.clamp(1, doc.pages.len()) - 1;
+                self.go_to_page(page, cx);
+            }
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn submit_password(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = &self.password else { return };
+        let pw = self.pw_input.read(cx).content.to_string();
+        if pw.is_empty() {
+            return;
+        }
+        let path = prompt.path.clone();
+        self.pw_input.update(cx, |i, cx| i.set_text("", cx));
+        self.open_with(path, Some(pw), cx);
+    }
+
+    fn cancel_password(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.password.take() {
+            self.error = Some((OpenError::Password, p.path));
+            cx.notify();
+        }
+    }
+
+    /// Enter in a text field: go to the page typed, open with the password, or find the next hit.
+    fn on_submit(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_edit {
+            self.end_page_edit(true, window, cx);
+        } else if self.password.is_some() {
+            self.submit_password(cx);
+        } else if self.find.open {
+            self.find_step(if back { -1 } else { 1 }, window, cx);
+        }
+    }
+
+    /// Esc: closes the innermost thing open.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            cx.notify();
+        } else if self.page_edit {
+            self.end_page_edit(false, window, cx);
+        } else if self.password.is_some() {
+            self.cancel_password(cx);
+        } else if self.find.open {
+            self.close_find(window, cx);
+        } else if self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn context_menu(&self, t: &Theme, at: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
+        let can_copy = self.selection.is_some_and(|s| !s.is_empty());
+        let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
+            let (hover, text, text3) = (t.hover, t.text, t.text3);
+            div()
+                .id(id)
+                .h(px(32.0))
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(24.0))
+                .rounded(px(4.0))
+                .text_size(px(13.0))
+                .text_color(if enabled { text } else { with_alpha(text, 0.35) })
+                .when(enabled, move |d| d.hover(move |s| s.bg(hover)))
+                .child(label)
+                .child(div().text_size(px(12.0)).text_color(text3).child(keys))
+        };
+        let (vw, vh) = (self.view.0, self.view.1 + TITLE_H);
+        let (w, h) = (220.0, 4.0 * 32.0 + 8.0 + 9.0);
+        let x = at.0.min(vw - w - 8.0).max(4.0);
+        let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(TITLE_H) } else { at.1 };
+        div()
+            .id("menu")
+            .occlude()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(t.pill)
+            .border_1()
+            .border_color(t.stroke2)
+            .shadow(vec![
+                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+            ])
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .child(item("m-copy", "Copy", "Ctrl+C", can_copy).when(can_copy, |d| {
+                d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.menu = None;
+                    this.copy_selection();
+                    cx.notify();
+                }))
+            }))
+            .child(item("m-all", "Select all", "Ctrl+A", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.menu = None;
+                this.select_all(cx);
+            })))
+            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
+            .child(item("m-find", "Find…", "Ctrl+F", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                this.menu = None;
+                this.open_find(w, cx);
+            })))
+            .child(item("m-page", "Go to page…", "Ctrl+G", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                this.menu = None;
+                this.start_page_edit(w, cx);
+            })))
+    }
+
+    fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let prompt = self.password.as_ref()?;
+        let name = prompt.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
+        Some(
+            div().absolute().inset_0().flex().items_center().justify_center().pb(px(TITLE_H)).child(
+                div()
+                    .id("password")
+                    .occlude()
+                    .w(px(400.0))
+                    .p(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(t.pill)
+                    .border_1()
+                    .border_color(t.stroke2)
+                    .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
+                    .child(div().flex().items_center().gap(px(8.0))
+                        .child(icon("lock", 20.0, t.accent_fg))
+                        .child(div().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("This PDF is protected")))
+                    .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(format!("Enter the password to open {name}.")))
+                    .child(
+                        div()
+                            .mt(px(8.0))
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .bg(with_alpha(t.text, 0.05))
+                            .border_1()
+                            .border_color(if prompt.wrong { t.err } else { t.stroke2 })
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(t.text)
+                            .child(self.pw_input.clone()),
+                    )
+                    .when(prompt.wrong, |d| d.child(div().text_size(px(12.0)).text_color(t.err).child("That password didn't work. Try again.")))
+                    .child(
+                        div()
+                            .mt(px(12.0))
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(self.ghost("pw-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
+                                |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
+                                |this, _, cx| this.cancel_password(cx)))
+                            .child(
+                                div()
+                                    .id("pw-open")
+                                    .h(px(32.0))
+                                    .px(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
+                                    .text_color(t.btn_text)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(hover, 0.05), 0.), linear_color_stop(hover, 1.))))
+                                    .active(move |s| s.bg(pressed))
+                                    .child("Open")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_password(cx))),
+                            ),
+                    ),
+            ),
+        )
     }
 
     fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
@@ -782,11 +1193,96 @@ impl Reader {
 
     fn on_doc_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
-        if self.doc.is_some() {
-            self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()), scroll: self.scroll });
-            self.target = None;
+        self.menu = None;
+        if self.doc.is_none() {
+            return;
+        }
+        let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+        // count presses in a row by Windows' double-click time and distance
+        let now = Instant::now();
+        let limit = Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+        let count = match self.clicks {
+            Some((t, at, n)) if now - t <= limit && (pos.0 - at.0).abs() <= 4.0 && (pos.1 - at.1).abs() <= 4.0 => n + 1,
+            _ => 1,
+        };
+        self.clicks = Some((now, pos, count));
+        let hit = self.page_point(pos.0, pos.1, false);
+        let layer = hit.and_then(|(p, _, _)| self.layers.get(&(p as u32)).cloned());
+        if let (Some((page, fx, fy)), Some(layer)) = (hit, layer) {
+            let page = page as u32;
+            if let Some(link) = layer.link_at(fx, fy).filter(|_| count == 1 && !ev.modifiers.shift) {
+                // a link: followed on release, unless the page is dragged
+                self.press = Some((link.target.clone(), pos));
+            } else if let Some(i) = layer.char_at(fx, fy) {
+                let (a, b) = match count {
+                    2 => layer.word_at(i),
+                    n if n >= 3 => layer.line_at(i),
+                    _ => {
+                        let c = Caret { page, pos: layer.caret_near(fx, fy) };
+                        match self.selection.filter(|_| ev.modifiers.shift) {
+                            Some(s) => self.selection = Some(Selection { anchor: s.anchor, focus: c }),
+                            None => self.selection = Some(Selection { anchor: c, focus: c }),
+                        }
+                        self.drag = Some(Drag::Select);
+                        self.target = None;
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.selection = Some(Selection { anchor: Caret { page, pos: a }, focus: Caret { page, pos: b } });
+                cx.notify();
+                return;
+            }
+        }
+        if self.press.is_none() && !ev.modifiers.shift {
+            self.selection = None;
+        }
+        self.drag = Some(Drag::Pan { mouse: pos, scroll: self.scroll });
+        self.target = None;
+        cx.notify();
+    }
+
+    fn on_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+        if let Some((target, at)) = self.press.take() {
+            if (pos.0 - at.0).abs() < 4.0 && (pos.1 - at.1).abs() < 4.0 {
+                self.drag = None;
+                self.follow(target, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if self.drag.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Without a button held: what's under the pointer (text, a link) for its shape.
+    fn update_hover(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let hover = self.hover_at(x, y);
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+    }
+
+    fn hover_at(&self, x: f32, y: f32) -> Hover {
+        let mut hover = Hover::None;
+        if self.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.password.is_none() {
+            if let Some((p, fx, fy)) = self.page_point(x, y, false) {
+                if let Some(layer) = self.layers.get(&(p as u32)) {
+                    if let Some(link) = layer.link_at(fx, fy) {
+                        hover = Hover::Link(match &link.target {
+                            Target::Uri(u) => Some(u.clone()),
+                            Target::Page { page, .. } => Some(format!("Page {}", page + 1)),
+                        });
+                    } else if layer.char_at(fx, fy).is_some() {
+                        hover = Hover::Text;
+                    }
+                }
+            }
+        }
+        hover
     }
 
     fn on_bar_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -807,13 +1303,39 @@ impl Reader {
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag else { return };
+        let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+        let Some(drag) = self.drag else {
+            self.update_hover(pos.0, pos.1, cx);
+            return;
+        };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
+            self.press = None;
             cx.notify();
             return;
         }
+        if let Some((_, at)) = &self.press {
+            if (pos.0 - at.0).abs() >= 4.0 || (pos.1 - at.1).abs() >= 4.0 {
+                self.press = None;
+            }
+        }
         match drag {
+            Drag::Select => {
+                // past the top or bottom edge: scroll along
+                let edge = 28.0;
+                let bottom = TITLE_H + self.view.1;
+                if pos.1 < TITLE_H + edge {
+                    self.scroll_by(0.0, -((TITLE_H + edge - pos.1) * self.scale) as f64, false, cx);
+                } else if pos.1 > bottom - edge {
+                    self.scroll_by(0.0, ((pos.1 - (bottom - edge)) * self.scale) as f64, false, cx);
+                }
+                if let Some((p, fx, fy)) = self.page_point(pos.0, pos.1, true) {
+                    if let (Some(layer), Some(sel)) = (self.layers.get(&(p as u32)), self.selection.as_mut()) {
+                        sel.focus = Caret { page: p as u32, pos: layer.caret_near(fx, fy) };
+                    }
+                }
+                cx.notify();
+            }
             Drag::Pan { mouse, scroll } => {
                 let dx = (f32::from(ev.position.x) - mouse.0) * self.scale;
                 let dy = (f32::from(ev.position.y) - mouse.1) * self.scale;
@@ -900,6 +1422,14 @@ impl Reader {
                     self.target = None;
                 }
             }
+            if self.layout.is_none() {
+                if let Some((page, f)) = self.restore.take() {
+                    if let Some(p) = new.pages.get(page) {
+                        self.scroll.1 = p.y as f64 + f * p.h as f64 - (layout::TOP * scale) as f64;
+                        self.target = None;
+                    }
+                }
+            }
             self.layout = Some((key, new));
         }
         self.anchor = None;
@@ -913,6 +1443,7 @@ impl Reader {
         let (vwi, vhi) = (vw as i32, vh as i32);
         let visible = l.visible(sy, sy + vhi);
         self.find_frame(&l, visible.clone(), window);
+        self.request_layers(visible.clone());
         let ahead = vhi / 2;
         let near = l.visible(sy - ahead, sy + vhi + ahead);
         let (cx_, cy_) = (sx + vwi / 2, sy + vhi / 2);
@@ -1019,9 +1550,21 @@ impl Reader {
                             (p.y - sy) as f32 + r[1] * p.h as f32 - pad,
                             (r[2] - r[0]) * p.w as f32 + 2.0 * pad,
                             (r[3] - r[1]) * p.h as f32 + 2.0 * pad,
-                            current,
+                            current as u8,
                         ));
                     }
+                }
+            }
+            if let (Some(sel), Some(layer)) = (self.selection, self.layers.get(&(i as u32))) {
+                let (a, b) = sel.on_page(i as u32, layer.chars.len() as u32);
+                for r in layer.rects(a, b) {
+                    marks.push((
+                        (p.x - sx) as f32 + r[0] * p.w as f32,
+                        (p.y - sy) as f32 + r[1] * p.h as f32,
+                        (r[2] - r[0]) * p.w as f32,
+                        (r[3] - r[1]) * p.h as f32,
+                        2,
+                    ));
                 }
             }
             pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles, marks });
@@ -1345,7 +1888,40 @@ impl Reader {
             .child(self.ghost("larger", t, 28.0, 28.0, self.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
                 sign("plus"), cx, |this, _, cx| { let z = layout::step(this.zoom, 1); this.zoom_to(z, None, cx) }))
             .child(sep())
-            .child(div().pl(px(8.0)).pr(px(10.0)).child(num(format!("{page} / {pages}"), t.text2)))
+            .child(if self.page_edit {
+                div()
+                    .id("page-edit")
+                    .pl(px(6.0))
+                    .pr(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .on_mouse_down_out(cx.listener(|this, _, w, cx| this.end_page_edit(false, w, cx)))
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .h(px(24.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.0))
+                            .bg(with_alpha(t.text, 0.06))
+                            .border_1()
+                            .border_color(t.accent_fg)
+                            .font_family(NUM_FONT)
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(t.text)
+                            .child(self.page_input.clone()),
+                    )
+                    .child(num(format!("/ {pages}"), t.text2))
+                    .into_any_element()
+            } else {
+                self.ghost("page", t, 64.0, 28.0, true, false, "Go to page (Ctrl+G)".into(),
+                    move |c| div().px(px(8.0)).child(num(format!("{page} / {pages}"), c)).into_any_element(), cx,
+                    |this, w, cx| this.start_page_edit(w, cx))
+                    .into_any_element()
+            })
     }
 
     fn empty_state(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1418,16 +1994,28 @@ impl Render for Reader {
         if self.find_theme != Some(t.kind) {
             self.find_theme = Some(t.kind);
             let colors = [t.text, t.text3, t.accent_fg, with_alpha(t.btn, 0.32)];
-            self.find_input.update(cx, |i, cx| {
-                i.colors = colors;
-                cx.notify();
-            });
+            for input in [&self.find_input, &self.page_input, &self.pw_input] {
+                input.update(cx, |i, cx| {
+                    i.colors = colors;
+                    cx.notify();
+                });
+            }
+        }
+        if self.focus_pw {
+            self.focus_pw = false;
+            let handle = gpui::Focusable::focus_handle(self.pw_input.read(cx), cx);
+            window.focus(&handle);
         }
         let vp = window.viewport_size();
         self.scale = window.scale_factor();
         self.view = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
         self.step_animation(window);
         let (pages, bar) = self.prepare(window);
+        // the page may have moved under a still pointer (wheel, keys, a link followed)
+        if self.drag.is_none() {
+            let m = window.mouse_position();
+            self.hover = self.hover_at(m.x.into(), m.y.into());
+        }
         self.bar = bar;
 
         let page_shadow = t.page_shadow;
@@ -1457,14 +2045,14 @@ impl Render for Reader {
                         for tl in p.under.iter().chain(p.tiles.iter()) {
                             let _ = window.paint_image(r(tl.x, tl.y, tl.w, tl.h), Corners::default(), tl.image.clone(), 0, false);
                         }
-                        for &(x, y, w, h, current) in &p.marks {
+                        for &(x, y, w, h, kind) in &p.marks {
                             let b = r(x, y, w, h);
-                            let q = if current {
-                                gpui::fill(b, gpui::rgba(0xff8a0070)).border_widths(px(1.5)).border_color(gpui::rgba(0xe25c00ff))
-                            } else {
-                                gpui::fill(b, gpui::rgba(0xffc40052))
+                            let q = match kind {
+                                1 => gpui::fill(b, gpui::rgba(0xff8a0070)).border_widths(px(1.5)).border_color(gpui::rgba(0xe25c00ff)).corner_radii(px(2.5)),
+                                2 => gpui::fill(b, gpui::rgba(0x0078d74a)),
+                                _ => gpui::fill(b, gpui::rgba(0xffc40052)).corner_radii(px(2.5)),
                             };
-                            window.paint_quad(q.corner_radii(px(2.5)));
+                            window.paint_quad(q);
                         }
                         if page_edge.a > 0.0 {
                             window.paint_quad(gpui::outline(rect, page_edge, gpui::BorderStyle::Solid));
@@ -1512,9 +2100,14 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Find, w, cx| if this.doc.is_some() { this.open_find(w, cx) }))
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.doc.is_some() { this.find_step(1, w, cx) }))
             .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.doc.is_some() { this.find_step(-1, w, cx) }))
-            .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.close_find(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &CopyText, _, _| this.copy_selection()))
+            .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
+            .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))
+            .on_action(cx.listener(|this, _: &input::SubmitBack, w, cx| this.on_submit(true, w, cx)))
             .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| { if this.drag.take().is_some() { cx.notify() } }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if let Some(p) = paths.paths().first() {
                     this.open(p.clone(), cx);
@@ -1536,6 +2129,12 @@ impl Render for Reader {
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                     .on_scroll_wheel(cx.listener(Self::on_wheel))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_doc_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_doc_right))
+                    .when(!dragging_pan, |d| match (&self.drag, &self.hover) {
+                        (Some(Drag::Select), _) | (None, Hover::Text) => d.cursor(CursorStyle::IBeam),
+                        (None, Hover::Link(_)) => d.cursor(CursorStyle::PointingHand),
+                        _ => d,
+                    })
                     .child(doc_view)
                     .when_some(bar.filter(|_| has_doc), |d, bar| {
                         d.child(
@@ -1565,8 +2164,30 @@ impl Render for Reader {
                     .when(has_doc, |d| {
                         d.child(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(self.size_bar(&t, cx)))
                     })
-                    .when(!has_doc && self.opening.is_none() && self.error.is_none(), |d| d.child(self.empty_state(&t, cx)))
+                    .when(!has_doc && self.opening.is_none() && self.error.is_none() && self.password.is_none(), |d| {
+                        d.child(self.empty_state(&t, cx))
+                    })
                     .children(self.error_card(&t, cx))
+                    .children(self.password_card(&t, cx))
+                    .when_some(match &self.hover { Hover::Link(u) if self.drag.is_none() => u.clone(), _ => None }, |d, url| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(12.0))
+                                .bottom(px(16.0))
+                                .max_w(px(520.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(t.pill)
+                                .border_1()
+                                .border_color(t.stroke2)
+                                .text_size(px(12.0))
+                                .text_color(t.text2)
+                                .truncate()
+                                .child(url),
+                        )
+                    })
                     .when_some(self.toast.clone(), |d, text| {
                         d.child(
                             div().absolute().left_0().right_0().bottom(px(if has_doc { 64.0 } else { 20.0 })).flex().justify_center().child(
@@ -1591,6 +2212,7 @@ impl Render for Reader {
                     }),
             )
             .when(self.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
+            .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
     }
 }
 
