@@ -2572,6 +2572,8 @@ impl Reader {
             _ => "Skyleaf".into(),
         };
         let has_doc = self.t.doc.is_some();
+        // tabs (with their "+") as soon as a PDF is open; the empty window keeps a plain title
+        let show_tabs = self.tabs.len() >= 2 || has_doc || self.t.opening.is_some();
         let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
             let (hover, pressed, text) = (t.hover, t.pressed, t.text);
@@ -2599,7 +2601,7 @@ impl Reader {
             .flex()
             .flex_none()
             .items_center()
-            .when(self.tabs.len() < 2, |d| {
+            .when(!show_tabs, |d| {
                 d.child(
                     div()
                         .h_full()
@@ -2615,7 +2617,7 @@ impl Reader {
                         .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child(title)),
                 )
             })
-            .when(self.tabs.len() >= 2, |d| d.child(self.tab_strip(t, cx)))
+            .when(show_tabs, |d| d.child(self.tab_strip(t, cx)))
             .child(
                 div()
                     .flex()
