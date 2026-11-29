@@ -160,7 +160,20 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        // Skyleaf patch: a large picture (a page tile, typically 500-1024 px a side) gets a texture
+        // of its own size. Upstream gave it a whole 1024 x 1024 texture, about 2.5 times the GPU
+        // memory a typical tile needs, since two such tiles never fit in one.
+        let large = matches!(kind, AtlasTextureKind::Polychrome)
+            && (min_size.width.0 > 256 || min_size.height.0 > 256);
+        let size = if large {
+            Size {
+                width: DevicePixels((min_size.width.0 + 15) & !15),
+                height: DevicePixels((min_size.height.0 + 15) & !15),
+            }
+            .min(&MAX_ATLAS_SIZE)
+        } else {
+            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;

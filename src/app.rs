@@ -132,8 +132,10 @@ impl Finder {
 pub const TITLE_H: f32 = 36.0;
 /// A mouse wheel's "line" (Windows sends three per notch: about 100 px a notch, as in Edge).
 const LINE: f32 = 33.0;
-/// Rendered tiles kept beyond what is on screen (CPU copy; the GPU holds the same again).
-const TILE_BUDGET: usize = 64 << 20;
+/// Rendered tiles kept (CPU copy; the GPU holds the same again): about three screens' worth,
+/// within these bounds. Tiles on screen are never dropped.
+const TILE_BUDGET_MIN: usize = 24 << 20;
+const TILE_BUDGET_MAX: usize = 96 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fit {
@@ -1623,12 +1625,15 @@ impl Reader {
         for k in stale {
             self.remove_tile(&k, window);
         }
-        if self.tile_bytes > TILE_BUDGET {
+        // about three screens of pages (what's on screen, what's coming, what was just passed)
+        let (vw, vh) = self.view_dev();
+        let budget = ((3.0 * vw * vh * 4.0) as usize).clamp(TILE_BUDGET_MIN, TILE_BUDGET_MAX);
+        if self.tile_bytes > budget {
             let mut old: Vec<(u64, TileKey)> =
                 self.tiles.iter().filter(|(_, t)| t.used != frame).map(|(k, t)| (t.used, *k)).collect();
             old.sort_by_key(|(u, _)| *u);
             for (_, k) in old {
-                if self.tile_bytes <= TILE_BUDGET {
+                if self.tile_bytes <= budget {
                     break;
                 }
                 self.remove_tile(&k, window);

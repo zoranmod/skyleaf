@@ -6,3 +6,6 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   is kept, instead of being thrown away and created again. On this PC (NVIDIA RTX 3060 Ti) each
   device costs about 90-100 ms, so this saves roughly a third of Skyleaf's start-up.
 - Removed the examples (4.8 MB of sample code and images) and their [[example]] entries.
+- `src/platform/windows/directx_atlas.rs`: a large polychrome image (a page tile) gets a texture
+  of its own size instead of a whole 1024 x 1024 one; GPU memory for page tiles drops to about
+  40 % and the texture is freed as soon as the tile is.
