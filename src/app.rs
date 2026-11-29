@@ -729,6 +729,12 @@ impl Reader {
         self.t.side.wanted.clear();
         self.t.side.target = 0.0;
         self.t.side.t = 0.0;
+        self.t.side.hide_pending = false;
+        if self.t.side.outline.is_none() {
+            self.t.side.outline_asked = false;
+        }
+        let rects = &self.t.find.rects;
+        self.t.find.asked.retain(|p| rects.contains_key(p));
         let f = &self.t.find;
         if f.open && (f.searching() || (f.progress.1 == 0 && !f.query.is_empty())) {
             self.restart_search(cx);
@@ -767,7 +773,10 @@ impl Reader {
         if i != self.cur {
             self.with_tab(i, |r| r.remember_position());
             let ids = (self.tabs[i].doc_id, self.tabs[i].opening_id);
-            self.tabs.remove(i);
+            let gone = self.tabs.remove(i);
+            for (_, th) in gone.side.thumbs {
+                self.to_drop.push(th.image);
+            }
             if i < self.cur {
                 self.cur -= 1;
             }
@@ -798,6 +807,8 @@ impl Reader {
         }
         let next = prefer.unwrap_or(if i + 1 < self.tabs.len() { i + 1 } else { i - 1 });
         std::mem::swap(&mut self.t, &mut self.tabs[next]);
+        // (the closed tab's state, now in the slot of the tab shown, goes: that slot is a placeholder)
+        self.tabs[next] = TabState::new(Fit::Width, 1.0, 0, None);
         self.tabs.remove(i);
         self.cur = if next > i { next - 1 } else { next };
         self.forget_doc(ids.0, ids.1);
@@ -822,7 +833,7 @@ impl Reader {
 
     /// Whether document `id` belongs to an open tab.
     fn has_doc(&self, id: u64) -> bool {
-        self.t.doc_id == id || self.tabs.iter().any(|t| t.doc_id == id)
+        id != 0 && (self.t.doc_id == id || self.tabs.iter().enumerate().any(|(i, t)| i != self.cur && t.doc_id == id))
     }
 
     /// The tab a message belongs to: by document id (or the id being opened).
@@ -869,11 +880,11 @@ impl Reader {
         };
         match route {
             Some(Some(i)) if i != self.cur => self.with_tab(i, |r| r.on_msg_live(msg, cx)),
-            Some(None) => {
-                if let Msg::Thumb { image, .. } = msg {
-                    self.to_drop.push(image);
-                }
-            }
+            Some(None) => match msg {
+                Msg::Thumb { image, .. } => self.to_drop.push(image),
+                Msg::Opened { doc, .. } => self.worker.close(doc),
+                _ => {}
+            },
             _ => self.on_msg_live(msg, cx),
         }
     }
@@ -968,7 +979,7 @@ impl Reader {
             Msg::Layer { doc, page, layer } if doc == self.t.doc_id => {
                 self.t.layers.insert(page, layer);
             }
-            Msg::Copied { doc, text } if doc == self.t.doc_id => {
+            Msg::Copied { doc, text } if self.has_doc(doc) => {
                 let n = text.chars().filter(|c| !c.is_whitespace()).count();
                 if n == 0 {
                     self.show_toast("There's no text to copy here (the page may be a scan)".into(), cx);
@@ -1243,7 +1254,11 @@ impl Reader {
         }
     }
 
-    fn copy_selection(&mut self) {
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if self.t.doc.as_ref().is_some_and(|d| !d.can_copy) {
+            self.show_toast("This PDF doesn't allow copying its text".into(), cx);
+            return;
+        }
         if let Some(sel) = self.t.selection.filter(|s| !s.is_empty()) {
             let (a, b) = sel.ordered();
             self.worker.copy(self.t.doc_id, a, b);
@@ -1299,6 +1314,11 @@ impl Reader {
 
     fn cancel_password(&mut self, cx: &mut Context<Self>) {
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
+        if self.t.opening.take().is_some() {
+            // (a late answer for it finds no tab and is closed)
+            let id = std::mem::take(&mut self.t.opening_id);
+            self.worker.close(id);
+        }
         if let Some(p) = self.t.password.take() {
             self.t.error = Some((OpenError::Password, p.path));
             cx.notify();
@@ -1332,7 +1352,7 @@ impl Reader {
     }
 
     fn context_menu(&self, t: &Theme, at: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
-        let can_copy = self.t.selection.is_some_and(|s| !s.is_empty());
+        let can_copy = self.t.selection.is_some_and(|s| !s.is_empty()) && self.t.doc.as_ref().is_some_and(|d| d.can_copy);
         let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
             let (hover, text, text3) = (t.hover, t.text, t.text3);
             div()
@@ -1350,7 +1370,7 @@ impl Reader {
                 .child(label)
                 .child(div().text_size(px(12.0)).text_color(text3).child(keys))
         };
-        let (vw, vh) = (self.view.0, self.view.1 + TITLE_H);
+        let (vw, vh) = (self.win.0, self.win.1 + TITLE_H);
         let (w, h) = (220.0, 4.0 * 32.0 + 8.0 + 9.0 + 9.0 + 24.0);
         let x = at.0.min(vw - w - 8.0).max(4.0);
         let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(TITLE_H) } else { at.1 };
@@ -1379,7 +1399,7 @@ impl Reader {
             .child(item("m-copy", "Copy", "Ctrl+C", can_copy).when(can_copy, |d| {
                 d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.menu = None;
-                    this.copy_selection();
+                    this.copy_selection(cx);
                     cx.notify();
                 }))
             }))
@@ -1484,7 +1504,12 @@ impl Reader {
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
     fn poke_side(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = &self.t.doc else { return };
-        if doc.pages.len() < 2 && self.t.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
+        let one_page = doc.pages.len() < 2;
+        if !self.t.side.outline_asked {
+            self.t.side.outline_asked = true;
+            self.worker.outline(self.t.doc_id);
+        }
+        if one_page && self.t.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
             return;
         }
         self.t.side.poked = Instant::now();
@@ -1492,16 +1517,16 @@ impl Reader {
             self.t.side.target = 1.0;
             cx.notify();
         }
-        if !self.t.side.outline_asked {
-            self.t.side.outline_asked = true;
-            self.worker.outline(self.t.doc_id);
-        }
         if !self.t.side.hide_pending {
             self.t.side.hide_pending = true;
+            let doc_id = self.t.doc_id;
             cx.spawn(async move |this, cx| loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
                 let done = this
                     .update(cx, |r, cx| {
+                        if r.t.doc_id != doc_id {
+                            return true; // (its tab is no longer shown: switching hid the panel)
+                        }
                         if r.t.side.hovered || r.drag.is_some() || r.t.side.poked.elapsed() < HIDE_AFTER {
                             return false;
                         }
@@ -1817,6 +1842,10 @@ impl Reader {
     fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = &self.t.doc else { return };
         if self.printing || self.asking {
+            return;
+        }
+        if !doc.can_print {
+            self.show_toast("This PDF doesn't allow printing".into(), cx);
             return;
         }
         let Some(hwnd) = backdrop::hwnd(window) else { return };
@@ -2192,10 +2221,11 @@ impl Reader {
         let (vw, vh) = self.view_dev();
         let current = self.t.layout.as_ref().map(|(_, l)| l.page_at((self.t.scroll.1 + vh / 2.0) as i32)).unwrap_or(0);
         self.t.zoom = match self.t.fit {
-            Fit::Width => layout::fit_width(&doc.pages, vw_l),
+            Fit::Width => layout::fit_width(&[(doc.widest, 1.0)], vw_l),
             Fit::Page => layout::fit_page(doc.pages[current.min(doc.pages.len() - 1)], vw_l, vh_l),
             Fit::Free => self.t.zoom,
-        };
+        }
+        .min(layout::max_zoom_for(doc.tall, doc.pages.len(), scale));
         let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32 };
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
             let new = Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32));
@@ -2653,7 +2683,8 @@ impl Reader {
                         }))
                     .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
                         |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing, false, "Print (Ctrl+P)".into(),
+                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing && self.t.doc.as_ref().is_some_and(|d| d.can_print), false,
+                        if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
                         |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
                     .child(self.ghost("theme", t, 32.0, 28.0, true, false,
                         format!("Theme: {} (click for the next)", self.settings.theme.name()),
@@ -3057,7 +3088,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
             .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.t.doc.is_some() { this.find_step(-1, w, cx) }))
             .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CopyText, _, _| this.copy_selection()))
+            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
             .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))

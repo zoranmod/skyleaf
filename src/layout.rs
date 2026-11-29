@@ -56,10 +56,17 @@ pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout 
     let mut pages = Vec::with_capacity(sizes.len());
     for (w, h) in sizes {
         pages.push(PageBox { x: (width - w) / 2, y, w, h });
-        y += h + gap;
+        y = y.saturating_add(h).saturating_add(gap);
     }
-    let height = if pages.is_empty() { 0 } else { y - gap + bottom };
+    let height = if pages.is_empty() { 0 } else { y.saturating_sub(gap).saturating_add(bottom) };
     Layout { pages, width, height }
+}
+
+/// The largest zoom at which a document with pages `total_h` points tall in all stays well within
+/// i32 device pixels (a very long document at a deep zoom would otherwise overflow).
+pub fn max_zoom_for(total_h: f32, pages: usize, scale: f32) -> f32 {
+    let room = (1u64 << 30) as f32 - pages as f32 * (GAP + 2.0) * scale - (TOP + BOTTOM) * scale;
+    (room / (total_h * PT_TO_PX * scale).max(1.0)).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
 /// The zoom at which the widest page fills the viewport's width (logical pixels).

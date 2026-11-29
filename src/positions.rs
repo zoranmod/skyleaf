@@ -6,9 +6,17 @@ use std::path::{Path, PathBuf};
 
 const MAX: usize = 500;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Positions {
     entries: Vec<(String, u32, f32)>,
+    /// Files whose place this window set since it last saved.
+    changed: std::collections::HashSet<String>,
+}
+
+impl PartialEq for Positions {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
 }
 
 fn key(path: &Path) -> String {
@@ -32,7 +40,7 @@ impl Positions {
             })
             .take(MAX)
             .collect();
-        Positions { entries }
+        Positions { entries, changed: Default::default() }
     }
 
     pub fn text(&self) -> String {
@@ -47,28 +55,42 @@ impl Positions {
     pub fn set(&mut self, path: &Path, page: u32, frac: f32) {
         let k = key(path);
         self.entries.retain(|e| e.0 != k);
-        self.entries.insert(0, (k, page, frac.clamp(0.0, 1.0)));
+        self.entries.insert(0, (k.clone(), page, frac.clamp(0.0, 1.0)));
         self.entries.truncate(MAX);
+        self.changed.insert(k);
     }
 
     pub fn load() -> Positions {
         file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| Positions::parse(&t)).unwrap_or_default()
     }
 
-    /// Writes the file, keeping entries another Skyleaf window saved meanwhile.
-    pub fn save(&self) {
-        let Some(f) = file() else { return };
-        let mut merged = self.clone();
-        for (k, page, frac) in Positions::load().entries.into_iter().rev() {
-            if !merged.entries.iter().any(|e| e.0 == k) {
-                merged.entries.push((k, page, frac));
+    /// What is on disk with this window's changes on top (another Skyleaf's newer places for other
+    /// files stay; an old copy of them here never overwrites them).
+    pub fn merged_into(&self, mut disk: Positions) -> Positions {
+        for (k, page, frac) in self.entries.iter().rev() {
+            if self.changed.contains(k) {
+                disk.entries.retain(|e| e.0 != *k);
+                disk.entries.insert(0, (k.clone(), *page, *frac));
             }
         }
-        merged.entries.truncate(MAX);
+        disk.entries.truncate(MAX);
+        disk
+    }
+
+    /// Writes the file: read again, this window's changes put in, written to a temporary file that
+    /// then replaces it (never half written).
+    pub fn save(&mut self) {
+        let Some(f) = file() else { return };
+        let merged = self.merged_into(Positions::load());
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(f, merged.text());
+        let tmp = f.with_extension(format!("txt.{}", std::process::id()));
+        if std::fs::write(&tmp, merged.text()).is_ok() && std::fs::rename(&tmp, &f).is_ok() {
+            *self = merged;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -86,6 +108,17 @@ mod tests {
         assert_eq!(p.entries.len(), 2);
         assert_eq!(p.entries[0].0, r"c:\docs\a.pdf");
         assert_eq!(Positions::parse(&p.text()), p);
+        // what another window saved for other files stays; only this one's changes go on top
+        let mut disk = Positions::default();
+        disk.set(Path::new(r"C:\Docs\B.pdf"), 9, 0.1);
+        disk.set(Path::new(r"C:\Docs\C.pdf"), 1, 0.0);
+        let mut mine = Positions::parse(&disk.text());
+        mine.set(Path::new(r"C:\Docs\A.pdf"), 2, 0.5);
+        disk.set(Path::new(r"C:\Docs\C.pdf"), 5, 0.5); // (the other window, meanwhile)
+        let m = mine.merged_into(Positions::parse(&disk.text()));
+        assert_eq!(m.get(Path::new(r"C:\Docs\A.pdf")), Some((2, 0.5)));
+        assert_eq!(m.get(Path::new(r"C:\Docs\C.pdf")), Some((5, 0.5)));
+        assert_eq!(m.get(Path::new(r"C:\Docs\B.pdf")), Some((9, 0.1)));
         let q = Positions::parse("x\ty\tz\n2\t9\tC:\\f.pdf\n\n");
         assert_eq!(q.get(Path::new(r"C:\f.pdf")), Some((2, 1.0)));
         assert_eq!(q.entries.len(), 1);

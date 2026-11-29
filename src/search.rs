@@ -102,6 +102,9 @@ fn match_at(text: &[char], start: usize, q: &[char]) -> Option<usize> {
         }
         if t < text.len() && text[t] == c {
             t += 1;
+            while t < text.len() && text[t] == '\u{FFFF}' {
+                t += 1;
+            }
             continue;
         }
         // a hyphen at the end of a line inside a word: "docu-⏎ment"
@@ -128,6 +131,15 @@ mod tests {
     fn find(text: &str, q: &str) -> Vec<(u32, u32)> {
         let t = fold_text(text.chars());
         find_all(&t, &fold_query(q))
+    }
+
+    #[test]
+    fn steps_over_the_filler_after_an_emoji() {
+        // as PDFium's text arrives: an emoji is two UTF-16 units, decoded to the char + U+FFFF
+        let units: Vec<u32> = "x😀Ay".encode_utf16().map(u32::from).collect();
+        let t = fold_text(crate::select::decode_units(&units));
+        assert_eq!(find_all(&t, &fold_query("😀A")), vec![(1, 3)]);
+        assert_eq!(find_all(&t, &fold_query("a")), vec![(3, 1)]);
     }
 
     #[test]

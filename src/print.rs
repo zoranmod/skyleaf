@@ -21,9 +21,7 @@ pub struct Choice {
 
 /// Shows the print dialog (blocks: call it on a thread of its own). `current` is 0-based.
 pub fn ask(owner: isize, page_count: u32, current: u32) -> Option<Choice> {
-    unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-    }
+    let _com = crate::dialog::ComScope::new();
     let mut ranges = [PRINTPAGERANGE { nFromPage: 1, nToPage: page_count }; 16];
     let mut pd = PRINTDLGEXW {
         lStructSize: size_of::<PRINTDLGEXW>() as u32,
@@ -100,8 +98,11 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
         return None;
     }
     let Some(&p) = job.pages.get(job.next) else {
-        unsafe { EndDoc(dc) };
         job.finished = true;
+        // (the spooler may still refuse the document at its end)
+        if unsafe { EndDoc(dc) } <= 0 {
+            return Some(Err("The printer didn't take the document.".to_string()));
+        }
         return Some(Ok(job.printed));
     };
     job.next += 1;
@@ -109,9 +110,8 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     let paper = unsafe { (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES)) };
     let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
     let (x, y, w, h, rotate) = place(pt, paper, dpi);
-    unsafe { StartPage(dc) };
-    let ok = doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate);
-    unsafe { EndPage(dc) };
+    // each step counts only when the printer took it: the page started, drawn, and ended
+    let ok = unsafe { StartPage(dc) } > 0 && doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate) && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
         job.finished = true;

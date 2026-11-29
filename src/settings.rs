@@ -71,8 +71,9 @@ impl Settings {
                 _ => {}
             }
         }
-        s.width = s.width.clamp(360.0, 10000.0);
-        s.height = s.height.clamp(300.0, 10000.0);
+        let d = Settings::default();
+        s.width = if s.width.is_finite() { s.width.clamp(360.0, 10000.0) } else { d.width };
+        s.height = if s.height.is_finite() { s.height.clamp(300.0, 10000.0) } else { d.height };
         s
     }
 
@@ -103,6 +104,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_a_number_sizes_fall_back() {
+        let s = Settings::parse("width=NaN
+height=inf
+");
+        assert_eq!((s.width, s.height), (Settings::default().width, Settings::default().height));
+    }
 
     #[test]
     fn round_trip_and_bad_values() {

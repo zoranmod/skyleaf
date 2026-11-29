@@ -15,16 +15,21 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId,
     RegisterClassW, SendMessageTimeoutW, HWND_MESSAGE, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
     WNDCLASSW,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// Marks Skyleaf's own WM_COPYDATA ("SKLF").
 const MAGIC: usize = 0x534B_4C46;
+/// Files waiting to be opened at most (more are refused until these are taken).
+const QUEUE: usize = 64;
 
 /// What the running copy is asked: show this file (or just come to the front).
 pub type Request = Option<PathBuf>;
@@ -86,6 +91,20 @@ pub fn start(path: Option<&Path>) -> Start {
     }
 }
 
+/// Whether the window belongs to this same skyleaf.exe (the path goes to nobody else).
+fn same_program(pid: u32) -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok && PathBuf::from(OsString::from_wide(&buf[..len as usize])).to_string_lossy().to_lowercase()
+            == me.to_string_lossy().to_lowercase()
+    }
+}
+
 fn send(hwnd: HWND, path: Option<&Path>) -> bool {
     let wide: Vec<u16> = path.map(|p| p.as_os_str().encode_wide().collect()).unwrap_or_default();
     let data = COPYDATASTRUCT {
@@ -96,10 +115,11 @@ fn send(hwnd: HWND, path: Option<&Path>) -> bool {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            // (so the running copy may bring its window to the front)
-            let _ = AllowSetForegroundWindow(pid);
+        if pid == 0 || pid == std::process::id() || !same_program(pid) {
+            return false;
         }
+        // (so the running copy may bring its window to the front)
+        let _ = AllowSetForegroundWindow(pid);
         let mut answer = 0usize;
         let ok = SendMessageTimeoutW(
             hwnd,
@@ -115,7 +135,7 @@ fn send(hwnd: HWND, path: Option<&Path>) -> bool {
 }
 
 fn listen(class: &HSTRING) -> Option<flume::Receiver<Request>> {
-    let (tx, rx) = flume::unbounded();
+    let (tx, rx) = flume::bounded(QUEUE);
     SENDER.set(tx).ok()?;
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
@@ -152,12 +172,15 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             None
         } else {
             let units = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
-            Some(PathBuf::from(OsString::from_wide(units)))
+            let p = PathBuf::from(OsString::from_wide(units));
+            // (a full path to a file that is there; anything else is refused)
+            if !p.is_absolute() || !p.is_file() {
+                return LRESULT(0);
+            }
+            Some(p)
         };
-        if let Some(tx) = SENDER.get() {
-            let _ = tx.send(path);
-        }
-        return LRESULT(1);
+        let taken = SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
+        return LRESULT(taken as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

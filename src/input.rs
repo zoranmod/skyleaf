@@ -188,7 +188,11 @@ impl TextInput {
     }
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let one_line = if self.masked {
+                text.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+            } else {
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            };
             self.replace_text_in_range(None, &one_line, window, cx);
         }
     }

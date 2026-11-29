@@ -34,7 +34,9 @@ $open = "`"$Exe`" `"%1`""
 $icon = "`"$Exe`",0"
 
 function Set-Key($path, $values) {
-    New-Item $path -Force | Out-Null
+    # (New-Item -Force on a key that exists would empty it: shared keys such as OpenWithProgids
+    # and RegisteredApplications hold other apps' entries, so only missing keys are made)
+    if (-not (Test-Path $path)) { New-Item $path -Force | Out-Null }
     foreach ($k in $values.Keys) { New-ItemProperty $path -Name $k -Value $values[$k] -PropertyType String -Force | Out-Null }
 }
 

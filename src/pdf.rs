@@ -60,6 +60,7 @@ pub struct Api {
     destroy: unsafe extern "system" fn(),
     load_custom: unsafe extern "system" fn(*mut FileAccess, *const c_char) -> FDoc,
     last_error: unsafe extern "system" fn() -> u32,
+    permissions: unsafe extern "system" fn(FDoc) -> u32,
     page_count: unsafe extern "system" fn(FDoc) -> i32,
     page_size: unsafe extern "system" fn(FDoc, i32, *mut SizeF) -> i32,
     load_page: unsafe extern "system" fn(FDoc, i32) -> FPage,
@@ -105,6 +106,9 @@ impl Api {
     /// Loads `pdfium.dll` from `dir` (a full path: never whatever DLL of that name Windows finds).
     pub fn load(dir: &Path) -> Result<Api, String> {
         let path = dir.join("pdfium.dll");
+        if !path.is_absolute() {
+            return Err("Skyleaf couldn't find its own folder to load pdfium.dll from".into());
+        }
         let module = unsafe { LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
             .map_err(|e| format!("pdfium.dll could not be loaded from {} ({e})", dir.display()))?;
         macro_rules! sym {
@@ -136,6 +140,7 @@ impl Api {
             render_bitmap: sym!("FPDF_RenderPageBitmap"),
             render_dc: sym!("FPDF_RenderPage"),
             meta_text: sym!("FPDF_GetMetaText"),
+            permissions: sym!("FPDF_GetDocPermissions"),
             text_load: sym!("FPDFText_LoadPage"),
             text_close: sym!("FPDFText_ClosePage"),
             text_count: sym!("FPDFText_CountChars"),
@@ -242,9 +247,15 @@ pub struct Document {
     recent_pages: VecDeque<i32>,
     /// Each page's text as search compares it (see search.rs), read the first time it's searched.
     texts: Vec<Option<Box<[char]>>>,
+    pub can_print: bool,
+    pub can_copy: bool,
 }
 
 const OPEN_PAGES: usize = 12;
+/// Characters read from one page at most (a page with more is cut there).
+const MAX_CHARS: i32 = 200_000;
+/// Longest web address or title taken from a file (bytes).
+const MAX_TEXT_BYTES: u64 = 16 * 1024;
 
 impl Document {
     pub fn open(api: &Api, path: &Path, password: Option<&str>) -> Result<Document, OpenError> {
@@ -285,6 +296,8 @@ impl Document {
             open_pages: HashMap::new(),
             recent_pages: VecDeque::new(),
             texts,
+            can_print: true,
+            can_copy: true,
         };
         if doc.pages.is_empty() {
             doc.close(api);
@@ -296,7 +309,7 @@ impl Document {
     pub fn title(&self, api: &Api) -> Option<String> {
         let tag = c"Title".as_ptr();
         let need = unsafe { (api.meta_text)(self.raw, tag, std::ptr::null_mut(), 0) };
-        if need <= 2 {
+        if need <= 2 || need as u64 > MAX_TEXT_BYTES {
             return None;
         }
         let mut buf = vec![0u16; need as usize / 2];
@@ -372,7 +385,7 @@ impl Document {
                     if tp.is_null() {
                         return Box::default();
                     }
-                    let n = (api.text_count)(tp).max(0);
+                    let n = (api.text_count)(tp).clamp(0, MAX_CHARS);
                     let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
                     let t = crate::search::fold_text(crate::select::decode_units(&units));
                     (api.text_close)(tp);
@@ -429,8 +442,9 @@ impl Document {
         let (w, h) = self.pages[index as usize];
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let raw = self.raw;
-        let sizes = self.pages.clone();
-        self.with_page(api, index, |p| unsafe {
+        // (lent out for the closure below, put back after)
+        let sizes = std::mem::take(&mut self.pages);
+        let layer = self.with_page(api, index, |p| unsafe {
             let to = |x: f64, y: f64| {
                 let (mut dx, mut dy) = (0, 0);
                 (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
@@ -478,6 +492,7 @@ impl Document {
                             1 => dest_target((api.action_dest)(raw, action)),
                             3 => {
                                 let n = (api.action_uri)(raw, action, std::ptr::null_mut(), 0);
+                                let n = if n as u64 > MAX_TEXT_BYTES { 0 } else { n };
                                 let mut buf = vec![0u8; n as usize];
                                 if n > 0 {
                                     (api.action_uri)(raw, action, buf.as_mut_ptr() as *mut c_void, n);
@@ -501,7 +516,7 @@ impl Document {
             if tp.is_null() {
                 return layer;
             }
-            let n = (api.text_count)(tp).max(0);
+            let n = (api.text_count)(tp).clamp(0, MAX_CHARS);
             layer.chars.reserve(n as usize);
             layer.boxes.reserve(n as usize);
             let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
@@ -516,7 +531,7 @@ impl Document {
             if !web.is_null() {
                 for k in 0..(api.web_count)(web) {
                     let len = (api.web_url)(web, k, std::ptr::null_mut(), 0);
-                    if len <= 1 {
+                    if len <= 1 || len as u64 > MAX_TEXT_BYTES / 2 {
                         continue;
                     }
                     let mut buf = vec![0u16; len as usize];
@@ -540,7 +555,9 @@ impl Document {
             (api.text_close)(tp);
             layer
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+        self.pages = sizes;
+        layer
     }
 
     /// The document's outline (its bookmarks, "Contents"), flattened in reading order with each
@@ -550,9 +567,15 @@ impl Document {
         let mut seen = std::collections::HashSet::new();
         // (bookmark, depth): a stack of next siblings to visit, deepest first
         let mut stack = vec![(unsafe { (api.bm_first)(self.raw, std::ptr::null_mut()) }, 0u8)];
+        let mut visited = 0;
         while let Some((bm, depth)) = stack.pop() {
             if bm.is_null() || !seen.insert(bm as usize) || out.len() >= 5000 {
                 continue;
+            }
+            // (bookmarks without titles count too: a file can't keep the thread busy with them)
+            visited += 1;
+            if visited > 20_000 {
+                break;
             }
             unsafe {
                 stack.push(((api.bm_next)(self.raw, bm), depth));
@@ -560,6 +583,7 @@ impl Document {
                     stack.push(((api.bm_first)(self.raw, bm), depth + 1));
                 }
                 let n = (api.bm_title)(bm, std::ptr::null_mut(), 0);
+                let n = if n as u64 > MAX_TEXT_BYTES { 0 } else { n };
                 let mut buf = vec![0u16; n as usize / 2];
                 if n >= 2 {
                     (api.bm_title)(bm, buf.as_mut_ptr() as *mut c_void, n);
@@ -585,28 +609,29 @@ impl Document {
     }
 
     /// The text between two carets, as it goes to the clipboard (pages joined by line breaks).
+    #[cfg(test)]
     pub fn text_between(&mut self, api: &Api, from: crate::select::Caret, to: crate::select::Caret) -> String {
         let last = (self.pages.len() as u32).saturating_sub(1);
-        let mut parts = vec![];
-        for page in from.page.min(last)..=to.page.min(last) {
-            let part = self
-                .with_page(api, page, |p| unsafe {
-                    let tp = (api.text_load)(p);
-                    if tp.is_null() {
-                        return String::new();
-                    }
-                    let n = (api.text_count)(tp).max(0) as u32;
-                    let a = if page == from.page { from.pos.min(n) } else { 0 };
-                    let b = if page == to.page { to.pos.min(n) } else { n };
-                    let units: Vec<u32> = (a..b.max(a)).map(|i| (api.text_unicode)(tp, i as i32)).collect();
-                    let t = crate::select::clean(crate::select::decode_units(&units));
-                    (api.text_close)(tp);
-                    t
-                })
-                .unwrap_or_default();
-            parts.push(part);
-        }
+        let parts: Vec<String> = (from.page.min(last)..=to.page.min(last)).map(|page| self.copy_part(api, page, from, to)).collect();
         parts.join("\r\n")
+    }
+
+    /// Page `page`'s share of the text between two carets.
+    pub fn copy_part(&mut self, api: &Api, page: u32, from: crate::select::Caret, to: crate::select::Caret) -> String {
+        self.with_page(api, page, |p| unsafe {
+            let tp = (api.text_load)(p);
+            if tp.is_null() {
+                return String::new();
+            }
+            let n = (api.text_count)(tp).clamp(0, MAX_CHARS) as u32;
+            let a = if page == from.page { from.pos.min(n) } else { 0 };
+            let b = if page == to.page { to.pos.min(n) } else { n };
+            let units: Vec<u32> = (a..b.max(a)).map(|i| (api.text_unicode)(tp, i as i32)).collect();
+            let t = crate::select::clean(crate::select::decode_units(&units));
+            (api.text_close)(tp);
+            t
+        })
+        .unwrap_or_default()
     }
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
@@ -676,6 +701,12 @@ pub struct DocInfo {
     pub path: PathBuf,
     pub pages: Vec<(f32, f32)>,
     pub title: Option<String>,
+    /// The widest page and all pages' heights added up (points).
+    pub widest: f32,
+    pub tall: f32,
+    /// What the file allows (its author can forbid printing or copying text).
+    pub can_print: bool,
+    pub can_copy: bool,
 }
 
 pub enum Msg {
@@ -735,11 +766,21 @@ impl Drop for PrintJob {
     }
 }
 
+/// Text being gathered for the clipboard, a page at a time.
+pub struct CopyJob {
+    doc: u64,
+    from: crate::select::Caret,
+    to: crate::select::Caret,
+    next: u32,
+    parts: Vec<String>,
+}
+
 #[derive(Default)]
 struct State {
-    open: Option<(u64, PathBuf, Option<String>)>,
+    /// Files to open, in the order asked (one per tab).
+    open: VecDeque<(u64, PathBuf, Option<String>)>,
     layers: Vec<(u64, u32)>,
-    copy: Option<(u64, crate::select::Caret, crate::select::Caret)>,
+    copy: Option<CopyJob>,
     wanted: Vec<TileReq>,
     print: Option<PrintJob>,
     search: Option<SearchJob>,
@@ -749,7 +790,7 @@ struct State {
     forget: Vec<TileKey>,
     /// Small pages wished for by the side panel (doc, page, w, h), most important first.
     thumbs: Vec<(u64, u32, i32, i32)>,
-    outline: Option<u64>,
+    outline: Vec<u64>,
     close: Vec<u64>,
     quit: bool,
 }
@@ -780,16 +821,26 @@ impl Worker {
     }
 
     pub fn open(&self, doc: u64, path: PathBuf, password: Option<String>) {
-        self.with(|s| {
-            s.open = Some((doc, path, password));
-        });
+        self.with(|s| s.open.push_back((doc, path, password)));
     }
 
     /// Closes document `doc` (its tab closed, or another file opened in it).
     pub fn close(&self, doc: u64) {
         self.with(|s| {
+            // (an open still waiting is dropped; one under way is closed right after it)
+            s.open.retain(|(id, _, _)| *id != doc);
             s.close.push(doc);
             s.wanted.retain(|r| r.key.doc != doc);
+            s.layers.retain(|(d, _)| *d != doc);
+            s.thumbs.retain(|t| t.0 != doc);
+            s.outline.retain(|d| *d != doc);
+            s.rects.retain(|r| r.doc != doc);
+            if s.copy.as_ref().is_some_and(|c| c.doc == doc) {
+                s.copy = None;
+            }
+            if s.search.as_ref().is_some_and(|j| j.doc == doc) {
+                s.search = None;
+            }
         });
     }
 
@@ -804,7 +855,8 @@ impl Worker {
 
     /// Asks for the text between two carets (for the clipboard).
     pub fn copy(&self, doc: u64, from: crate::select::Caret, to: crate::select::Caret) {
-        self.with(|s| s.copy = Some((doc, from, to)));
+        let (from, to) = if (to.page, to.pos) < (from.page, from.pos) { (to, from) } else { (from, to) };
+        self.with(|s| s.copy = Some(CopyJob { doc, from, to, next: from.page, parts: vec![] }));
     }
 
     /// The tiles the window wants now, most important first (replaces the earlier wishes).
@@ -819,7 +871,11 @@ impl Worker {
 
     /// Asks for the document's outline.
     pub fn outline(&self, doc: u64) {
-        self.with(|s| s.outline = Some(doc));
+        self.with(|s| {
+            if !s.outline.contains(&doc) {
+                s.outline.push(doc)
+            }
+        });
     }
 
     /// Tells the thread the window dropped these tiles (so they are rendered again if asked).
@@ -864,7 +920,7 @@ enum Task {
     Thumb(u64, u32, i32, i32),
     Outline(u64),
     Layer(u64, u32),
-    Copy(u64, crate::select::Caret, crate::select::Caret),
+    Copy(CopyJob),
     Tile(TileReq),
     Rects(RectsJob),
     Search(SearchJob),
@@ -882,10 +938,11 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
         let task = {
             let (m, c) = &*shared;
             let mut s = m.lock().unwrap();
-            for k in std::mem::take(&mut s.forget) {
-                recent.retain(|(r, _)| *r != k);
-            }
             loop {
+                // (each time it wakes: a tile dropped and wished for again must not look done)
+                for k in std::mem::take(&mut s.forget) {
+                    recent.retain(|(r, _)| *r != k);
+                }
                 if s.quit {
                     if let Ok(api) = &api {
                         for (_, d) in docs.drain() {
@@ -897,11 +954,11 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some(id) = s.close.pop() {
                     break Task::Close(id);
                 }
-                if let Some((id, p, pw)) = s.open.take() {
+                if let Some((id, p, pw)) = s.open.pop_front() {
                     break Task::Open(id, p, pw);
                 }
-                if let Some((d, a, b)) = s.copy.take() {
-                    break Task::Copy(d, a, b);
+                if let Some(job) = s.copy.take() {
+                    break Task::Copy(job);
                 }
                 if !s.wanted.is_empty() {
                     break Task::Tile(s.wanted.remove(0));
@@ -913,18 +970,18 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let (d, p) = s.layers.remove(0);
                     break Task::Layer(d, p);
                 }
-                if let Some(d) = s.outline.take() {
-                    break Task::Outline(d);
+                if !s.outline.is_empty() {
+                    break Task::Outline(s.outline.remove(0));
                 }
                 if !s.thumbs.is_empty() {
                     let (d, p, w, h) = s.thumbs.remove(0);
                     break Task::Thumb(d, p, w, h);
                 }
-                if let Some(job) = s.search.take() {
-                    break Task::Search(job);
-                }
                 if let Some(job) = s.print.take() {
                     break Task::Print(job);
+                }
+                if let Some(job) = s.search.take() {
+                    break Task::Search(job);
                 }
                 s = c.wait(s).unwrap();
             }
@@ -946,9 +1003,22 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 };
 
                 match Document::open(api, &path, password.as_deref()) {
-                    Ok(d) => {
+                    Ok(mut d) => {
                         trace::mark("document parsed");
-                        let info = DocInfo { path, pages: d.pages.clone(), title: d.title(api) };
+                        // (PDF permission bits: 3 print, 5 copy; all set when unprotected or opened
+                        // with the owner's password)
+                        let perms = unsafe { (api.permissions)(d.raw) };
+                        let info = DocInfo {
+                            path,
+                            pages: d.pages.clone(),
+                            widest: d.pages.iter().map(|p| p.0).fold(1.0, f32::max),
+                            tall: d.pages.iter().map(|p| p.1).sum(),
+                            title: d.title(api),
+                            can_print: perms & (1 << 2) != 0,
+                            can_copy: perms & (1 << 4) != 0,
+                        };
+                        d.can_print = info.can_print;
+                        d.can_copy = info.can_copy;
                         docs.insert(id, d);
                         let _ = tx.send(Msg::Opened { doc: id, info });
                     }
@@ -999,10 +1069,27 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 let layer = Arc::new(d.layer(api, page));
                 let _ = tx.send(Msg::Layer { doc: d_id, page, layer });
             }
-            Task::Copy(d_id, from, to) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
-                let text = d.text_between(api, from, to);
-                let _ = tx.send(Msg::Copied { doc: d_id, text });
+            Task::Copy(mut job) => {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
+                if !d.can_copy {
+                    continue;
+                }
+                // pages for ~10 ms, then back in the queue behind the tiles
+                let last = job.to.page.min((d.pages.len() as u32).saturating_sub(1));
+                let started = Instant::now();
+                while job.next <= last && started.elapsed() < Duration::from_millis(10) {
+                    job.parts.push(d.copy_part(api, job.next, job.from, job.to));
+                    job.next += 1;
+                }
+                if job.next > last {
+                    let _ = tx.send(Msg::Copied { doc: job.doc, text: job.parts.join("\r\n") });
+                } else {
+                    let (m, _) = &*shared;
+                    let mut s = m.lock().unwrap();
+                    if s.copy.is_none() {
+                        s.copy = Some(job);
+                    }
+                }
             }
             Task::Rects(job) => {
                 let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
@@ -1038,6 +1125,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             }
             Task::Print(mut job) => {
                 let result = match (&api, docs.get_mut(&job.doc)) {
+                    (Ok(_), Some(d)) if !d.can_print => Some(Err("This PDF doesn't allow printing.".into())),
                     (Ok(api), Some(d)) => crate::print::step(api, d, &mut job),
                     _ => Some(Err("The document was closed.".into())),
                 };

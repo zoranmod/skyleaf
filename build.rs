@@ -30,8 +30,14 @@ fn main() {
             (Ok(_), Err(_)) => true,
             _ => false,
         };
+        if std::fs::metadata(&src).is_err() {
+            println!("cargo:warning=vendor/pdfium/pdfium.dll is missing: the app won't open PDFs (see README)");
+        }
         if stale {
-            let _ = std::fs::copy(&src, &dst);
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                // (not fatal: the copy there may be in use by a running Skyleaf)
+                println!("cargo:warning=pdfium.dll could not be copied to {}: {e}", dst.display());
+            }
         }
     }
 }
