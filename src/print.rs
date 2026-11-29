@@ -85,39 +85,70 @@ pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i
     ((paper.0 - w) / 2, (paper.1 - h) / 2, w, h, if rotate { 1 } else { 0 })
 }
 
-/// Prints the job's pages (on the PDF thread). `stop` is asked between pages.
-pub fn print_pages(api: &Api, doc: &mut Document, job: &PrintJob, stop: impl Fn() -> bool) -> Result<usize, String> {
+/// One step of a print job (on the PDF thread): the first starts the document, then each prints
+/// one page, the last ends the document. `Some(result)` when the job is over.
+pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
     let dc = HDC(job.dc as *mut c_void);
-    let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
-    let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
-    let result = (|| {
+    if !job.started {
+        let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
+        let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
         if unsafe { StartDocW(dc, &info) } <= 0 {
-            return Err("The printer didn't accept the document.".to_string());
+            job.finished = true;
+            return Some(Err("The printer didn't accept the document.".to_string()));
         }
-        let paper = unsafe { (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES)) };
-        let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
-        let mut printed = 0;
-        for &p in &job.pages {
-            if stop() {
-                unsafe { AbortDoc(dc) };
-                return Err("Printing was stopped.".into());
-            }
-            let Some(&pt) = doc.pages.get(p as usize) else { continue };
-            let (x, y, w, h, rotate) = place(pt, paper, dpi);
-            unsafe { StartPage(dc) };
-            let ok = doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate);
-            unsafe { EndPage(dc) };
-            if !ok {
-                unsafe { AbortDoc(dc) };
-                return Err(format!("Page {} couldn't be printed.", p + 1));
-            }
-            printed += 1;
-        }
+        job.started = true;
+        return None;
+    }
+    let Some(&p) = job.pages.get(job.next) else {
         unsafe { EndDoc(dc) };
-        Ok(printed)
-    })();
-    unsafe { let _ = DeleteDC(dc); }
-    result
+        job.finished = true;
+        return Some(Ok(job.printed));
+    };
+    job.next += 1;
+    let Some(&pt) = doc.pages.get(p as usize) else { return None };
+    let paper = unsafe { (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES)) };
+    let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
+    let (x, y, w, h, rotate) = place(pt, paper, dpi);
+    unsafe { StartPage(dc) };
+    let ok = doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate);
+    unsafe { EndPage(dc) };
+    if !ok {
+        unsafe { AbortDoc(dc) };
+        job.finished = true;
+        return Some(Err(format!("Page {} couldn't be printed.", p + 1)));
+    }
+    job.printed += 1;
+    None
+}
+
+/// Ends a print job that didn't finish (the document changed, Skyleaf closed) and deletes the
+/// printer's device context. Called when a job is dropped.
+pub fn release(job: &mut PrintJob) {
+    let dc = std::mem::replace(&mut job.dc, 0);
+    if dc == 0 {
+        return;
+    }
+    unsafe {
+        if job.started && !job.finished {
+            AbortDoc(HDC(dc as *mut c_void));
+        }
+        let _ = DeleteDC(HDC(dc as *mut c_void));
+    }
+}
+
+impl Choice {
+    /// Hands the device context on (to a print job); this choice no longer owns it.
+    pub fn take_dc(&mut self) -> isize {
+        std::mem::replace(&mut self.dc, 0)
+    }
+}
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        if self.dc != 0 {
+            unsafe { let _ = DeleteDC(HDC(self.dc as *mut c_void)); }
+        }
+    }
 }
 
 #[cfg(test)]

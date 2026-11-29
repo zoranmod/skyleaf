@@ -193,7 +193,7 @@ impl OpenError {
             OpenError::Engine(e) => format!("Its PDF engine is missing or damaged: {e}. Reinstalling Skyleaf should fix this."),
             OpenError::File(e) => format!("Windows couldn't read it: {e}"),
             OpenError::NotPdf => "It isn't a PDF, or the PDF is damaged.".into(),
-            OpenError::Password => "Skyleaf doesn't open password-protected PDFs yet.".into(),
+            OpenError::Password => "It needs its password. Open it again to enter it.".into(),
             OpenError::Security => "It uses a kind of protection Skyleaf doesn't support.".into(),
             OpenError::TooLarge => "It is larger than 4 GB.".into(),
         }
@@ -223,8 +223,9 @@ unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size:
 /// only its cross-reference table and the pages that are shown.
 pub struct Document {
     raw: FDoc,
-    _reader: Box<Reader>,
-    _access: Box<FileAccess>,
+    // (raw from Box::into_raw: PDFium holds pointers to both until the document is closed)
+    reader: *mut Reader,
+    access: *mut FileAccess,
     pub pages: Vec<(f32, f32)>,
     open_pages: HashMap<i32, FPage>,
     recent_pages: VecDeque<i32>,
@@ -241,15 +242,15 @@ impl Document {
         if len > u32::MAX as u64 {
             return Err(OpenError::TooLarge);
         }
-        let mut reader = Box::new(Reader { file });
-        let mut access = Box::new(FileAccess {
-            len: len as u32,
-            get_block,
-            param: &mut *reader as *mut Reader as *mut c_void,
-        });
+        let reader = Box::into_raw(Box::new(Reader { file }));
+        let access = Box::into_raw(Box::new(FileAccess { len: len as u32, get_block, param: reader as *mut c_void }));
         let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
-        let raw = unsafe { (api.load_custom)(&mut *access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
+        let raw = unsafe { (api.load_custom)(access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
         if raw.is_null() {
+            unsafe {
+                drop(Box::from_raw(access));
+                drop(Box::from_raw(reader));
+            }
             return Err(match unsafe { (api.last_error)() } {
                 2 => OpenError::File("the file could not be read".into()),
                 4 => OpenError::Password,
@@ -262,13 +263,13 @@ impl Document {
         for i in 0..count {
             let mut s = SizeF::default();
             let ok = unsafe { (api.page_size)(raw, i, &mut s) } != 0;
-            pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w, s.h) } else { (612.0, 792.0) });
+            pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w.min(14400.0), s.h.min(14400.0)) } else { (612.0, 792.0) });
         }
         let texts = vec![None; pages.len()];
         let doc = Document {
             raw,
-            _reader: reader,
-            _access: access,
+            reader,
+            access,
             pages,
             open_pages: HashMap::new(),
             recent_pages: VecDeque::new(),
@@ -318,7 +319,7 @@ impl Document {
         Some(p)
     }
 
-    /// One tile of a page drawn `page_w` Ã— `page_h` device pixels: the rectangle x, y, w, h of it,
+    /// One tile of a page drawn `page_w` Ãƒâ€” `page_h` device pixels: the rectangle x, y, w, h of it,
     /// as BGRA on white (GPUI's image format, so nothing is converted).
     pub fn render_tile(&mut self, api: &Api, req: &TileReq) -> Option<Vec<u8>> {
         let page = self.page(api, req.key.page as i32)?;
@@ -361,9 +362,8 @@ impl Document {
                         return Box::default();
                     }
                     let n = (api.text_count)(tp).max(0);
-                    let t = crate::search::fold_text(
-                        (0..n).map(|i| char::from_u32((api.text_unicode)(tp, i)).unwrap_or(' ')),
-                    );
+                    let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
+                    let t = crate::search::fold_text(crate::select::decode_units(&units));
                     (api.text_close)(tp);
                     t
                 })
@@ -493,8 +493,9 @@ impl Document {
             let n = (api.text_count)(tp).max(0);
             layer.chars.reserve(n as usize);
             layer.boxes.reserve(n as usize);
+            let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
+            layer.chars = crate::select::decode_units(&units);
             for i in 0..n {
-                layer.chars.push(char::from_u32((api.text_unicode)(tp, i)).unwrap_or(' '));
                 let mut r = RectF::default();
                 let ok = (api.text_loose_box)(tp, i, &mut r) != 0 && r.right > r.left && r.top != r.bottom;
                 layer.boxes.push(if ok { rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64) } else { [0.0; 4] });
@@ -545,7 +546,8 @@ impl Document {
                     let n = (api.text_count)(tp).max(0) as u32;
                     let a = if page == from.page { from.pos.min(n) } else { 0 };
                     let b = if page == to.page { to.pos.min(n) } else { n };
-                    let t = crate::select::clean((a..b.max(a)).map(|i| char::from_u32((api.text_unicode)(tp, i as i32)).unwrap_or(' ')));
+                    let units: Vec<u32> = (a..b.max(a)).map(|i| (api.text_unicode)(tp, i as i32)).collect();
+                    let t = crate::select::clean(crate::select::decode_units(&units));
                     (api.text_close)(tp);
                     t
                 })
@@ -565,7 +567,11 @@ impl Document {
         for (_, p) in self.open_pages.drain() {
             unsafe { (api.close_page)(p) };
         }
-        unsafe { (api.close_doc)(self.raw) };
+        unsafe {
+            (api.close_doc)(self.raw);
+            drop(Box::from_raw(self.access));
+            drop(Box::from_raw(self.reader));
+        }
     }
 }
 
@@ -629,11 +635,23 @@ pub struct RectsJob {
     pub hits: Vec<(u32, u32)>,
 }
 
+/// A print job: printed one page per step between the other work of the PDF thread. Dropping it
+/// (finished, stopped, or replaced) ends the print and deletes the printer's device context.
 pub struct PrintJob {
     pub doc: u64,
     pub dc: isize,
     pub pages: Vec<u32>,
     pub name: String,
+    pub next: usize,
+    pub printed: usize,
+    pub started: bool,
+    pub finished: bool,
+}
+
+impl Drop for PrintJob {
+    fn drop(&mut self) {
+        crate::print::release(self);
+    }
 }
 
 #[derive(Default)]
@@ -646,6 +664,8 @@ struct State {
     search: Option<SearchJob>,
     search_id: u64,
     rects: Vec<RectsJob>,
+    /// Tiles the window dropped: rendered again when asked, even if just rendered.
+    forget: Vec<TileKey>,
     quit: bool,
 }
 
@@ -702,6 +722,13 @@ impl Worker {
         self.with(|s| s.wanted = tiles);
     }
 
+    /// Tells the thread the window dropped these tiles (so they are rendered again if asked).
+    pub fn forget(&self, keys: Vec<TileKey>) {
+        if !keys.is_empty() {
+            self.with(|s| s.forget.extend(keys));
+        }
+    }
+
     pub fn print(&self, job: PrintJob) {
         self.with(|s| s.print = Some(job));
     }
@@ -751,6 +778,9 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
         let task = {
             let (m, c) = &*shared;
             let mut s = m.lock().unwrap();
+            for k in std::mem::take(&mut s.forget) {
+                recent.retain(|(r, _)| *r != k);
+            }
             loop {
                 if s.quit {
                     if let (Ok(api), Some((_, d))) = (&api, doc.take()) {
@@ -879,17 +909,25 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     }
                 }
             }
-            Task::Print(job) => {
+            Task::Print(mut job) => {
                 let result = match (&api, doc.as_mut()) {
-                    (Ok(api), Some((id, d))) if *id == job.doc => crate::print::print_pages(api, d, &job, || {
-                        // let the screen go first between pages
-                        let (m, _) = &*shared;
-                        let s = m.lock().unwrap();
-                        s.quit || s.open.is_some()
-                    }),
-                    _ => Err("The document was closed.".into()),
+                    (Ok(api), Some((id, d))) if *id == job.doc => crate::print::step(api, d, &mut job),
+                    _ => Some(Err("The document was closed.".into())),
                 };
-                let _ = tx.send(Msg::Printed { result });
+                match result {
+                    Some(result) => {
+                        drop(job);
+                        let _ = tx.send(Msg::Printed { result });
+                    }
+                    // more pages: back in the queue, after whatever the screen needs now
+                    None => {
+                        let (m, _) = &*shared;
+                        let mut s = m.lock().unwrap();
+                        if s.print.is_none() {
+                            s.print = Some(job);
+                        }
+                    }
+                }
             }
         }
     }
@@ -902,7 +940,7 @@ pub(crate) mod tests {
     /// PDFium is not thread-safe and tests run in parallel: one test at a time uses it.
     pub(crate) static PDFIUM: Mutex<()> = Mutex::new(());
 
-    /// A one-page PDF (200 Ã— 100 pt) with a black square at (20, 20)â€“(70, 70) in PDF coordinates.
+    /// A one-page PDF (200 Ãƒâ€” 100 pt) with a black square at (20, 20)Ã¢â‚¬â€œ(70, 70) in PDF coordinates.
     pub(crate) fn tiny_pdf() -> Vec<u8> {
         let content = "0 0 0 rg 20 20 50 50 re f";
         let objs = [
@@ -926,7 +964,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// A one-page PDF (200 Ã— 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
+    /// A one-page PDF (200 Ãƒâ€” 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
     fn text_pdf() -> Vec<u8> {
         let content = "BT /F1 12 Tf 20 50 Td (Hello Skyleaf, hello) Tj ET";
         let objs = [
@@ -985,7 +1023,7 @@ pub(crate) mod tests {
 
         let mut doc = Document::open(&api, &path, None).expect("open");
         assert_eq!(doc.pages, vec![(200.0, 100.0)]);
-        // the page at 2 px per point is 400 Ã— 200; take the tile 0..200 Ã— 0..200 (the left half)
+        // the page at 2 px per point is 400 Ãƒâ€” 200; take the tile 0..200 Ãƒâ€” 0..200 (the left half)
         let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0 };
         let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
         let at = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];

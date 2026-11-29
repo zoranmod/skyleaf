@@ -42,6 +42,44 @@ pub fn bind_keys(cx: &mut App) {
 /// Sent whenever the text changes.
 pub struct Changed;
 
+/// `off` moved back to the start of the character it falls in, and kept within `s` (slicing a
+/// string inside a character would abort the app).
+fn floor_char(s: &str, off: usize) -> usize {
+    let mut off = off.min(s.len());
+    while !s.is_char_boundary(off) {
+        off -= 1;
+    }
+    off
+}
+
+/// The UTF-8 offset in `s` of UTF-16 offset `units`.
+fn utf16_to_utf8(s: &str, units: usize) -> usize {
+    let (mut utf8, mut utf16) = (0, 0);
+    for ch in s.chars() {
+        if utf16 >= units {
+            break;
+        }
+        utf16 += ch.len_utf16();
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_stay_on_characters() {
+        assert_eq!(floor_char("abあ", 3), 2);
+        assert_eq!(floor_char("abあ", 99), 5);
+        assert_eq!(floor_char("", 3), 0);
+        // an IME selection of 1 UTF-16 unit inside "あい" is byte 3
+        assert_eq!(utf16_to_utf8("あい", 1), 3);
+        assert_eq!(utf16_to_utf8("a😀b", 3), 5);
+    }
+}
+
 pub struct TextInput {
     focus: FocusHandle,
     pub content: SharedString,
@@ -88,7 +126,7 @@ impl TextInput {
 
     /// Where content offset `off` falls in the text as shown (the same, or among the dots).
     fn to_shown(&self, off: usize) -> usize {
-        if self.masked { self.content[..off.min(self.content.len())].chars().count() * '●'.len_utf8() } else { off }
+        if self.masked { self.content[..floor_char(&self.content, off)].chars().count() * '●'.len_utf8() } else { off }
     }
 
     /// The content offset of shown offset `off`.
@@ -214,9 +252,11 @@ impl TextInput {
         cx.notify()
     }
     fn prev(&self, offset: usize) -> usize {
+        let offset = floor_char(&self.content, offset);
         self.content[..offset].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
     }
     fn next(&self, offset: usize) -> usize {
+        let offset = floor_char(&self.content, offset);
         self.content[offset..].chars().next().map(|c| offset + c.len_utf8()).unwrap_or(self.content.len())
     }
     fn from_utf16(&self, offset: usize) -> usize {
@@ -290,25 +330,27 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected.clone());
         let text = self.content[..range.start].to_owned() + new + &self.content[range.end..];
         self.marked = (!new.is_empty()).then(|| range.start..range.start + new.len());
+        // (the IME's selection is in UTF-16 units of the composed text `new`, not of the field)
         self.selected = new_selected
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|r| r.start + range.start..r.end + range.start)
+            .map(|r| utf16_to_utf8(new, r.start) + range.start..utf16_to_utf8(new, r.end) + range.start)
             .unwrap_or_else(|| range.start + new.len()..range.start + new.len());
         self.set_content(text, cx);
+        let end = self.content.len();
+        self.selected = floor_char(&self.content, self.selected.start.min(end))..floor_char(&self.content, self.selected.end.min(end));
     }
     fn bounds_for_range(&mut self, range: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range);
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() + line.x_for_index(self.to_shown(range.start)), bounds.top()),
+            point(bounds.left() + line.x_for_index(self.to_shown(range.end)), bounds.bottom()),
         ))
     }
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let local = self.last_bounds?.localize(&p)?;
         let line = self.last_layout.as_ref()?;
-        let utf8 = line.index_for_x(p.x - local.x)?;
+        let utf8 = self.from_shown(line.index_for_x(p.x - local.x)?);
         Some(self.to_utf16(utf8))
     }
 }

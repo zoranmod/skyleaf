@@ -213,7 +213,11 @@ struct Bar {
 pub struct Reader {
     focus: FocusHandle,
     worker: Worker,
+    /// The document shown (its id), and the one being opened.
     doc_id: u64,
+    opening_id: u64,
+    /// Tiles dropped this frame (the PDF thread is told, so it renders them again when asked).
+    forgotten: Vec<TileKey>,
     doc: Option<DocInfo>,
     opening: Option<PathBuf>,
     error: Option<(OpenError, PathBuf)>,
@@ -340,7 +344,9 @@ impl Reader {
         Reader {
             focus,
             worker,
-            doc_id: if path.is_some() { 1 } else { 0 },
+            doc_id: 0,
+            opening_id: if path.is_some() { 1 } else { 0 },
+            forgotten: vec![],
             doc: None,
             opening,
             error: None,
@@ -442,8 +448,8 @@ impl Reader {
     fn open_with(&mut self, path: PathBuf, password: Option<String>, cx: &mut Context<Self>) {
         self.remember_position();
         self.positions.save();
-        self.doc_id += 1;
-        self.worker.open(self.doc_id, path.clone(), password);
+        self.opening_id = self.opening_id.max(self.doc_id) + 1;
+        self.worker.open(self.opening_id, path.clone(), password);
         self.opening = Some(path);
         self.error = None;
         cx.notify();
@@ -451,8 +457,9 @@ impl Reader {
 
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
-            Msg::Opened { doc, info } if doc == self.doc_id => {
+            Msg::Opened { doc, info } if doc == self.opening_id => {
                 trace::mark("window has document");
+                self.doc_id = doc;
                 self.doc = Some(info);
                 self.opening = None;
                 self.error = None;
@@ -477,12 +484,18 @@ impl Reader {
                 }
                 self.restart_search(cx);
             }
-            Msg::OpenFailed { doc, path, error } if doc == self.doc_id => {
+            Msg::OpenFailed { doc, path, error } if doc == self.opening_id => {
+                // (the PDF thread has closed the document shown before)
+                self.doc_id = doc;
                 self.doc = None;
                 self.opening = None;
+                self.selection = None;
                 if error == OpenError::Password && trace::bench_file().is_none() {
                     // ask for the password (again, if one was just tried)
                     let wrong = self.password.as_ref().is_some_and(|p| p.path == path);
+                    if !wrong {
+                        self.pw_input.update(cx, |i, cx| i.set_text("", cx));
+                    }
                     self.password = Some(PasswordPrompt { path, wrong });
                     self.focus_pw = true;
                     self.error = None;
@@ -836,6 +849,7 @@ impl Reader {
     }
 
     fn cancel_password(&mut self, cx: &mut Context<Self>) {
+        self.pw_input.update(cx, |i, cx| i.set_text("", cx));
         if let Some(p) = self.password.take() {
             self.error = Some((OpenError::Password, p.path));
             cx.notify();
@@ -1066,10 +1080,21 @@ impl Reader {
             let chosen = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
-                if let Some(c) = chosen {
+                // (a choice not used, e.g. another document opened meanwhile, deletes its DC)
+                if let Some(mut c) = chosen {
                     if r.doc_id == doc_id {
                         let n = c.pages.len();
-                        r.worker.print(PrintJob { doc: doc_id, dc: c.dc, pages: c.pages, name });
+                        let (dc, pages) = (c.take_dc(), std::mem::take(&mut c.pages));
+                        r.worker.print(PrintJob {
+                            doc: doc_id,
+                            dc,
+                            pages,
+                            name,
+                            next: 0,
+                            printed: 0,
+                            started: false,
+                            finished: false,
+                        });
                         r.printing = true;
                         r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
                     }
@@ -1296,7 +1321,7 @@ impl Reader {
             // jump so that the thumb's middle comes under the pointer
             let (_, vh) = self.view_dev();
             let max = (l.height as f64 - vh).max(0.0);
-            let f = ((y - bar.len / 2.0 - BAR_PAD) / (bar.track - bar.len)).clamp(0.0, 1.0) as f64;
+            let f = ((y - bar.len / 2.0 - BAR_PAD) / (bar.track - bar.len).max(1.0)).clamp(0.0, 1.0) as f64;
             self.drag = Some(Drag::Thumb { grab: bar.len / 2.0 });
             let x = self.scroll.0;
             self.scroll_to((x, f * max), false, cx);
@@ -1467,8 +1492,11 @@ impl Reader {
             let g = layout::grid(p.w, p.h);
             let mut tiles = vec![];
             let mut missing = false;
-            for ty in 0..g.ny {
-                for tx in 0..g.nx {
+            let cols = |from: i32, to: i32, size: i32, n: i32| ((from / size).clamp(0, n), (to / size + 1).clamp(0, n));
+            let (tx0, tx1) = cols(sx - vwi / 4 - p.x, sx + vwi + vwi / 4 - p.x, g.tw.max(1), g.nx);
+            let (ty0, ty1) = cols(sy - ahead - p.y, sy + vhi + ahead - p.y, g.th.max(1), g.ny);
+            for ty in ty0..ty1 {
+                for tx in tx0..tx1 {
                     let (x, y, w, h) = g.rect(p.w, p.h, tx, ty);
                     let (ax, ay) = (p.x + x, p.y + y);
                     // only tiles across from the view (deep zoom: not the whole width)
@@ -1595,6 +1623,8 @@ impl Reader {
         }
 
         self.evict(&l, window);
+        // (sent after the wish list: a dropped tile wished for again comes in the next frame's list)
+        self.worker.forget(std::mem::take(&mut self.forgotten));
 
         let bar = if l.height > vhi {
             let track = vh_l - 2.0 * BAR_PAD;
@@ -1645,6 +1675,7 @@ impl Reader {
         if let Some(t) = self.tiles.remove(k) {
             self.tile_bytes -= t.bytes;
             let _ = window.drop_image(t.image);
+            self.forgotten.push(*k);
         }
     }
 

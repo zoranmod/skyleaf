@@ -191,6 +191,27 @@ impl Layer {
     }
 }
 
+/// PDFium's characters as Rust chars, one per PDFium character (so positions stay PDFium's).
+/// On Windows PDFium gives UTF-16 units: a surrogate pair (an emoji, a maths letter) becomes the
+/// character followed by U+FFFF, a filler that `clean` drops; a lone surrogate becomes a space.
+pub fn decode_units(units: &[u32]) -> Vec<char> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..0xDC00).contains(&u) && units.get(i + 1).is_some_and(|v| (0xDC00..0xE000).contains(v)) {
+            let c = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+            out.push(char::from_u32(c).unwrap_or(' '));
+            out.push('\u{FFFF}');
+            i += 2;
+            continue;
+        }
+        out.push(char::from_u32(u).unwrap_or(' '));
+        i += 1;
+    }
+    out
+}
+
 /// Text as it goes to the clipboard: Windows line breaks, PDFium's hyphen markers as '-', other
 /// control characters dropped, trailing spaces of each line trimmed.
 pub fn clean(chars: impl IntoIterator<Item = char>) -> String {
@@ -202,6 +223,7 @@ pub fn clean(chars: impl IntoIterator<Item = char>) -> String {
             '\n' if prev == '\r' => {}
             '\n' => s.push_str("\r\n"),
             '\u{2}' | '\u{FFFE}' => s.push('-'),
+            '\u{FFFF}' => {}
             '\t' => s.push('\t'),
             c if c.is_control() => {}
             c => s.push(c),
@@ -284,6 +306,15 @@ mod tests {
         assert_eq!(s.on_page(4, 10), (0, 0));
         let all = Selection { anchor: Caret { page: 0, pos: 0 }, focus: Caret { page: 0, pos: u32::MAX } };
         assert_eq!(all.on_page(0, 7), (0, 7));
+    }
+
+    #[test]
+    fn utf16_units_stay_one_per_character() {
+        // "a😀b" as UTF-16: a, high, low, b — four PDFium characters, four chars, copied whole
+        let units = [0x61, 0xD83D, 0xDE00, 0x62, 0xD800];
+        let chars = decode_units(&units);
+        assert_eq!(chars, vec!['a', '😀', '\u{FFFF}', 'b', ' ']);
+        assert_eq!(clean(chars), "a😀b");
     }
 
     #[test]
