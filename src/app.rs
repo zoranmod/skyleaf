@@ -32,7 +32,7 @@ actions!(
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
-        GoToPage, NextTab, PrevTab, CloseTab
+        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync
     ]
 );
 
@@ -58,6 +58,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", CloseTab, r),
         KeyBinding::new("ctrl-f4", CloseTab, r),
         KeyBinding::new("ctrl-tab", NextTab, r),
+        KeyBinding::new("ctrl-\\", ToggleSplit, r),
+        KeyBinding::new("ctrl-shift-s", ToggleSplit, r),
+        KeyBinding::new("ctrl-shift-l", ToggleSync, r),
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
         KeyBinding::new("pagedown", PageDown, d),
         KeyBinding::new("space", PageDown, d),
@@ -160,6 +163,47 @@ enum Drag {
     Thumb { grab: f32 },
     /// Selecting text: the selection's focus follows the pointer.
     Select,
+    /// Moving the line between two documents side by side.
+    Divider,
+}
+
+/// Two tabs side by side: the live one (keyboard, side panel) and `other`.
+#[derive(Clone, Copy)]
+struct Split {
+    other: usize,
+    /// Whether the live tab is the left one.
+    live_left: bool,
+    /// The left pane's share of the width.
+    ratio: f32,
+    /// Scrolling one scrolls the other, page for page.
+    sync: bool,
+    /// For sync: which pair it was measured for, the other's lead in pages, and where the live one was.
+    sync_at: Option<((usize, usize, u64, u64), f64, f64)>,
+}
+
+/// The line between two panes (hit area; drawn as a hairline).
+const DIVIDER_W: f32 = 7.0;
+
+/// A position in a document as page index + fraction of that page (with the gap below it).
+fn page_pos(l: &Layout, y: f64) -> f64 {
+    if l.pages.is_empty() {
+        return 0.0;
+    }
+    let i = l.page_at(y as i32).min(l.pages.len() - 1);
+    let p = l.pages[i];
+    let next = l.pages.get(i + 1).map_or(p.y + p.h, |n| n.y);
+    i as f64 + ((y - p.y as f64) / (next - p.y).max(1) as f64).clamp(0.0, 1.0)
+}
+
+/// The scroll position for `page_pos`.
+fn page_y(l: &Layout, pos: f64) -> f64 {
+    if l.pages.is_empty() {
+        return 0.0;
+    }
+    let i = (pos.floor().max(0.0) as usize).min(l.pages.len() - 1);
+    let p = l.pages[i];
+    let next = l.pages.get(i + 1).map_or(p.y + p.h, |n| n.y);
+    p.y as f64 + (pos - i as f64).clamp(0.0, 1.0) * (next - p.y) as f64
 }
 
 /// What is under the pointer over the document (decides the pointer's shape).
@@ -374,6 +418,13 @@ pub struct Reader {
     search_seq: u64,
     /// Set while a message is handled for a tab that isn't shown (no focus, no worker search).
     background: bool,
+    /// Two tabs side by side.
+    split: Option<Split>,
+    /// The live pane's left edge in the window, and both panes as (x, width): [left, right].
+    left: f32,
+    panes: [(f32, f32); 2],
+    /// The whole page area (both panes).
+    win: (f32, f32),
 }
 
 impl Reader {
@@ -487,6 +538,10 @@ impl Reader {
             next_id: 2,
             search_seq: 0,
             background: false,
+            split: None,
+            left: 0.0,
+            panes: [(0.0, 1.0), (1.0, 0.0)],
+            win: (1.0, 1.0),
         }
     }
 
@@ -579,10 +634,75 @@ impl Reader {
             return;
         }
         self.remember_position();
+        let old = self.cur;
         std::mem::swap(&mut self.t, &mut self.tabs[self.cur]);
         std::mem::swap(&mut self.t, &mut self.tabs[i]);
         self.cur = i;
+        // side by side: the other pane's tab becomes the live one (the panes stay where they are);
+        // any other tab takes the live pane's place
+        if let Some(s) = &mut self.split {
+            if s.other == i {
+                s.other = old;
+                s.live_left = !s.live_left;
+            }
+        }
         self.after_switch(cx);
+    }
+
+    /// A press or wheel in pane `side` (0 left, 1 right) makes it the live one first.
+    fn focus_pane(&mut self, side: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.split else { return };
+        let live = if s.live_left { 0 } else { 1 };
+        if side != live {
+            self.switch_to(s.other, cx);
+            (self.left, self.view.0) = self.panes[side];
+        }
+    }
+
+    fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.split.is_some() {
+            self.split = None;
+        } else if self.tabs.len() >= 2 {
+            let other = if self.cur + 1 < self.tabs.len() { self.cur + 1 } else { self.cur - 1 };
+            self.split = Some(Split { other, live_left: other > self.cur, ratio: 0.5, sync: false, sync_at: None });
+        } else {
+            self.show_toast("Open a second PDF to see two side by side".into(), cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = &mut self.split {
+            s.sync = !s.sync;
+            s.sync_at = None;
+            let text = if s.sync { "Scrolling together" } else { "Scrolling apart" };
+            self.show_toast(text.into(), cx);
+        }
+        cx.notify();
+    }
+
+    /// Side by side with sync on: the other document follows the live one, page for page, keeping
+    /// the lead it had when they were linked.
+    fn sync_scroll(&mut self, s: Split) {
+        if !s.sync {
+            return;
+        }
+        let Some((_, l)) = &self.t.layout else { return };
+        let live = page_pos(l, self.t.scroll.1);
+        let o = &mut self.tabs[s.other];
+        let Some((_, ol)) = o.layout.clone() else { return };
+        let key = (self.cur, s.other, self.t.doc_id, o.doc_id);
+        let Some(split) = self.split.as_mut() else { return };
+        match split.sync_at {
+            Some((k, lead, last)) if k == key => {
+                if (live - last).abs() > 1e-9 {
+                    o.scroll.1 = page_y(&ol, live + lead);
+                    o.target = None;
+                    split.sync_at = Some((k, lead, live));
+                }
+            }
+            _ => split.sync_at = Some((key, page_pos(&ol, o.scroll.1) - live, live)),
+        }
     }
 
     /// The window's shared parts follow the tab now shown.
@@ -602,11 +722,9 @@ impl Reader {
         self.t.side.wanted.clear();
         self.t.side.target = 0.0;
         self.t.side.t = 0.0;
-        if self.t.find.open {
+        let f = &self.t.find;
+        if f.open && (f.searching() || (f.progress.1 == 0 && !f.query.is_empty())) {
             self.restart_search(cx);
-        } else {
-            self.search_seq += 1;
-            self.worker.search(self.search_seq, None);
         }
         cx.notify();
     }
@@ -614,6 +732,11 @@ impl Reader {
     /// A new empty tab after the current one, shown.
     fn new_tab(&mut self, cx: &mut Context<Self>) {
         let (fit, zoom) = (self.t.fit, self.t.zoom);
+        if let Some(s) = &mut self.split {
+            if s.other > self.cur {
+                s.other += 1;
+            }
+        }
         self.tabs.insert(self.cur + 1, TabState::new(fit, zoom, 0, None));
         self.switch_to(self.cur + 1, cx);
     }
@@ -624,12 +747,27 @@ impl Reader {
         if i >= self.tabs.len() {
             return;
         }
+        // a tab side by side closes the split (the one left fills the window)
+        let mut prefer = None;
+        if let Some(s) = self.split {
+            if i == s.other || i == self.cur {
+                self.split = None;
+                if i == self.cur {
+                    prefer = Some(s.other);
+                }
+            }
+        }
         if i != self.cur {
             self.with_tab(i, |r| r.remember_position());
             let ids = (self.tabs[i].doc_id, self.tabs[i].opening_id);
             self.tabs.remove(i);
             if i < self.cur {
                 self.cur -= 1;
+            }
+            if let Some(s) = &mut self.split {
+                if s.other > i {
+                    s.other -= 1;
+                }
             }
             self.forget_doc(ids.0, ids.1);
             cx.notify();
@@ -651,7 +789,7 @@ impl Reader {
         for (_, th) in self.t.side.thumbs.drain() {
             self.to_drop.push(th.image);
         }
-        let next = if i + 1 < self.tabs.len() { i + 1 } else { i - 1 };
+        let next = prefer.unwrap_or(if i + 1 < self.tabs.len() { i + 1 } else { i - 1 });
         std::mem::swap(&mut self.t, &mut self.tabs[next]);
         self.tabs.remove(i);
         self.cur = if next > i { next - 1 } else { next };
@@ -712,6 +850,9 @@ impl Reader {
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
             Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
+            Msg::Found { id, .. } | Msg::Searched { id, .. } | Msg::HitRects { id, .. } => Some(
+                if self.t.find.id == *id { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].find.id == *id) },
+            ),
             _ => None,
         };
         match route {
@@ -977,8 +1118,9 @@ impl Reader {
             .occlude()
             .absolute()
             .top(px(TITLE_H + 8.0))
-            .right(px(24.0))
-            .w(px(360.0))
+            // (over the live pane, two side by side)
+            .right(px(24.0 + (self.win.0 - self.left - self.view.0).max(0.0)))
+            .w(px(360.0).min(px((self.view.0 - 48.0).max(200.0))))
             .h(px(36.0))
             .flex()
             .items_center()
@@ -1024,7 +1166,7 @@ impl Reader {
         if l.pages.is_empty() {
             return None;
         }
-        let dx = x as f64 * self.scale as f64 + self.t.scroll.0;
+        let dx = (x - self.left) as f64 * self.scale as f64 + self.t.scroll.0;
         let dy = (y - TITLE_H) as f64 * self.scale as f64 + self.t.scroll.1;
         let mut i = l.page_at(dy as i32);
         if clamp && i + 1 < l.pages.len() {
@@ -1808,7 +1950,7 @@ impl Reader {
             if dy != 0.0 {
                 let factor = 1.1f32.powf(dy / 100.0);
                 let at = (
-                    (f32::from(ev.position.x) * self.scale) as f64,
+                    ((f32::from(ev.position.x) - self.left) * self.scale) as f64,
                     ((f32::from(ev.position.y) - TITLE_H) * self.scale) as f64,
                 );
                 self.zoom_to(self.t.zoom * factor, Some(at), cx);
@@ -1896,7 +2038,8 @@ impl Reader {
 
     fn hover_at(&self, x: f32, y: f32) -> Hover {
         let mut hover = Hover::None;
-        if self.t.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.t.password.is_none() {
+        let inside = x >= self.left && x < self.left + self.view.0;
+        if inside && self.t.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.t.password.is_none() {
             if let Some((p, fx, fy)) = self.page_point(x, y, false) {
                 if let Some(layer) = self.t.layers.get(&(p as u32)) {
                     if let Some(link) = layer.link_at(fx, fy) {
@@ -1934,7 +2077,7 @@ impl Reader {
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if pos.0 < 16.0 && pos.1 > TITLE_H {
+            if pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > TITLE_H {
                 self.poke_side(cx);
             }
             return;
@@ -1951,6 +2094,13 @@ impl Reader {
             }
         }
         match drag {
+            Drag::Divider => {
+                let w = (self.win.0 - DIVIDER_W).max(1.0);
+                if let Some(s) = &mut self.split {
+                    s.ratio = ((pos.0 - DIVIDER_W / 2.0) / w).clamp(0.2, 0.8);
+                }
+                cx.notify();
+            }
             Drag::Select => {
                 // past the top or bottom edge: scroll along
                 let edge = 28.0;
@@ -2021,13 +2171,8 @@ impl Reader {
 
     /// Lays the document out for this frame, works out which tiles are needed, asks the PDF
     /// thread for the missing ones and returns what to paint.
-    fn prepare(&mut self, window: &mut Window) -> (Vec<PaintPage>, Option<Bar>) {
-        self.frame += 1;
-        for img in self.to_drop.drain(..) {
-            let _ = window.drop_image(img);
-        }
+    fn prepare(&mut self, window: &mut Window, want_all: &mut Vec<(i64, TileReq)>) -> (Vec<PaintPage>, Option<Bar>) {
         let Some(doc) = &self.t.doc else {
-            self.evict_all(window);
             return (vec![], None);
         };
         let (vw_l, vh_l) = self.view;
@@ -2084,7 +2229,7 @@ impl Reader {
         // tiles we have, by page (to draw something while a page's sharp tiles are coming)
         let mut by_page: HashMap<u32, Vec<TileKey>> = HashMap::new();
         for k in self.tiles.keys() {
-            if visible.contains(&(k.page as usize)) {
+            if k.doc == self.t.doc_id && visible.contains(&(k.page as usize)) {
                 by_page.entry(k.page).or_default().push(*k);
             }
         }
@@ -2206,12 +2351,7 @@ impl Reader {
             pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles, marks });
         }
 
-        want.sort_by_key(|(p, _)| *p);
-        let keys: Vec<TileKey> = want.iter().map(|(_, r)| r.key).collect();
-        if keys != self.wanted {
-            self.wanted = keys;
-            self.worker.want(want.into_iter().map(|(_, r)| r).collect());
-        }
+        want_all.extend(want);
 
         if all_visible_ready && !visible.is_empty() && !self.t.first_page_shown {
             self.t.first_page_shown = true;
@@ -2228,10 +2368,6 @@ impl Reader {
             }
         }
 
-        self.evict(&l, window);
-        // (sent after the wish list: a dropped tile wished for again comes in the next frame's list)
-        self.worker.forget(std::mem::take(&mut self.forgotten));
-
         let bar = if l.height > vhi {
             let track = vh_l - 2.0 * BAR_PAD;
             let len = (track * (vh / l.height as f64) as f32).max(32.0).min(track);
@@ -2246,7 +2382,21 @@ impl Reader {
 
     /// Frees tiles: at once those of a size no page has now (unless just drawn as a stand-in),
     /// then the least recently used beyond the budget.
-    fn evict(&mut self, l: &Layout, window: &mut Window) {
+    /// After every pane is prepared: one wish list for the PDF thread, then tiles freed.
+    fn finish_frame(&mut self, mut want: Vec<(i64, TileReq)>, window: &mut Window) {
+        want.sort_by_key(|(p, _)| *p);
+        let keys: Vec<TileKey> = want.iter().map(|(_, r)| r.key).collect();
+        if keys != self.wanted {
+            self.wanted = keys;
+            self.worker.want(want.into_iter().map(|(_, r)| r).collect());
+        }
+        let l = self.t.layout.as_ref().map(|(_, l)| l.clone());
+        self.evict(l.as_deref(), window);
+        // (sent after the wish list: a dropped tile wished for again comes in the next frame's list)
+        self.worker.forget(std::mem::take(&mut self.forgotten));
+    }
+
+    fn evict(&mut self, l: Option<&Layout>, window: &mut Window) {
         let frame = self.frame;
         let stale: Vec<TileKey> = self
             .tiles
@@ -2255,7 +2405,9 @@ impl Reader {
                 t.used != frame
                     && (!self.has_doc(k.doc)
                         || (k.doc == self.t.doc_id
-                            && l.pages.get(k.page as usize).is_none_or(|p| p.w as u32 != k.page_w || p.h as u32 != k.page_h)))
+                            && l.is_some_and(|l| {
+                                l.pages.get(k.page as usize).is_none_or(|p| p.w as u32 != k.page_w || p.h as u32 != k.page_h)
+                            })))
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2263,7 +2415,7 @@ impl Reader {
             self.remove_tile(&k, window);
         }
         // about three screens of pages (what's on screen, what's coming, what was just passed)
-        let (vw, vh) = self.view_dev();
+        let (vw, vh) = ((self.win.0 * self.scale) as f64, (self.win.1 * self.scale) as f64);
         let budget = ((3.0 * vw * vh * 4.0) as usize).clamp(TILE_BUDGET_MIN, TILE_BUDGET_MAX);
         if self.tile_bytes > budget {
             let mut old: Vec<(u64, TileKey)> =
@@ -2286,12 +2438,6 @@ impl Reader {
         }
     }
 
-    fn evict_all(&mut self, window: &mut Window) {
-        for (_, t) in self.tiles.drain() {
-            let _ = window.drop_image(t.image);
-        }
-        self.tile_bytes = 0;
-    }
 }
 
 const BAR_PAD: f32 = 4.0;
@@ -2476,6 +2622,17 @@ impl Reader {
                     .flex_none()
                     .items_center()
                     .gap(px(2.0))
+                    .when(self.tabs.len() >= 2, |d| {
+                        d.child(self.ghost("split", t, 32.0, 28.0, true, self.split.is_some(),
+                            "Two side by side (Ctrl+Shift+S)".into(),
+                            |c| icon("split", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_split(cx)))
+                    })
+                    .when(self.split.is_some(), |d| {
+                        let on = self.split.is_some_and(|s| s.sync);
+                        d.child(self.ghost("sync", t, 32.0, 28.0, true, on,
+                            if on { "Sync scroll: on (Ctrl+Shift+L)" } else { "Sync scroll: scroll both together (Ctrl+Shift+L)" }.into(),
+                            |c| icon("link", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
+                    })
                     .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.t.find.open, "Find (Ctrl+F)".into(),
                         |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
@@ -2514,6 +2671,7 @@ impl Reader {
             let state = if i == self.cur { &self.t } else { &self.tabs[i] };
             let name = Self::tab_name(state);
             let active = i == self.cur;
+            let beside = self.split.is_some_and(|s| s.other == i);
             let busy = state.opening.is_some();
             let (hover, chosen, text, text2, accent) = (t.hover, t.chosen, t.text, t.text2, t.accent_fg);
             let group: SharedString = format!("tab{i}").into();
@@ -2533,6 +2691,7 @@ impl Reader {
                 .when(active, move |d| {
                     d.bg(chosen).shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
                 })
+                .when(beside, move |d| d.bg(with_alpha(chosen, chosen.a * 0.45)))
                 .when(!active, move |d| d.hover(move |s| s.bg(hover)))
                 .child(icon("mark", 14.0, if active { accent } else { with_alpha(text2, 0.6) }))
                 .child(
@@ -2541,7 +2700,7 @@ impl Reader {
                         .min_w_0()
                         .truncate()
                         .text_size(px(12.0))
-                        .text_color(if active { text } else { text2 })
+                        .text_color(if active || beside { text } else { text2 })
                         .when(busy, |d| d.opacity(0.6))
                         .child(name.clone()),
                 )
@@ -2751,10 +2910,32 @@ impl Render for Reader {
         }
         let vp = window.viewport_size();
         self.scale = window.scale_factor();
-        self.view = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
+        let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
+        self.win = (ww, wh);
+        if self.split.is_some_and(|s| s.other >= self.tabs.len() || s.other == self.cur) {
+            self.split = None;
+        }
+        let split = self.split;
+        // the panes as (x, width), left and right; the live one has the keyboard and side panel
+        let live_side = split.map_or(0, |s| if s.live_left { 0 } else { 1 });
+        self.panes = match split {
+            Some(s) => {
+                let lw = ((ww - DIVIDER_W) * s.ratio).round().max(1.0);
+                [(0.0, lw), (lw + DIVIDER_W, (ww - lw - DIVIDER_W).max(1.0))]
+            }
+            None => [(0.0, ww), (ww, 0.0)],
+        };
+        (self.left, self.view.0) = self.panes[live_side];
+        self.view.1 = wh;
+
+        self.frame += 1;
+        for img in self.to_drop.drain(..) {
+            let _ = window.drop_image(img);
+        }
         self.step_animation(window);
         self.step_side(window);
-        let (pages, bar) = self.prepare(window);
+        let mut want = vec![];
+        let (pages, bar) = self.prepare(window, &mut want);
         self.evict_thumbs(window);
         // the page may have moved under a still pointer (wheel, keys, a link followed)
         if self.drag.is_none() {
@@ -2762,7 +2943,134 @@ impl Render for Reader {
             self.hover = self.hover_at(m.x.into(), m.y.into());
         }
         self.t.bar = bar;
+        let live = self.pane(&t, pages, bar, live_side, true, cx);
+        let other = split.map(|s| {
+            self.sync_scroll(s);
+            let saved = (self.left, self.view);
+            (self.left, self.view.0) = self.panes[1 - live_side];
+            let el = self.with_tab(s.other, |r| {
+                r.step_animation(window);
+                let (pages, bar) = r.prepare(window, &mut want);
+                r.t.bar = bar;
+                r.pane(&t, pages, bar, 1 - live_side, false, cx)
+            });
+            (self.left, self.view) = saved;
+            el
+        });
+        self.finish_frame(want, window);
 
+        let dragging_pan = matches!(self.drag, Some(Drag::Pan { .. }));
+        let dragging_line = matches!(self.drag, Some(Drag::Divider));
+        let has_doc = self.t.doc.is_some();
+        let divider = split.map(|_| {
+            let (line, hover) = (t.stroke2, t.hover);
+            div()
+                .id("divider")
+                .w(px(DIVIDER_W))
+                .h_full()
+                .flex_none()
+                .flex()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(move |s| s.bg(hover))
+                .when(dragging_line, move |d| d.bg(hover))
+                .child(div().w(px(1.0)).h_full().bg(line))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.drag = Some(Drag::Divider);
+                    cx.notify();
+                }))
+        });
+        let mut panes = div().flex_1().min_h_0().w_full().flex().flex_row();
+        match (other, divider) {
+            (Some(other), Some(divider)) => {
+                panes = if live_side == 0 { panes.child(live).child(divider).child(other) } else { panes.child(other).child(divider).child(live) };
+            }
+            _ => panes = panes.child(live),
+        }
+
+        div()
+            .id("root")
+            .key_context("Reader")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .font_family(UI_FONT)
+            .text_color(t.text)
+            .text_size(px(13.0))
+            .when(dragging_pan, |d| d.cursor(CursorStyle::ClosedHand))
+            .when(dragging_line, |d| d.cursor(CursorStyle::ResizeLeftRight))
+            .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
+            .on_action(cx.listener(|this, _: &Print, w, cx| this.ask_print(w, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_fit(Fit::Width, cx)))
+            .on_action(cx.listener(|this, _: &ActualSize, _, cx| this.zoom_to(1.0, None, cx)))
+            .on_action(cx.listener(|this, _: &FitPage, _, cx| this.set_fit(Fit::Page, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page_step(1, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &LineDown, _, cx| { let s = this.scale; this.scroll_by(0.0, (LINE * 1.5 * s) as f64, true, cx) }))
+            .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
+            .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
+            .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
+            .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
+            .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
+            .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, w, _| { this.save_window(w); w.remove_window() }))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if this.tabs.len() > 1 {
+                    let i = this.cur;
+                    this.close_tab(i, cx);
+                } else {
+                    this.save_window(w);
+                    w.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                let n = this.tabs.len();
+                let i = (this.cur + 1) % n;
+                this.switch_to(i, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                let n = this.tabs.len();
+                let i = (this.cur + n - 1) % n;
+                this.switch_to(i, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
+            .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
+            .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
+            .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.t.doc.is_some() { this.find_step(-1, w, cx) }))
+            .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &CopyText, _, _| this.copy_selection()))
+            .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
+            .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))
+            .on_action(cx.listener(|this, _: &input::SubmitBack, w, cx| this.on_submit(true, w, cx)))
+            .on_mouse_move(cx.listener(Self::on_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                // every PDF dropped opens (in tabs of their own)
+                for p in paths.paths() {
+                    this.open(p.clone(), cx);
+                }
+                if !paths.paths().is_empty() {
+                    window.activate_window();
+                }
+            }))
+            .child(self.title_bar(&t, window, cx))
+            .child(panes)
+            .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
+            .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
+    }
+}
+
+impl Reader {
+    /// One document's area: its pages, scroll bar and size bar. The live pane also has the
+    /// keyboard, the side panel, the password card and the pointer's notes; a press or wheel in
+    /// the other pane makes it the live one first.
+    fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
         let page_edge = t.page_edge;
         let scale = self.scale;
@@ -2812,175 +3120,120 @@ impl Render for Reader {
         let drop_bg = t.drop;
         let thumb = t.thumb;
         let has_doc = self.t.doc.is_some();
+        let width = self.view.0;
+        let single = self.split.is_none();
 
         div()
-            .id("root")
-            .key_context("Reader")
+            .id(("pane", side))
             .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(t.bg)
-            .font_family(UI_FONT)
-            .text_color(t.text)
-            .text_size(px(13.0))
-            .when(dragging_pan, |d| d.cursor(CursorStyle::ClosedHand))
-            .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
-            .on_action(cx.listener(|this, _: &Print, w, cx| this.ask_print(w, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_fit(Fit::Width, cx)))
-            .on_action(cx.listener(|this, _: &ActualSize, _, cx| this.zoom_to(1.0, None, cx)))
-            .on_action(cx.listener(|this, _: &FitPage, _, cx| this.set_fit(Fit::Page, cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page_step(1, cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page_step(-1, cx)))
-            .on_action(cx.listener(|this, _: &LineDown, _, cx| { let s = this.scale; this.scroll_by(0.0, (LINE * 1.5 * s) as f64, true, cx) }))
-            .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
-            .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
-            .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
-            .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
-            .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
-            .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, w, _| { this.save_window(w); w.remove_window() }))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if this.tabs.len() > 1 {
-                    let i = this.cur;
-                    this.close_tab(i, cx);
-                } else {
-                    this.save_window(w);
-                    w.remove_window();
-                }
+            .h_full()
+            .when(single, |d| d.flex_1().w_full())
+            .when(!single, |d| d.w(px(width)).flex_none())
+            .overflow_hidden()
+            // (focus lives here, not on the root: a focusable root would claim every click, title
+            // bar included, and Windows could no longer move or maximize)
+            .when(live, |d| d.track_focus(&self.focus).key_context("Doc"))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+            .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| this.focus_pane(side, cx)))
+            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, w, cx| {
+                this.focus_pane(side, cx);
+                this.on_wheel(ev, w, cx)
             }))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                let n = this.tabs.len();
-                let i = (this.cur + 1) % n;
-                this.switch_to(i, cx);
-            }))
-            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
-                let n = this.tabs.len();
-                let i = (this.cur + n - 1) % n;
-                this.switch_to(i, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
-            .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
-            .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.t.doc.is_some() { this.find_step(-1, w, cx) }))
-            .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CopyText, _, _| this.copy_selection()))
-            .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
-            .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
-            .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))
-            .on_action(cx.listener(|this, _: &input::SubmitBack, w, cx| this.on_submit(true, w, cx)))
-            .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                // every PDF dropped opens (in tabs of their own)
-                for p in paths.paths() {
-                    this.open(p.clone(), cx);
-                }
-                if !paths.paths().is_empty() {
-                    window.activate_window();
-                }
-            }))
-            .child(self.title_bar(&t, window, cx))
-            .child(
-                div()
-                    .id("doc")
-                    // (focus lives here, not on the root: a focusable root would claim every
-                    // click, title bar included, and Windows could no longer move or maximize)
-                    .track_focus(&self.focus)
-                    .key_context("Doc")
-                    .relative()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
-                    .on_scroll_wheel(cx.listener(Self::on_wheel))
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_doc_down))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_doc_right))
-                    .when(!dragging_pan, |d| match (&self.drag, &self.hover) {
-                        (Some(Drag::Select), _) | (None, Hover::Text) => d.cursor(CursorStyle::IBeam),
-                        (None, Hover::Link(_)) => d.cursor(CursorStyle::PointingHand),
-                        _ => d,
-                    })
-                    .child(doc_view)
-                    .when_some(bar.filter(|_| has_doc), |d, bar| {
-                        d.child(
-                            div()
-                                .id("scrollbar")
-                                .occlude()
-                                .group("sb")
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(14.0))
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_bar_down))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .right(px(3.0))
-                                        .top(px(bar.top))
-                                        .h(px(bar.len))
-                                        .w(px(3.0))
-                                        .rounded(px(3.0))
-                                        .bg(thumb)
-                                        .group_hover("sb", |s| s.w(px(6.0)).bg(with_alpha(thumb, (thumb.a + 0.2).min(1.0)))),
-                                ),
-                        )
-                    })
-                    .when(has_doc && self.t.side.t > 0.0, |d| d.child(self.side_panel(&t, cx)))
-                    .when(has_doc, |d| {
-                        d.child(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(self.size_bar(&t, cx)))
-                    })
-                    .when(!has_doc && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
-                        d.child(self.empty_state(&t, cx))
-                    })
-                    .children(self.error_card(&t, cx))
-                    .children(self.password_card(&t, cx))
-                    .when_some(match &self.hover { Hover::Link(u) if self.drag.is_none() => u.clone(), _ => None }, |d, url| {
-                        d.child(
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_doc_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_doc_right))
+            .when(live && !dragging_pan, |d| match (&self.drag, &self.hover) {
+                (Some(Drag::Select), _) | (None, Hover::Text) => d.cursor(CursorStyle::IBeam),
+                (None, Hover::Link(_)) => d.cursor(CursorStyle::PointingHand),
+                _ => d,
+            })
+            .child(doc_view)
+            .when_some(bar.filter(|_| has_doc), |d, bar| {
+                d.child(
+                    div()
+                        .id("scrollbar")
+                        .occlude()
+                        .group("sb")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(14.0))
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_bar_down))
+                        .child(
                             div()
                                 .absolute()
-                                .left(px(12.0))
-                                .bottom(px(16.0))
-                                .max_w(px(520.0))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .bg(t.pill)
-                                .border_1()
-                                .border_color(t.stroke2)
-                                .text_size(px(12.0))
-                                .text_color(t.text2)
-                                .truncate()
-                                .child(url),
-                        )
-                    })
-                    .when_some(self.toast.clone(), |d, text| {
-                        d.child(
-                            div().absolute().left_0().right_0().bottom(px(if has_doc { 64.0 } else { 20.0 })).flex().justify_center().child(
-                                div()
-                                    .id("toast")
-                                    .occlude()
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(t.pill)
-                                    .border_1()
-                                    .border_color(t.stroke2)
-                                    .text_size(px(13.0))
-                                    .text_color(t.text)
-                                    .shadow(vec![
-                                        BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                                        BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-                                    ])
-                                    .child(text),
-                            ),
-                        )
-                    }),
-            )
-            .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
-            .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
+                                .right(px(3.0))
+                                .top(px(bar.top))
+                                .h(px(bar.len))
+                                .w(px(3.0))
+                                .rounded(px(3.0))
+                                .bg(thumb)
+                                .group_hover("sb", |s| s.w(px(6.0)).bg(with_alpha(thumb, (thumb.a + 0.2).min(1.0)))),
+                        ),
+                )
+            })
+            .when(live && has_doc && self.t.side.t > 0.0, |d| d.child(self.side_panel(t, cx)))
+            .when(has_doc, |d| {
+                // (the pane without the keyboard: a quieter size bar)
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(16.0))
+                        .flex()
+                        .justify_center()
+                        .when(!live, |d| d.opacity(0.62))
+                        .child(self.size_bar(t, cx)),
+                )
+            })
+            .when(!has_doc && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
+                d.child(self.empty_state(t, cx))
+            })
+            .children(self.error_card(t, cx))
+            .when(live, |d| d.children(self.password_card(t, cx)))
+            .when_some(match &self.hover { Hover::Link(u) if live && self.drag.is_none() => u.clone(), _ => None }, |d, url| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .bottom(px(16.0))
+                        .max_w(px(520.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(t.pill)
+                        .border_1()
+                        .border_color(t.stroke2)
+                        .text_size(px(12.0))
+                        .text_color(t.text2)
+                        .truncate()
+                        .child(url),
+                )
+            })
+            .when_some(self.toast.clone().filter(|_| live), |d, text| {
+                d.child(
+                    div().absolute().left_0().right_0().bottom(px(if has_doc { 64.0 } else { 20.0 })).flex().justify_center().child(
+                        div()
+                            .id("toast")
+                            .occlude()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(t.pill)
+                            .border_1()
+                            .border_color(t.stroke2)
+                            .text_size(px(13.0))
+                            .text_color(t.text)
+                            .shadow(vec![
+                                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+                            ])
+                            .child(text),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 }
 

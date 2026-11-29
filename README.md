@@ -23,8 +23,17 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
 
 ## Use
 
-- **Open:** the folder button or Ctrl+O, drop a PDF on the window, or "Open with → Skyleaf"
-  (any PDF path on the command line: `skyleaf.exe file.pdf`).
+- **Open:** the folder button or Ctrl+O, drop PDFs on the window, or "Open with → Skyleaf"
+  (any PDF path on the command line: `skyleaf.exe file.pdf`). With Skyleaf already open, a PDF
+  opened from Explorer comes to that window in a new tab instead of a second window
+  (`SKYLEAF_NEW_WINDOW=1` turns this off).
+- **Tabs:** each PDF opens in its own tab in the title bar (a file already open just comes to the
+  front). Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+W, a middle click or the × closes one.
+- **Side by side:** with two or more tabs, the two-pane button (or Ctrl+Shift+S, or Ctrl+\) shows
+  two of them next to each other, to compare. Drag the line between them to share the width; a
+  click on a pane gives it the keyboard; clicking another tab puts it in that pane. The link
+  button (Ctrl+Shift+L) scrolls both together, page for page, keeping the lead one had when you
+  linked them.
 - **Move around:** mouse wheel or touchpad, drag an empty part of the page, the scroll bar on the
   right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End. Click the page
   number in the bottom bar (or Ctrl+G) to type the page to go to. Each PDF reopens where you left
@@ -79,6 +88,9 @@ Start-up measurements: `.\tools\bench.ps1 -Pdf file.pdf -Exe target\release\skyl
 - Pages are cut into tiles of at most 1024 × 1024 device pixels, rendered at exactly the screen's
   pixels for the current zoom and DPI and shown 1:1 — sharp at every zoom, and 800 % renders only
   what is on screen. While new tiles come, the previous size is shown stretched instead of blank.
+- Tabs share one PDF thread and one tile cache (about three screens of pages for the whole window);
+  a tab not shown costs only its parsed document, and two side by side ask for their tiles in one
+  list, nearest first.
 - `vendor/gpui` is GPUI 0.2.2 with one fix: it created its Direct3D device twice at start-up
   (~90 ms each on this PC's NVIDIA driver). See `vendor/gpui/SKYLEAF-PATCH.md`.
 
