@@ -902,7 +902,7 @@ impl Reader {
                 .child(div().text_size(px(12.0)).text_color(text3).child(keys))
         };
         let (vw, vh) = (self.view.0, self.view.1 + TITLE_H);
-        let (w, h) = (220.0, 4.0 * 32.0 + 8.0 + 9.0);
+        let (w, h) = (220.0, 4.0 * 32.0 + 8.0 + 9.0 + 9.0 + 24.0);
         let x = at.0.min(vw - w - 8.0).max(4.0);
         let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(TITLE_H) } else { at.1 };
         div()
@@ -947,6 +947,16 @@ impl Reader {
                 this.menu = None;
                 this.start_page_edit(w, cx);
             })))
+            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .font_family(NUM_FONT)
+                    .text_size(px(11.0))
+                    .text_color(t.text3)
+                    .child(version_label()),
+            )
     }
 
     fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1691,6 +1701,11 @@ const BAR_PAD: f32 = 4.0;
 
 // ---- drawing -------------------------------------------------------------------------------
 
+/// "Skyleaf 0.3.2 · 29 Nov 2026": the version and the day it was built.
+fn version_label() -> String {
+    format!("Skyleaf {} · {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
+}
+
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
     c.a = a;
     c
@@ -1974,6 +1989,19 @@ impl Reader {
             .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("A small, fast PDF reader."))
             .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a PDF", t, cx)))
             .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .font_family(NUM_FONT)
+                    .text_size(px(11.0))
+                    .text_color(with_alpha(t.text3, t.text3.a * 0.8))
+                    .child(version_label()),
+            )
     }
 
     fn error_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
