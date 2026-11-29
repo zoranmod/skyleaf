@@ -597,7 +597,12 @@ impl Reader {
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let key = path.to_string_lossy().to_lowercase();
         let same = |t: &TabState| {
-            t.doc.as_ref().map(|d| &d.path).or(t.opening.as_ref()).is_some_and(|p| p.to_string_lossy().to_lowercase() == key)
+            t.doc
+                .as_ref()
+                .map(|d| &d.path)
+                .or(t.opening.as_ref())
+                .or(t.password.as_ref().map(|p| &p.path))
+                .is_some_and(|p| p.to_string_lossy().to_lowercase() == key)
         };
         if same(&self.t) {
             return;
@@ -606,7 +611,9 @@ impl Reader {
             self.switch_to(i, cx);
             return;
         }
-        if self.t.doc.is_some() || self.t.opening.is_some() {
+        // (an empty tab, or one whose file couldn't be opened, takes the file; one asking for a
+        // password keeps asking)
+        if self.t.doc.is_some() || self.t.opening.is_some() || self.t.password.is_some() {
             self.new_tab(cx);
         }
         self.t.password = None;
@@ -831,7 +838,12 @@ impl Reader {
         match (&t.doc, &t.opening) {
             (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            _ => "New tab".into(),
+            // (waiting for its password, or it couldn't be opened: still named after its file)
+            _ => match (&t.password, &t.error) {
+                (Some(pw), _) => pw.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                (None, Some((_, p))) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                _ => "New tab".into(),
+            },
         }
     }
 
@@ -3281,4 +3293,31 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
         )
         .ok()?;
     Some(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_positions_round_trip() {
+        // a short page among letter pages, at two zooms (as two documents side by side would be)
+        let pts = [(612.0, 792.0), (612.0, 792.0), (300.0, 400.0), (612.0, 792.0)];
+        for zoom in [0.5f32, 1.3] {
+            let l = layout::layout(&pts, zoom, 1.5, 900);
+            for pos in [0.0, 0.25, 1.0, 1.5, 2.9, 3.0, 3.4] {
+                let y = page_y(&l, pos);
+                assert!((page_pos(&l, y) - pos).abs() < 0.01, "zoom {zoom} pos {pos}: y {y} -> {}", page_pos(&l, y));
+            }
+            // above the first page and past the end stay in range
+            assert_eq!(page_pos(&l, -50.0), 0.0);
+            assert!(page_pos(&l, l.height as f64 * 2.0) <= 4.0);
+            assert!(page_y(&l, 99.0) <= l.height as f64);
+        }
+        // the same place in both layouts: page 2's middle lines up whatever the zoom
+        let (a, b) = (layout::layout(&pts, 0.5, 1.0, 600), layout::layout(&pts, 1.3, 1.0, 600));
+        let pb = page_pos(&b, page_y(&b, page_pos(&a, page_y(&a, 2.5))));
+        assert!((pb - 2.5).abs() < 0.01);
+        assert_eq!(page_pos(&layout::layout(&[], 1.0, 1.0, 600), 10.0), 0.0);
+    }
 }
