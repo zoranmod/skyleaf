@@ -20,7 +20,7 @@ use gpui::{
 use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
 use crate::pdf::{DocInfo, Msg, OpenError, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
-use crate::settings::Settings;
+use crate::settings::{Settings, Zoom};
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
 use crate::{backdrop, dialog, icons, print, search, trace};
 
@@ -281,6 +281,12 @@ impl Reader {
         })
         .detach();
 
+        // the zoom the last document was left at
+        let (fit, zoom) = match settings.zoom {
+            Zoom::Width => (Fit::Width, 1.0),
+            Zoom::Page => (Fit::Page, 1.0),
+            Zoom::Fixed(z) => (Fit::Free, z),
+        };
         let opening = path.clone();
         Reader {
             focus,
@@ -289,8 +295,8 @@ impl Reader {
             doc: None,
             opening,
             error: None,
-            fit: Fit::Width,
-            zoom: 1.0,
+            fit,
+            zoom,
             scroll: (0.0, 0.0),
             target: None,
             last_step: None,
@@ -325,6 +331,15 @@ impl Reader {
         theme::theme(theme::kind_for(self.settings.theme, self.system_light), self.glass)
     }
 
+    /// The zoom to remember: a fit mode, or the size it was set to.
+    fn zoom_setting(&self) -> Zoom {
+        match self.fit {
+            Fit::Width => Zoom::Width,
+            Fit::Page => Zoom::Page,
+            Fit::Free => Zoom::Fixed(self.zoom),
+        }
+    }
+
     fn save_window(&mut self, window: &Window) {
         match window.window_bounds() {
             WindowBounds::Windowed(b) => {
@@ -338,6 +353,7 @@ impl Reader {
                 self.settings.maximized = true;
             }
         }
+        self.settings.zoom = self.zoom_setting();
         self.settings.save();
     }
 
@@ -358,7 +374,7 @@ impl Reader {
                 self.doc = Some(info);
                 self.opening = None;
                 self.error = None;
-                self.fit = Fit::Width;
+                // (fit and zoom stay as they are: a new document opens as the last one was left)
                 self.scroll = (0.0, 0.0);
                 self.target = None;
                 self.layout = None;
@@ -819,6 +835,7 @@ impl Reader {
         self.settings.theme = self.settings.theme.next();
         self.system_light = backdrop::system_light();
         self.applied = None;
+        self.settings.zoom = self.zoom_setting();
         self.settings.save();
         let name = self.settings.theme.name();
         self.show_toast(format!("Theme: {name}"), cx);

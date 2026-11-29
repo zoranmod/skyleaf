@@ -28,8 +28,8 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
 - **Move around:** mouse wheel or touchpad, drag the page with the mouse, the scroll bar on the
   right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End.
 - **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
-  bottom (a click on the percentage = actual size). Ctrl+0 fit width (the default), Ctrl+1 actual
-  size, Ctrl+2 fit page.
+  bottom (a click on the percentage = actual size). Ctrl+0 fit width, Ctrl+1 actual size, Ctrl+2
+  fit page. The next PDF opens at the zoom the last one was left at (fit width the first time).
 - **Find:** the magnifier or Ctrl+F. Results come as you type, all of them highlighted, the current
   one in orange; Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes. Case, accents and
   line breaks don't matter ("sta" finds "Šta", "fast reader" finds it across a line break). The
@@ -38,7 +38,7 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
 - **Print:** the printer button or Ctrl+P (Windows' print dialog; pages are drawn straight to the
   printer at its resolution, landscape pages turned to fit, oversized pages shrunk).
 - **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the
-  window size, in `%APPDATA%\Skyleaf\settings.txt`.
+  window size and zoom, in `%APPDATA%\Skyleaf\settings.txt`.
 
 ## Build and run
 

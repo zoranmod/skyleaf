@@ -1,9 +1,41 @@
-//! The few things Skyleaf remembers: the theme and the window's size, in
+//! The few things Skyleaf remembers: the theme, the window's size and the last zoom, in
 //! %APPDATA%\Skyleaf\settings.txt (plain "key=value" lines).
 
 use std::path::PathBuf;
 
+use crate::layout::{MAX_ZOOM, MIN_ZOOM};
 use crate::theme::Choice;
+
+/// How the next document opens: as the last one was left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zoom {
+    /// Fit the window's width (the first-run default).
+    Width,
+    /// One whole page in view.
+    Page,
+    /// A fixed size; 1.0 is 100 %.
+    Fixed(f32),
+}
+
+impl Zoom {
+    fn key(self) -> String {
+        match self {
+            Zoom::Width => "width".into(),
+            Zoom::Page => "page".into(),
+            Zoom::Fixed(z) => format!("{z:.4}"),
+        }
+    }
+
+    fn from_key(s: &str) -> Zoom {
+        match s {
+            "page" => Zoom::Page,
+            _ => match s.parse::<f32>() {
+                Ok(z) if z.is_finite() => Zoom::Fixed(z.clamp(MIN_ZOOM, MAX_ZOOM)),
+                _ => Zoom::Width,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -11,11 +43,12 @@ pub struct Settings {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    pub zoom: Zoom,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width }
     }
 }
 
@@ -34,6 +67,7 @@ impl Settings {
                 "width" => s.width = v.parse().unwrap_or(s.width),
                 "height" => s.height = v.parse().unwrap_or(s.height),
                 "maximized" => s.maximized = v == "1",
+                "zoom" => s.zoom = Zoom::from_key(v),
                 _ => {}
             }
         }
@@ -44,11 +78,12 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\n",
             self.theme.key(),
             self.width,
             self.height,
-            self.maximized as u8
+            self.maximized as u8,
+            self.zoom.key()
         )
     }
 
@@ -71,11 +106,17 @@ mod tests {
 
     #[test]
     fn round_trip_and_bad_values() {
-        let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true };
-        assert_eq!(Settings::parse(&s.text()), s);
-        let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\n");
+        for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom };
+            assert_eq!(Settings::parse(&s.text()), s);
+        }
+        let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");
         assert_eq!(t.theme, Choice::System);
         assert_eq!(t.width, 980.0);
         assert_eq!(t.height, 300.0);
+        assert_eq!(t.zoom, Zoom::Width);
+        // files from 0.1/0.2 have no zoom line: fit width, as before
+        assert_eq!(Settings::parse("theme=dark\n").zoom, Zoom::Width);
+        assert_eq!(Settings::parse("zoom=99").zoom, Zoom::Fixed(MAX_ZOOM));
     }
 }
