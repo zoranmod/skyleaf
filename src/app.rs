@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use gpui::{ScrollStrategy, UniformListScrollHandle, img, uniform_list};
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Div, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage,
@@ -21,7 +22,7 @@ use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
 use crate::positions::Positions;
 use crate::select::{Caret, Layer, Selection, Target};
-use crate::pdf::{DocInfo, Msg, OpenError, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
+use crate::pdf::{DocInfo, Msg, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
 use crate::settings::{Settings, Zoom};
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
 use crate::{backdrop, dialog, icons, print, search, trace};
@@ -167,6 +168,64 @@ enum Hover {
     Link(Option<String>),
 }
 
+/// The side panel: small pages (and the outline, if the PDF has one) that slide in from the left
+/// while you move through the document and slide away when you stop.
+struct Side {
+    /// How far it is in (0 hidden … 1 shown) and where it is heading.
+    t: f32,
+    target: f32,
+    last_step: Option<Instant>,
+    /// The last scroll or approach to the left edge; it hides HIDE_AFTER later.
+    poked: Instant,
+    hovered: bool,
+    hide_pending: bool,
+    contents: bool,
+    pages: UniformListScrollHandle,
+    toc: UniformListScrollHandle,
+    followed: Option<(usize, bool)>,
+    thumbs: HashMap<u32, Thumb>,
+    wanted: Vec<u32>,
+    outline: Option<Arc<Vec<OutlineItem>>>,
+    outline_asked: bool,
+}
+
+struct Thumb {
+    w: i32,
+    h: i32,
+    image: Arc<RenderImage>,
+    used: u64,
+}
+
+impl Side {
+    fn new() -> Side {
+        Side {
+            t: 0.0,
+            target: 0.0,
+            last_step: None,
+            poked: Instant::now(),
+            hovered: false,
+            hide_pending: false,
+            contents: false,
+            pages: UniformListScrollHandle::new(),
+            toc: UniformListScrollHandle::new(),
+            followed: None,
+            thumbs: HashMap::new(),
+            wanted: vec![],
+            outline: None,
+            outline_asked: false,
+        }
+    }
+}
+
+const SIDE_W: f32 = 168.0;
+/// One small page in the panel: the box it fits in, and the row it takes.
+const THUMB_BOX: (f32, f32) = (112.0, 140.0);
+const THUMB_ROW: f32 = 172.0;
+const TOC_ROW: f32 = 30.0;
+/// The panel slides away this long after the last scroll (unless the pointer is on it).
+const HIDE_AFTER: Duration = Duration::from_millis(1400);
+const MAX_THUMBS: usize = 160;
+
 /// The password prompt: for which file, and whether the last try was wrong.
 struct PasswordPrompt {
     path: PathBuf,
@@ -266,6 +325,7 @@ pub struct Reader {
     focus_pw: bool,
     positions: Positions,
     restore: Option<(usize, f64)>,
+    side: Side,
 }
 
 impl Reader {
@@ -393,6 +453,7 @@ impl Reader {
             focus_pw: false,
             positions: Positions::load(),
             restore: None,
+            side: Side::new(),
         }
     }
 
@@ -483,6 +544,10 @@ impl Reader {
                     self.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
                 }
                 self.restart_search(cx);
+                for (_, th) in self.side.thumbs.drain() {
+                    self.to_drop.push(th.image);
+                }
+                self.side = Side::new();
             }
             Msg::OpenFailed { doc, path, error } if doc == self.opening_id => {
                 // (the PDF thread has closed the document shown before)
@@ -522,6 +587,13 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
+            Msg::Thumb { doc, page, w, h, image } if doc == self.doc_id => {
+                if let Some(old) = self.side.thumbs.insert(page, Thumb { w, h, image, used: self.frame }) {
+                    self.to_drop.push(old.image);
+                }
+            }
+            Msg::Thumb { image, .. } => self.to_drop.push(image),
+            Msg::Outline { doc, items } if doc == self.doc_id => self.side.outline = Some(items),
             Msg::Layer { doc, page, layer } if doc == self.doc_id => {
                 self.layers.insert(page, layer);
             }
@@ -1030,6 +1102,299 @@ impl Reader {
         )
     }
 
+    // ---- side panel ------------------------------------------------------------------------
+
+    /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
+    fn poke_side(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else { return };
+        if doc.pages.len() < 2 && self.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
+            return;
+        }
+        self.side.poked = Instant::now();
+        if self.side.target < 1.0 {
+            self.side.target = 1.0;
+            cx.notify();
+        }
+        if !self.side.outline_asked {
+            self.side.outline_asked = true;
+            self.worker.outline(self.doc_id);
+        }
+        if !self.side.hide_pending {
+            self.side.hide_pending = true;
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let done = this
+                    .update(cx, |r, cx| {
+                        if r.side.hovered || r.drag.is_some() || r.side.poked.elapsed() < HIDE_AFTER {
+                            return false;
+                        }
+                        r.side.target = 0.0;
+                        r.side.hide_pending = false;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn side_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.side.hovered = hovered;
+        if hovered {
+            self.side.target = 1.0;
+        } else {
+            self.poke_side(cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves the panel toward where it is heading: in with ease-out over ~0.2 s, away a little
+    /// slower. Costs nothing while it rests.
+    fn step_side(&mut self, window: &mut Window) {
+        let s = &mut self.side;
+        if s.t == s.target {
+            s.last_step = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = s.last_step.map(|l| (now - l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
+        s.last_step = Some(now);
+        s.t = if s.target > s.t { (s.t + dt / 0.20).min(s.target) } else { (s.t - dt / 0.26).max(s.target) };
+        window.request_animation_frame();
+    }
+
+    /// The size a page is drawn at in the panel (logical pixels).
+    fn thumb_size(&self, page: usize) -> (f32, f32) {
+        let (w, h) = self.doc.as_ref().and_then(|d| d.pages.get(page).copied()).unwrap_or((612.0, 792.0));
+        let k = (THUMB_BOX.0 / w).min(THUMB_BOX.1 / h);
+        ((w * k).round().max(8.0), (h * k).round().max(8.0))
+    }
+
+    /// The rows the panel's page list shows: asks for the small pages it lacks.
+    fn thumb_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let current = self.current_page();
+        let scale = self.scale;
+        let mut missing = vec![];
+        let rows: Vec<AnyElement> = range
+            .clone()
+            .map(|i| {
+                let (w, h) = self.thumb_size(i);
+                let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
+                let image = match self.side.thumbs.get_mut(&(i as u32)) {
+                    Some(th) if th.w == dw && th.h == dh => {
+                        th.used = self.frame;
+                        Some(th.image.clone())
+                    }
+                    _ => {
+                        missing.push((self.doc_id, i as u32, dw, dh));
+                        None
+                    }
+                };
+                let here = i == current;
+                let (hover, accent, stroke) = (t.hover, t.accent_fg, t.stroke2);
+                div()
+                    .id(("thumb", i))
+                    .h(px(THUMB_ROW))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        div()
+                            .w(px(w))
+                            .h(px(h))
+                            .flex_none()
+                            .bg(gpui::white())
+                            .rounded(px(2.0))
+                            .overflow_hidden()
+                            .when(here, |d| d.border_2().border_color(accent))
+                            .when(!here, |d| d.border_1().border_color(stroke))
+                            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) }])
+                            .when_some(image, |d, im| d.child(img(im).size_full())),
+                    )
+                    .child(
+                        div()
+                            .font_family(NUM_FONT)
+                            .text_size(px(11.0))
+                            .text_color(if here { t.accent_fg } else { t.text3 })
+                            .child((i + 1).to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go_to_page(i, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        // a few rows beyond the view too, so scrolling the list shows pages at once
+        let n = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
+        for i in range.end..(range.end + 3).min(n) {
+            let (w, h) = self.thumb_size(i);
+            let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
+            if !self.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh) {
+                missing.push((self.doc_id, i as u32, dw, dh));
+            }
+        }
+        let pages: Vec<u32> = missing.iter().map(|m| m.1).collect();
+        if pages != self.side.wanted {
+            self.side.wanted = pages;
+            self.worker.thumbs(missing);
+        }
+        rows
+    }
+
+    /// The outline entry the reader is in: the last one starting at or before the current page.
+    fn current_section(&self) -> Option<usize> {
+        let items = self.side.outline.as_ref()?;
+        let page = self.current_page() as u32;
+        items.iter().rposition(|it| matches!(it.target, Some(Target::Page { page: p, .. }) if p <= page))
+    }
+
+    fn toc_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(items) = self.side.outline.clone() else { return vec![] };
+        let here = self.current_section();
+        range
+            .filter_map(|i| items.get(i).map(|it| (i, it.clone())))
+            .map(|(i, it)| {
+                let current = here == Some(i);
+                let (hover, chosen) = (t.hover, t.chosen);
+                let target = it.target.clone();
+                div()
+                    .id(("toc", i))
+                    .h(px(TOC_ROW))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(10.0 + it.depth as f32 * 12.0))
+                    .pr(px(8.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.5))
+                    .text_color(if current { t.text } else { t.text2 })
+                    .when(current, move |d| d.bg(chosen).font_weight(FontWeight::SEMIBOLD))
+                    .when(!current, move |d| d.hover(move |s| s.bg(hover)))
+                    .child(div().min_w_0().truncate().child(it.title.clone()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(tg) = target.clone() {
+                            this.follow(tg, cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let e = 1.0 - (1.0 - self.side.t).powi(3); // ease-out
+        let x = 12.0 - (1.0 - e) * (SIDE_W + 24.0);
+        let pages = self.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
+        let has_toc = self.side.outline.as_ref().is_some_and(|o| !o.is_empty());
+        let contents = self.side.contents && has_toc;
+        let toc_len = self.side.outline.as_ref().map(|o| o.len()).unwrap_or(0);
+        // keep the current page (or section) in the middle of the list while reading
+        let current = self.current_page();
+        if !self.side.hovered && self.side.followed != Some((current, contents)) {
+            self.side.followed = Some((current, contents));
+            if contents {
+                if let Some(s) = self.current_section() {
+                    self.side.toc.scroll_to_item(s, ScrollStrategy::Center);
+                }
+            } else {
+                self.side.pages.scroll_to_item(current, ScrollStrategy::Center);
+            }
+        }
+        let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
+            let (hover, chosen) = (t.hover, t.chosen);
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if on { t.text } else { t.text2 })
+                .when(on, move |d| d.bg(chosen))
+                .when(!on, move |d| d.hover(move |s| s.bg(hover)))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.side.contents = id == "tab-toc";
+                    this.side.followed = None;
+                    cx.notify();
+                }))
+        };
+        let theme = t.clone();
+        let theme2 = t.clone();
+        div()
+            .id("side")
+            .occlude()
+            .absolute()
+            .top(px(12.0))
+            .bottom(px(72.0))
+            .left(px(x))
+            .w(px(SIDE_W))
+            .opacity(e)
+            .flex()
+            .flex_col()
+            .p(px(6.0))
+            .gap(px(4.0))
+            .rounded(px(10.0))
+            .bg(t.pill)
+            .border_1()
+            .border_color(t.stroke2)
+            .shadow(vec![
+                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+            ])
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx)))
+            .when(has_toc, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(t.hover)
+                        .child(tab("tab-pages", "Pages", !contents, cx))
+                        .child(tab("tab-toc", "Contents", contents, cx)),
+                )
+            })
+            .child(
+                div().flex_1().min_h_0().child(if contents {
+                    uniform_list("toc", toc_len, cx.processor(move |this, range, _, cx| this.toc_rows(range, &theme2, cx)))
+                        .track_scroll(self.side.toc.clone())
+                        .size_full()
+                        .into_any_element()
+                } else {
+                    uniform_list("pages", pages, cx.processor(move |this, range, _, cx| this.thumb_rows(range, &theme, cx)))
+                        .track_scroll(self.side.pages.clone())
+                        .size_full()
+                        .into_any_element()
+                }),
+            )
+    }
+
+    /// Frees small pages beyond MAX_THUMBS, the least recently shown first.
+    fn evict_thumbs(&mut self, window: &mut Window) {
+        if self.side.thumbs.len() <= MAX_THUMBS {
+            return;
+        }
+        let mut old: Vec<(u64, u32)> = self.side.thumbs.iter().map(|(p, th)| (th.used, *p)).collect();
+        old.sort_unstable();
+        for (_, p) in old.into_iter().take(self.side.thumbs.len() - MAX_THUMBS) {
+            if let Some(th) = self.side.thumbs.remove(&p) {
+                let _ = window.drop_image(th.image);
+            }
+        }
+    }
+
     fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
         self.toast = Some(text.into());
         self.toast_id += 1;
@@ -1136,6 +1501,7 @@ impl Reader {
 
     /// Scroll by (dx, dy) device pixels; `smooth` glides there (wheel notches, keys).
     fn scroll_by(&mut self, dx: f64, dy: f64, smooth: bool, cx: &mut Context<Self>) {
+        self.poke_side(cx);
         let from = if smooth { self.target.unwrap_or(self.scroll) } else { self.scroll };
         self.scroll_to((from.0 + dx, from.1 + dy), smooth, cx);
     }
@@ -1343,6 +1709,9 @@ impl Reader {
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
+            if pos.0 < 16.0 && pos.1 > TITLE_H {
+                self.poke_side(cx);
+            }
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -1374,11 +1743,13 @@ impl Reader {
                 cx.notify();
             }
             Drag::Pan { mouse, scroll } => {
+                self.poke_side(cx);
                 let dx = (f32::from(ev.position.x) - mouse.0) * self.scale;
                 let dy = (f32::from(ev.position.y) - mouse.1) * self.scale;
                 self.scroll_to((scroll.0 - dx as f64, scroll.1 - dy as f64), false, cx);
             }
             Drag::Thumb { grab } => {
+                self.poke_side(cx);
                 let (Some(bar), Some((_, l))) = (self.bar, &self.layout) else { return };
                 let (_, vh) = self.view_dev();
                 let max = (l.height as f64 - vh).max(0.0);
@@ -2074,7 +2445,9 @@ impl Render for Reader {
         self.scale = window.scale_factor();
         self.view = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
         self.step_animation(window);
+        self.step_side(window);
         let (pages, bar) = self.prepare(window);
+        self.evict_thumbs(window);
         // the page may have moved under a still pointer (wheel, keys, a link followed)
         if self.drag.is_none() {
             let m = window.mouse_position();
@@ -2225,6 +2598,7 @@ impl Render for Reader {
                                 ),
                         )
                     })
+                    .when(has_doc && self.side.t > 0.0, |d| d.child(self.side_panel(&t, cx)))
                     .when(has_doc, |d| {
                         d.child(div().absolute().left_0().right_0().bottom(px(16.0)).flex().justify_center().child(self.size_bar(&t, cx)))
                     })

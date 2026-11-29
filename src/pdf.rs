@@ -25,6 +25,7 @@ type FLink = *mut c_void;
 type FDest = *mut c_void;
 type FAction = *mut c_void;
 type FWebLinks = *mut c_void;
+type FBookmark = *mut c_void;
 
 #[repr(C)]
 #[derive(Default)]
@@ -93,6 +94,11 @@ pub struct Api {
     web_count_rects: unsafe extern "system" fn(FWebLinks, i32) -> i32,
     web_rect: unsafe extern "system" fn(FWebLinks, i32, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
     web_close: unsafe extern "system" fn(FWebLinks),
+    bm_first: unsafe extern "system" fn(FDoc, FBookmark) -> FBookmark,
+    bm_next: unsafe extern "system" fn(FDoc, FBookmark) -> FBookmark,
+    bm_title: unsafe extern "system" fn(FBookmark, *mut c_void, u32) -> u32,
+    bm_dest: unsafe extern "system" fn(FDoc, FBookmark) -> FDest,
+    bm_action: unsafe extern "system" fn(FBookmark) -> FAction,
 }
 
 impl Api {
@@ -153,6 +159,11 @@ impl Api {
             web_count_rects: sym!("FPDFLink_CountRects"),
             web_rect: sym!("FPDFLink_GetRect"),
             web_close: sym!("FPDFLink_CloseWebLinks"),
+            bm_first: sym!("FPDFBookmark_GetFirstChild"),
+            bm_next: sym!("FPDFBookmark_GetNextSibling"),
+            bm_title: sym!("FPDFBookmark_GetTitle"),
+            bm_dest: sym!("FPDFBookmark_GetDest"),
+            bm_action: sym!("FPDFBookmark_GetAction"),
         };
         unsafe { init() };
         Ok(api)
@@ -532,6 +543,47 @@ impl Document {
         .unwrap_or_default()
     }
 
+    /// The document's outline (its bookmarks, "Contents"), flattened in reading order with each
+    /// entry's depth. Bounded (depth 8, 5000 entries, each bookmark once) against odd files.
+    pub fn outline(&self, api: &Api) -> Vec<OutlineItem> {
+        let mut out = vec![];
+        let mut seen = std::collections::HashSet::new();
+        // (bookmark, depth): a stack of next siblings to visit, deepest first
+        let mut stack = vec![(unsafe { (api.bm_first)(self.raw, std::ptr::null_mut()) }, 0u8)];
+        while let Some((bm, depth)) = stack.pop() {
+            if bm.is_null() || !seen.insert(bm as usize) || out.len() >= 5000 {
+                continue;
+            }
+            unsafe {
+                stack.push(((api.bm_next)(self.raw, bm), depth));
+                if depth < 8 {
+                    stack.push(((api.bm_first)(self.raw, bm), depth + 1));
+                }
+                let n = (api.bm_title)(bm, std::ptr::null_mut(), 0);
+                let mut buf = vec![0u16; n as usize / 2];
+                if n >= 2 {
+                    (api.bm_title)(bm, buf.as_mut_ptr() as *mut c_void, n);
+                }
+                while buf.last() == Some(&0) {
+                    buf.pop();
+                }
+                let title = String::from_utf16_lossy(&buf).split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut dest = (api.bm_dest)(self.raw, bm);
+                if dest.is_null() {
+                    let action = (api.bm_action)(bm);
+                    if !action.is_null() && (api.action_type)(action) == 1 {
+                        dest = (api.action_dest)(self.raw, action);
+                    }
+                }
+                let target = dest_target(api, self.raw, &self.pages, dest);
+                if !title.is_empty() {
+                    out.push(OutlineItem { title, depth, target });
+                }
+            }
+        }
+        out
+    }
+
     /// The text between two carets, as it goes to the clipboard (pages joined by line breaks).
     pub fn text_between(&mut self, api: &Api, from: crate::select::Caret, to: crate::select::Caret) -> String {
         let last = (self.pages.len() as u32).saturating_sub(1);
@@ -575,6 +627,31 @@ impl Document {
     }
 }
 
+/// Where a destination points: its page and how far down it (0..1), if the file says.
+fn dest_target(api: &Api, raw: FDoc, sizes: &[(f32, f32)], dest: FDest) -> Option<crate::select::Target> {
+    if dest.is_null() {
+        return None;
+    }
+    let page = unsafe { (api.dest_page)(raw, dest) };
+    if page < 0 || page as usize >= sizes.len() {
+        return None;
+    }
+    let (mut hx, mut hy, mut hz) = (0, 0, 0);
+    let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
+    let ok = unsafe { (api.dest_location)(dest, &mut hx, &mut hy, &mut hz, &mut x, &mut y, &mut z) } != 0;
+    let h = sizes[page as usize].1.max(1.0);
+    let y = (ok && hy != 0).then(|| 1.0 - (y / h).clamp(0.0, 1.0));
+    Some(crate::select::Target::Page { page: page as u32, y })
+}
+
+/// One entry of the outline ("Contents").
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineItem {
+    pub title: String,
+    pub depth: u8,
+    pub target: Option<crate::select::Target>,
+}
+
 /// A tile: which document, page and drawing size, and which cell of that page's grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileKey {
@@ -616,6 +693,10 @@ pub enum Msg {
     Layer { doc: u64, page: u32, layer: Arc<crate::select::Layer> },
     /// Text for the clipboard.
     Copied { doc: u64, text: String },
+    /// A page drawn small (for the side panel), `w` × `h` device pixels.
+    Thumb { doc: u64, page: u32, w: i32, h: i32, image: Arc<RenderImage> },
+    /// The document's outline.
+    Outline { doc: u64, items: Arc<Vec<OutlineItem>> },
 }
 
 /// A search over the open document: the folded query, and the pages in the order to go through
@@ -666,6 +747,9 @@ struct State {
     rects: Vec<RectsJob>,
     /// Tiles the window dropped: rendered again when asked, even if just rendered.
     forget: Vec<TileKey>,
+    /// Small pages wished for by the side panel (doc, page, w, h), most important first.
+    thumbs: Vec<(u64, u32, i32, i32)>,
+    outline: Option<u64>,
     quit: bool,
 }
 
@@ -700,6 +784,8 @@ impl Worker {
             s.wanted.clear();
             s.layers.clear();
             s.copy = None;
+            s.thumbs.clear();
+            s.outline = None;
         });
     }
 
@@ -720,6 +806,16 @@ impl Worker {
     /// The tiles the window wants now, most important first (replaces the earlier wishes).
     pub fn want(&self, tiles: Vec<TileReq>) {
         self.with(|s| s.wanted = tiles);
+    }
+
+    /// The small pages the side panel wants now (replaces the earlier wishes).
+    pub fn thumbs(&self, list: Vec<(u64, u32, i32, i32)>) {
+        self.with(|s| s.thumbs = list);
+    }
+
+    /// Asks for the document's outline.
+    pub fn outline(&self, doc: u64) {
+        self.with(|s| s.outline = Some(doc));
     }
 
     /// Tells the thread the window dropped these tiles (so they are rendered again if asked).
@@ -760,6 +856,8 @@ impl Drop for Worker {
 
 enum Task {
     Open(u64, PathBuf, Option<String>),
+    Thumb(u64, u32, i32, i32),
+    Outline(u64),
     Layer(u64, u32),
     Copy(u64, crate::select::Caret, crate::select::Caret),
     Tile(TileReq),
@@ -803,6 +901,13 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if !s.layers.is_empty() {
                     let (d, p) = s.layers.remove(0);
                     break Task::Layer(d, p);
+                }
+                if let Some(d) = s.outline.take() {
+                    break Task::Outline(d);
+                }
+                if !s.thumbs.is_empty() {
+                    let (d, p, w, h) = s.thumbs.remove(0);
+                    break Task::Thumb(d, p, w, h);
                 }
                 if let Some(job) = s.search.take() {
                     break Task::Search(job);
@@ -857,6 +962,26 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     recent.push_back((req.key, now));
                     let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
                 }
+            }
+            Task::Thumb(d_id, page, w, h) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
+                if d_id != *id || page as usize >= d.pages.len() || w <= 0 || h <= 0 || w > 2048 || h > 2048 {
+                    continue;
+                }
+                let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0 };
+                if let Some(bytes) = d.render_tile(api, &TileReq { key, x: 0, y: 0, w, h }) {
+                    let img = image::RgbaImage::from_raw(w as u32, h as u32, bytes).expect("thumb size");
+                    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
+                    let _ = tx.send(Msg::Thumb { doc: d_id, page, w, h, image });
+                }
+            }
+            Task::Outline(d_id) => {
+                let (Ok(api), Some((id, d))) = (&api, doc.as_ref()) else { continue };
+                if d_id != *id {
+                    continue;
+                }
+                let items = Arc::new(d.outline(api));
+                let _ = tx.send(Msg::Outline { doc: d_id, items });
             }
             Task::Layer(d_id, page) => {
                 let (Ok(api), Some((id, d))) = (&api, doc.as_mut()) else { continue };
@@ -1120,6 +1245,35 @@ mod link_tests {
         assert!((r[0] - 70.0 / 595.0).abs() < 0.01 && (r[1] - 108.0 / 842.0).abs() < 0.01, "{r:?}");
         let web = layer.links.iter().find(|l| matches!(&l.target, Target::Uri(u) if u.contains("example.com"))).expect("web link");
         assert!(web.rects[0][1] > r[3], "the web address is below the contents line");
+        doc.close(&api);
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+    use crate::select::Target;
+
+    /// links.pdf has an outline: Contents (page 1), Chapter three (page 3) › Section 3.1 (half way).
+    #[test]
+    fn reads_the_outline() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/testpdf/links.pdf");
+        if !path.exists() {
+            return;
+        }
+        let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let mut doc = Document::open(&api, &path, None).unwrap();
+        let o = doc.outline(&api);
+        let titles: Vec<(&str, u8)> = o.iter().map(|i| (i.title.as_str(), i.depth)).collect();
+        assert_eq!(titles, vec![("Contents", 0), ("Chapter three", 0), ("Section 3.1", 1)]);
+        assert_eq!(o[1].target, Some(Target::Page { page: 2, y: Some(0.0) }));
+        assert!(matches!(o[2].target, Some(Target::Page { page: 2, y: Some(y) }) if (y - 0.5).abs() < 0.01));
+        // a thumbnail is a whole page drawn small
+        let key = TileKey { doc: 1, page: 0, page_w: 60, page_h: 85, tx: 0, ty: 0 };
+        let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 60, h: 85 }).unwrap();
+        assert_eq!(px.len(), 60 * 85 * 4);
+        let _ = &mut doc;
         doc.close(&api);
     }
 }

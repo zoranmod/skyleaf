@@ -162,7 +162,15 @@ def links_pdf():
         add(b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 595 842] /Contents %d 0 R "
             b"/Resources << /Font << /F1 %d 0 R >> >>%s >>" % (pages_id, len(objs) + 2, font, annots))
         add(b"<< /Length %d >>\nstream\n" % len(text) + text + b"\nendstream")
-    objs[catalog - 1] = b"<< /Type /Catalog /Pages %d 0 R >>" % pages_id
+    # an outline ("Contents"): Contents -> page 1, Chapter three -> page 3 (with a sub-entry)
+    root = len(objs) + 1
+    a, b, c = root + 1, root + 2, root + 3
+    add(b"<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count 3 >>" % (a, b))
+    add(b"<< /Title (Contents) /Parent %d 0 R /Next %d 0 R /Dest [%d 0 R /XYZ 0 842 0] >>" % (root, b, page_ids[0]))
+    add(b"<< /Title (Chapter three) /Parent %d 0 R /Prev %d 0 R /First %d 0 R /Last %d 0 R /Count 1 "
+        b"/Dest [%d 0 R /XYZ 0 842 0] >>" % (root, a, c, c, page_ids[2]))
+    add(b"<< /Title (Section 3.1) /Parent %d 0 R /Dest [%d 0 R /XYZ 0 421 0] >>" % (b, page_ids[2]))
+    objs[catalog - 1] = b"<< /Type /Catalog /Pages %d 0 R /Outlines %d 0 R >>" % (pages_id, root)
     objs[pages_id - 1] = b"<< /Type /Pages /Kids [" + b" ".join(b"%d 0 R" % k for k in page_ids) + b"] /Count 3 >>"
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
