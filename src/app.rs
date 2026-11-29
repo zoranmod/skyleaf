@@ -1335,8 +1335,9 @@ impl Reader {
             .id("side")
             .occlude()
             .absolute()
+            // as far from the bottom as from the top; above the size bar only where they'd meet
             .top(px(12.0))
-            .bottom(px(72.0))
+            .bottom(px(if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
             .left(px(x))
             .w(px(SIDE_W))
             .opacity(e)
@@ -1345,7 +1346,8 @@ impl Reader {
             .p(px(6.0))
             .gap(px(4.0))
             .rounded(px(10.0))
-            .bg(t.pill)
+            // see-through glass: the page shows through a little (the small pages stay solid)
+            .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
             .border_1()
             .border_color(t.stroke2)
             .shadow(vec![
