@@ -118,6 +118,10 @@ impl Reader {
             let tile = [x as f32 / pw as f32, y as f32 / ph as f32, (x + w) as f32 / pw as f32, (y + h) as f32 / ph as f32];
             if rects.iter().any(|(p, r)| *p == k.page && hits(tile, rot_rect(k.look & 3, *r))) {
                 self.stale.insert(k);
+                // The PDF thread may have drawn this tile (and taken it off its list) in the same
+                // batch of messages: the list it has is no longer the one remembered here, so the
+                // next frame sends it whole again (else a field could stop showing what's typed).
+                self.wanted.clear();
             }
         }
         // (the small pages only when a value changed, not for the caret's blink)
