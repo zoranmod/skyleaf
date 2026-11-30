@@ -11,6 +11,7 @@ mod layout;
 mod pdf;
 mod positions;
 mod print;
+mod printers;
 mod search;
 mod select;
 mod settings;

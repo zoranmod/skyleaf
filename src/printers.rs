@@ -1,0 +1,225 @@
+//! Printers for Skyleaf's own print dialog: the installed ones, each one's settings as its driver
+//! keeps them (a DEVMODE, with the driver's private part after the public one), the paper it
+//! prints on, and a device context to print with. Everything here may block (a network printer
+//! can take a moment to answer): call it on a thread of its own.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    CreateDCW, CreateICW, DeleteDC, GetDeviceCaps, DEVMODEW, DMCOLOR_COLOR, DMCOLOR_MONOCHROME, DM_COLOR, DM_COPIES,
+    DM_DUPLEX, DM_IN_BUFFER, DM_IN_PROMPT, DM_OUT_BUFFER, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX,
+    PHYSICALOFFSETY, PHYSICALWIDTH, VERTRES,
+};
+use windows::Win32::Graphics::Printing::{
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW, PRINTER_ENUM_CONNECTIONS,
+    PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
+};
+use windows::Win32::Storage::Xps::{DeviceCapabilitiesW, DC_COLORDEVICE};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+/// An installed printer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Printer {
+    pub name: String,
+    pub default: bool,
+}
+
+/// The installed printers (local and connected), the default one first.
+pub fn list() -> Vec<Printer> {
+    let default = default_name();
+    let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    let mut names = vec![];
+    unsafe {
+        let (mut need, mut count) = (0u32, 0u32);
+        let _ = EnumPrintersW(flags, PCWSTR::null(), 4, None, &mut need, &mut count);
+        if need > 0 {
+            // (u64s: the records hold pointers, so the buffer is aligned for them)
+            let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+            let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
+            if EnumPrintersW(flags, PCWSTR::null(), 4, Some(bytes), &mut need, &mut count).is_ok() {
+                let infos = std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_4W, count as usize);
+                for info in infos {
+                    if !info.pPrinterName.is_null() {
+                        names.push(info.pPrinterName.to_string().unwrap_or_default());
+                    }
+                }
+            }
+        }
+    }
+    names.retain(|n| !n.is_empty());
+    names.sort_by_key(|n| (Some(n) != default.as_ref(), n.to_lowercase()));
+    names.dedup();
+    names.into_iter().map(|name| Printer { default: Some(&name) == default.as_ref(), name }).collect()
+}
+
+fn default_name() -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        let _ = GetDefaultPrinterW(None, &mut len);
+        if len == 0 || len > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        if !GetDefaultPrinterW(Some(PWSTR(buf.as_mut_ptr())), &mut len).as_bool() {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(OsString::from_wide(&buf[..end]).to_string_lossy().into_owned())
+    }
+}
+
+/// A printer's settings as its driver keeps them: the DEVMODE (u64s, so it is aligned) and how
+/// many bytes of it are used.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    pub name: String,
+    mode: Vec<u64>,
+    bytes: usize,
+}
+
+struct Handle(PRINTER_HANDLE);
+
+impl Handle {
+    fn open(name: &HSTRING) -> Option<Handle> {
+        let mut h = PRINTER_HANDLE::default();
+        unsafe { OpenPrinterW(name, &mut h, None) }.ok()?;
+        Some(Handle(h))
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ClosePrinter(self.0);
+        }
+    }
+}
+
+impl Setup {
+    /// The printer's current settings (as it would print without being asked).
+    pub fn load(name: &str) -> Option<Setup> {
+        let wname = HSTRING::from(name);
+        let h = Handle::open(&wname)?;
+        unsafe {
+            let size = DocumentPropertiesW(None, h.0, &wname, None, None, 0);
+            if size <= 0 || size > 1 << 20 {
+                return None;
+            }
+            let mut mode = vec![0u64; (size as usize).div_ceil(8)];
+            let r = DocumentPropertiesW(None, h.0, &wname, Some(mode.as_mut_ptr() as *mut DEVMODEW), None, DM_OUT_BUFFER.0);
+            (r > 0).then(|| Setup { name: name.to_string(), mode, bytes: size as usize })
+        }
+    }
+
+    /// Opens the driver's own properties dialog (paper, quality, two-sided…) on these settings;
+    /// the changed settings, or None if it was cancelled. Blocks until it closes.
+    pub fn edit(&self, owner: isize) -> Option<Setup> {
+        let wname = HSTRING::from(self.name.as_str());
+        let h = Handle::open(&wname)?;
+        let mut out = self.clone();
+        let r = unsafe {
+            DocumentPropertiesW(
+                Some(HWND(owner as *mut _)),
+                h.0,
+                &wname,
+                Some(out.mode.as_mut_ptr() as *mut DEVMODEW),
+                Some(self.mode.as_ptr() as *const DEVMODEW),
+                (DM_IN_BUFFER | DM_OUT_BUFFER | DM_IN_PROMPT).0,
+            )
+        };
+        (r == 1).then_some(out) // (IDOK)
+    }
+
+    /// These settings with one copy (Skyleaf repeats the pages itself, which every driver
+    /// understands) and colour or black and white.
+    fn with(&self, color: bool) -> Setup {
+        let mut s = self.clone();
+        if s.bytes >= size_of::<DEVMODEW>() - 8 {
+            let dm = unsafe { &mut *(s.mode.as_mut_ptr() as *mut DEVMODEW) };
+            dm.Anonymous1.Anonymous1.dmCopies = 1;
+            dm.dmColor = if color { DMCOLOR_COLOR } else { DMCOLOR_MONOCHROME };
+            dm.dmFields |= DM_COPIES | DM_COLOR;
+        }
+        s
+    }
+
+    /// The paper's name as the driver calls it ("A4"), and whether it prints on both sides.
+    pub fn form(&self) -> (String, bool) {
+        if self.bytes < size_of::<DEVMODEW>() - 8 {
+            return (String::new(), false);
+        }
+        let dm = unsafe { &*(self.mode.as_ptr() as *const DEVMODEW) };
+        let end = dm.dmFormName.iter().position(|&c| c == 0).unwrap_or(dm.dmFormName.len());
+        let form = String::from_utf16_lossy(&dm.dmFormName[..end]).trim().to_string();
+        let two_sided = dm.dmFields.0 & DM_DUPLEX.0 != 0 && dm.dmDuplex.0 > 1;
+        (form, two_sided)
+    }
+
+    fn mode(&self) -> *const DEVMODEW {
+        self.mode.as_ptr() as *const DEVMODEW
+    }
+
+    /// Whether the printer prints colour.
+    pub fn color_device(&self) -> bool {
+        let wname = HSTRING::from(self.name.as_str());
+        unsafe { DeviceCapabilitiesW(&wname, PCWSTR::null(), DC_COLORDEVICE, None, Some(self.mode())) == 1 }
+    }
+
+    /// The sheet these settings print on.
+    pub fn paper(&self) -> Option<Paper> {
+        let wname = HSTRING::from(self.name.as_str());
+        unsafe {
+            let ic = CreateICW(w!("WINSPOOL"), &wname, PCWSTR::null(), Some(self.mode()));
+            if ic.is_invalid() {
+                return None;
+            }
+            let cap = |i| GetDeviceCaps(Some(ic), i);
+            let p = Paper {
+                size: (cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT)),
+                printable: (cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY), cap(HORZRES), cap(VERTRES)),
+                dpi: (cap(LOGPIXELSX), cap(LOGPIXELSY)),
+            };
+            let _ = DeleteDC(ic);
+            (p.size.0 > 0 && p.size.1 > 0 && p.printable.2 > 0 && p.printable.3 > 0 && p.dpi.0 > 0 && p.dpi.1 > 0).then_some(p)
+        }
+    }
+
+    /// A device context to print on with these settings (deleted by the print job).
+    pub fn dc(&self, color: bool) -> Option<isize> {
+        let s = self.with(color);
+        let wname = HSTRING::from(self.name.as_str());
+        let dc = unsafe { CreateDCW(w!("WINSPOOL"), &wname, PCWSTR::null(), Some(s.mode())) };
+        (!dc.is_invalid()).then_some(dc.0 as isize)
+    }
+}
+
+/// A sheet of paper in the printer's pixels: the whole sheet, the part it can print on (x, y, w,
+/// h from the sheet's corner) and its resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paper {
+    pub size: (i32, i32),
+    pub printable: (i32, i32, i32, i32),
+    pub dpi: (i32, i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore] // (talks to the printers installed here)
+    fn printers_here() {
+        for p in list() {
+            let s = Setup::load(&p.name);
+            println!("{p:?} color={:?} paper={:?}", s.as_ref().map(|s| s.color_device()), s.as_ref().and_then(|s| s.paper()));
+            // a device context with these settings can be made (nothing is sent: no document is started)
+            let dc = s.as_ref().and_then(|s| s.dc(false));
+            println!("  form={:?} dc={}", s.as_ref().map(|s| s.form()), dc.is_some());
+            if let Some(dc) = dc {
+                unsafe { let _ = DeleteDC(windows::Win32::Graphics::Gdi::HDC(dc as *mut _)); }
+            }
+        }
+    }
+}

@@ -52,6 +52,7 @@ struct SizeF {
 
 const FPDF_ANNOT: i32 = 0x01;
 const FPDF_PRINTING: i32 = 0x800;
+const FPDF_GRAYSCALE: i32 = 0x08;
 const BITMAP_BGRA: i32 = 4;
 
 /// The PDFium functions Skyleaf uses.
@@ -361,6 +362,24 @@ impl Document {
         Some(buf)
     }
 
+    /// A whole page drawn `w` × `h` pixels, turned `rotate` quarters clockwise (1: a landscape page
+    /// on portrait paper), in grey if asked (the print preview).
+    pub fn render_page(&mut self, api: &Api, index: u32, w: i32, h: i32, rotate: i32, gray: bool) -> Option<Vec<u8>> {
+        let page = self.page(api, index as i32)?;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            let bmp = (api.bitmap_create)(w, h, BITMAP_BGRA, buf.as_mut_ptr() as *mut c_void, w * 4);
+            if bmp.is_null() {
+                return None;
+            }
+            (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
+            let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
+            (api.render_bitmap)(bmp, page, 0, 0, w, h, rotate, flags);
+            (api.bitmap_destroy)(bmp);
+        }
+        Some(buf)
+    }
+
     /// Runs `f` with page `index` loaded: the cached one if it is open, else loaded just for this
     /// (so reading every page's text doesn't push the pages on screen out of the cache).
     fn with_page<R>(&mut self, api: &Api, index: u32, f: impl FnOnce(FPage) -> R) -> Option<R> {
@@ -635,9 +654,10 @@ impl Document {
     }
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
-    pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32) -> bool {
+    pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
         let Some(page) = self.page(api, index as i32) else { return false };
-        unsafe { (api.render_dc)(dc, page, x, y, w, h, rotate, FPDF_ANNOT | FPDF_PRINTING) != 0 }
+        let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
+        unsafe { (api.render_dc)(dc, page, x, y, w, h, rotate, flags) != 0 }
     }
 
     pub fn close(mut self, api: &Api) {
@@ -728,6 +748,19 @@ pub enum Msg {
     Thumb { doc: u64, page: u32, w: i32, h: i32, image: Arc<RenderImage> },
     /// The document's outline.
     Outline { doc: u64, items: Arc<Vec<OutlineItem>> },
+    /// A page as it will print (see Worker::preview).
+    Preview { req: PreviewReq, image: Arc<RenderImage> },
+}
+
+/// A print preview: page `page` of `doc` drawn `w` × `h`, turned `rotate` quarters, grey or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewReq {
+    pub doc: u64,
+    pub page: u32,
+    pub w: i32,
+    pub h: i32,
+    pub rotate: i32,
+    pub gray: bool,
 }
 
 /// A search over the open document: the folded query, and the pages in the order to go through
@@ -758,6 +791,8 @@ pub struct PrintJob {
     pub printed: usize,
     pub started: bool,
     pub finished: bool,
+    /// Black and white (drawn in grey).
+    pub gray: bool,
 }
 
 impl Drop for PrintJob {
@@ -792,6 +827,7 @@ struct State {
     thumbs: Vec<(u64, u32, i32, i32)>,
     outline: Vec<u64>,
     close: Vec<u64>,
+    preview: Option<PreviewReq>,
     quit: bool,
 }
 
@@ -885,6 +921,11 @@ impl Worker {
         }
     }
 
+    /// Draws a page for the print dialog (replaces a preview not drawn yet).
+    pub fn preview(&self, req: PreviewReq) {
+        self.with(|s| s.preview = Some(req));
+    }
+
     pub fn print(&self, job: PrintJob) {
         self.with(|s| s.print = Some(job));
     }
@@ -921,6 +962,7 @@ enum Task {
     Outline(u64),
     Layer(u64, u32),
     Copy(CopyJob),
+    Preview(PreviewReq),
     Tile(TileReq),
     Rects(RectsJob),
     Search(SearchJob),
@@ -959,6 +1001,9 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
                 if let Some(job) = s.copy.take() {
                     break Task::Copy(job);
+                }
+                if let Some(req) = s.preview.take() {
+                    break Task::Preview(req);
                 }
                 if !s.wanted.is_empty() {
                     break Task::Tile(s.wanted.remove(0));
@@ -1054,6 +1099,17 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let img = image::RgbaImage::from_raw(w as u32, h as u32, bytes).expect("thumb size");
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     let _ = tx.send(Msg::Thumb { doc: d_id, page, w, h, image });
+                }
+            }
+            Task::Preview(req) => {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&req.doc)) else { continue };
+                if req.page as usize >= d.pages.len() || req.w <= 0 || req.h <= 0 || req.w > 4096 || req.h > 4096 {
+                    continue;
+                }
+                if let Some(bytes) = d.render_page(api, req.page, req.w, req.h, req.rotate, req.gray) {
+                    let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("preview size");
+                    let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
+                    let _ = tx.send(Msg::Preview { req, image });
                 }
             }
             Task::Outline(d_id) => {

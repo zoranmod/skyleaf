@@ -55,8 +55,12 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
   line breaks don't matter ("sta" finds "Šta", "fast reader" finds it across a line break). The
   text is read once in the background (about 1 ms a page), after that each search over the whole
   document takes about a millisecond.
-- **Print:** the printer button or Ctrl+P (Windows' print dialog; pages are drawn straight to the
-  printer at its resolution, landscape pages turned to fit, oversized pages shrunk).
+- **Print:** the printer button or Ctrl+P opens Skyleaf's own print dialog: the printer (and
+  "Printer settings…" for its paper, quality and two-sided printing), all pages, the current one or
+  a range such as `1-3, 5`, copies, colour or black and white, and a preview of each sheet as it
+  will print (Page Up / Page Down or the arrows step through it). Pages are drawn straight to the
+  printer at its resolution, landscape pages turned to fit, oversized pages shrunk. A PDF whose
+  author forbids printing or copying text is respected.
 - **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the
   window size and zoom, in `%APPDATA%\Skyleaf\settings.txt`.
 

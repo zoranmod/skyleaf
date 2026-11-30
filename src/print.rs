@@ -1,75 +1,13 @@
-//! Printing: Windows' own print dialog, then PDFium draws each page straight into the printer's
-//! device context — vector output at the printer's resolution, not a screenshot of the screen.
+//! Printing (after Skyleaf's print dialog, app/print_dialog.rs): PDFium draws each page straight
+//! into the printer's device context — vector output at the printer's resolution, not a screenshot of the screen.
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows::Win32::Graphics::Gdi::{DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, VERTRES};
 use windows::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
-use windows::Win32::UI::Controls::Dialogs::{
-    PD_CURRENTPAGE, PD_NOSELECTION, PD_PAGENUMS, PD_RESULT_PRINT, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE,
-    PRINTDLGEXW, PRINTPAGERANGE, PrintDlgExW,
-};
 use windows::core::PCWSTR;
 
 use crate::pdf::{Api, Document, PrintJob};
-
-pub struct Choice {
-    pub dc: isize,
-    pub pages: Vec<u32>,
-}
-
-/// Shows the print dialog (blocks: call it on a thread of its own). `current` is 0-based.
-pub fn ask(owner: isize, page_count: u32, current: u32) -> Option<Choice> {
-    let _com = crate::dialog::ComScope::new();
-    let mut ranges = [PRINTPAGERANGE { nFromPage: 1, nToPage: page_count }; 16];
-    let mut pd = PRINTDLGEXW {
-        lStructSize: size_of::<PRINTDLGEXW>() as u32,
-        hwndOwner: HWND(owner as *mut c_void),
-        Flags: PD_RETURNDC | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE,
-        nPageRanges: 0,
-        nMaxPageRanges: ranges.len() as u32,
-        lpPageRanges: ranges.as_mut_ptr(),
-        nMinPage: 1,
-        nMaxPage: page_count,
-        nCopies: 1,
-        nStartPage: u32::MAX, // START_PAGE_GENERAL
-        ..Default::default()
-    };
-    let ok = unsafe { PrintDlgExW(&mut pd) }.is_ok();
-    unsafe {
-        if !pd.hDevMode.is_invalid() {
-            let _ = GlobalFree(Some(HGLOBAL(pd.hDevMode.0)));
-        }
-        if !pd.hDevNames.is_invalid() {
-            let _ = GlobalFree(Some(HGLOBAL(pd.hDevNames.0)));
-        }
-    }
-    if !ok || pd.dwResultAction != PD_RESULT_PRINT || pd.hDC.is_invalid() {
-        if !pd.hDC.is_invalid() {
-            unsafe { let _ = DeleteDC(pd.hDC); }
-        }
-        return None;
-    }
-    let pages = if pd.Flags.contains(PD_PAGENUMS) {
-        pages_from(&ranges[..pd.nPageRanges as usize], page_count)
-    } else if pd.Flags.contains(PD_CURRENTPAGE) {
-        vec![current]
-    } else {
-        (0..page_count).collect()
-    };
-    Some(Choice { dc: pd.hDC.0 as isize, pages })
-}
-
-/// 1-based inclusive ranges as 0-based page numbers, in order, within the document.
-pub fn pages_from(ranges: &[PRINTPAGERANGE], count: u32) -> Vec<u32> {
-    let mut out = vec![];
-    for r in ranges {
-        let (a, b) = (r.nFromPage.min(r.nToPage).max(1), r.nFromPage.max(r.nToPage).min(count));
-        out.extend((a..=b).map(|p| p - 1));
-    }
-    out
-}
 
 /// Where a page of `pt` points goes on paper of `paper` device pixels at `dpi`: turned a quarter
 /// when its orientation differs from the paper's, shrunk (never enlarged) to the printable area,
@@ -111,7 +49,7 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
     let (x, y, w, h, rotate) = place(pt, paper, dpi);
     // each step counts only when the printer took it: the page started, drawn, and ended
-    let ok = unsafe { StartPage(dc) } > 0 && doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate) && unsafe { EndPage(dc) } > 0;
+    let ok = unsafe { StartPage(dc) } > 0 && doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray) && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
         job.finished = true;
@@ -136,32 +74,9 @@ pub fn release(job: &mut PrintJob) {
     }
 }
 
-impl Choice {
-    /// Hands the device context on (to a print job); this choice no longer owns it.
-    pub fn take_dc(&mut self) -> isize {
-        std::mem::replace(&mut self.dc, 0)
-    }
-}
-
-impl Drop for Choice {
-    fn drop(&mut self) {
-        if self.dc != 0 {
-            unsafe { let _ = DeleteDC(HDC(self.dc as *mut c_void)); }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ranges_to_pages() {
-        let r = |a, b| PRINTPAGERANGE { nFromPage: a, nToPage: b };
-        assert_eq!(pages_from(&[r(1, 3), r(5, 5)], 10), vec![0, 1, 2, 4]);
-        assert_eq!(pages_from(&[r(9, 20)], 10), vec![8, 9]);
-        assert_eq!(pages_from(&[r(3, 2)], 10), vec![1, 2]);
-    }
 
     /// PDFium draws into a GDI device context exactly as into a printer's: here a bitmap's.
     #[test]
@@ -187,7 +102,7 @@ mod tests {
             let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
             let old = SelectObject(dc, bmp.into());
             let _ = PatBlt(dc, 0, 0, 400, 200, WHITENESS);
-            assert!(doc.render_to_dc(&api, 0, dc.0, 0, 0, 400, 200, 0));
+            assert!(doc.render_to_dc(&api, 0, dc.0, 0, 0, 400, 200, 0, false));
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts(bits as *const u8, 400 * 200 * 4);
             let at = |x: usize, y: usize| &px[(y * 400 + x) * 4..(y * 400 + x) * 4 + 3];

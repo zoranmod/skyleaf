@@ -32,14 +32,18 @@ actions!(
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
-        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync
+        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, PrintGo, PrintPrev, PrintNext, PrintFirst,
+        PrintLast
     ]
 );
+
+mod print_dialog;
+use print_dialog::PrintDialog;
 
 pub fn bind_keys(cx: &mut App) {
     // "Reader": anywhere in the window. "Doc": only while the document has the keyboard, so
     // typing in the search box (Space, arrows, Home, End) edits the text instead of scrolling.
-    let (r, d) = (Some("Reader"), Some("Doc"));
+    let (r, d, p) = (Some("Reader"), Some("Doc"), Some("PrintDialog"));
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
         KeyBinding::new("ctrl-p", Print, r),
@@ -79,6 +83,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyText, d),
         KeyBinding::new("ctrl-insert", CopyText, d),
         KeyBinding::new("ctrl-a", SelectAllText, d),
+        // the print dialog (Esc is the window's own, above; Enter in the page field is Submit)
+        KeyBinding::new("enter", PrintGo, p),
+        KeyBinding::new("pageup", PrintPrev, p),
+        KeyBinding::new("left", PrintPrev, p),
+        KeyBinding::new("pagedown", PrintNext, p),
+        KeyBinding::new("right", PrintNext, p),
+        KeyBinding::new("home", PrintFirst, p),
+        KeyBinding::new("end", PrintLast, p),
     ]);
     input::bind_keys(cx);
 }
@@ -406,6 +418,11 @@ pub struct Reader {
     page_input: Entity<TextInput>,
     pw_input: Entity<TextInput>,
     focus_pw: bool,
+    /// Skyleaf's print dialog, while it is open; its keyboard focus, and its page-range field.
+    print: Option<PrintDialog>,
+    print_focus: FocusHandle,
+    focus_print: bool,
+    range_input: Entity<TextInput>,
     /// Give the page the keyboard on the next frame (a tab was switched).
     focus_doc: bool,
     positions: Positions,
@@ -493,6 +510,12 @@ impl Reader {
             Zoom::Fixed(z) => (Fit::Free, z),
         };
         let page_input = cx.new(|cx| TextInput::new("", cx));
+        let range_input = cx.new(|cx| TextInput::new("e.g. 1-3, 5", cx));
+        cx.subscribe(&range_input, |this, input, _: &input::Changed, cx| {
+            let text = input.read(cx).content.to_string();
+            this.print_range_changed(&text, cx);
+        })
+        .detach();
         let pw_input = cx.new(|cx| {
             let mut i = TextInput::new("Password", cx);
             i.masked = true;
@@ -530,6 +553,10 @@ impl Reader {
             page_input,
             pw_input,
             focus_pw: false,
+            print: None,
+            print_focus: cx.focus_handle(),
+            focus_print: false,
+            range_input,
             focus_doc: false,
             positions: Positions::load(),
             t: TabState::new(fit, zoom, if path.is_some() { 1 } else { 0 }, opening),
@@ -595,6 +622,7 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.close_print(cx);
         let key = path.to_string_lossy().to_lowercase();
         let same = |t: &TabState| {
             t.doc
@@ -714,6 +742,7 @@ impl Reader {
 
     /// The window's shared parts follow the tab now shown.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.close_print(cx);
         self.title_dirty = true;
         self.press = None;
         self.hover = Hover::None;
@@ -1000,6 +1029,7 @@ impl Reader {
             Msg::HitRects { id, page, rects } if id == self.t.find.id => {
                 self.t.find.rects.insert(page, rects);
             }
+            Msg::Preview { req, image } => self.got_preview(req, image),
             Msg::Printed { result } => {
                 self.printing = false;
                 let text = match result {
@@ -1327,7 +1357,9 @@ impl Reader {
 
     /// Enter in a text field: go to the page typed, open with the password, or find the next hit.
     fn on_submit(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.t.page_edit {
+        if self.print.is_some() {
+            self.print_go(window, cx);
+        } else if self.t.page_edit {
             self.end_page_edit(true, window, cx);
         } else if self.t.password.is_some() {
             self.submit_password(cx);
@@ -1338,7 +1370,9 @@ impl Reader {
 
     /// Esc: closes the innermost thing open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+        if self.print.is_some() {
+            self.print_escape(cx);
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.t.page_edit {
             self.end_page_edit(false, window, cx);
@@ -1848,46 +1882,13 @@ impl Reader {
             self.show_toast("This PDF doesn't allow printing".into(), cx);
             return;
         }
-        let Some(hwnd) = backdrop::hwnd(window) else { return };
-        let owner = hwnd.0 as isize;
-        let count = doc.pages.len() as u32;
-        let current = self.current_page() as u32;
-        let name = doc.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
-        let doc_id = self.t.doc_id;
-        self.asking = true;
-        let (tx, rx) = flume::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send(print::ask(owner, count, current));
-        });
-        cx.spawn(async move |this, cx| {
-            let chosen = rx.recv_async().await.ok().flatten();
-            let _ = this.update(cx, |r, cx| {
-                r.asking = false;
-                // (a choice not used, e.g. another document opened meanwhile, deletes its DC)
-                if let Some(mut c) = chosen {
-                    if r.t.doc_id == doc_id {
-                        let n = c.pages.len();
-                        let (dc, pages) = (c.take_dc(), std::mem::take(&mut c.pages));
-                        r.worker.print(PrintJob {
-                            doc: doc_id,
-                            dc,
-                            pages,
-                            name,
-                            next: 0,
-                            printed: 0,
-                            started: false,
-                            finished: false,
-                        });
-                        r.printing = true;
-                        r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
-                    }
-                }
-            });
-        })
-        .detach();
+        let _ = window;
+        if self.print.is_some() {
+            self.close_print(cx);
+        } else {
+            self.open_print(cx);
+        }
     }
-
-    // ---- moving around ---------------------------------------------------------------------
 
     fn view_dev(&self) -> (f64, f64) {
         ((self.view.0 * self.scale).round() as f64, (self.view.1 * self.scale).round() as f64)
@@ -2116,6 +2117,9 @@ impl Reader {
 
     fn on_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+        if self.print.is_some() {
+            return;
+        }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
             if pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > TITLE_H {
@@ -2683,8 +2687,8 @@ impl Reader {
                         }))
                     .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
                         |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing && self.t.doc.as_ref().is_some_and(|d| d.can_print), false,
-                        if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
+                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing && self.t.doc.as_ref().is_some_and(|d| d.can_print), self.print.is_some(),
+                        if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
                         |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
                     .child(self.ghost("theme", t, 32.0, 28.0, true, false,
                         format!("Theme: {} (click for the next)", self.settings.theme.name()),
@@ -2937,7 +2941,7 @@ impl Render for Reader {
         if self.find_theme != Some(t.kind) {
             self.find_theme = Some(t.kind);
             let colors = [t.text, t.text3, t.accent_fg, with_alpha(t.btn, 0.32)];
-            for input in [&self.find_input, &self.page_input, &self.pw_input] {
+            for input in [&self.find_input, &self.page_input, &self.pw_input, &self.range_input] {
                 input.update(cx, |i, cx| {
                     i.colors = colors;
                     cx.notify();
@@ -2947,6 +2951,10 @@ impl Render for Reader {
         if self.focus_doc {
             self.focus_doc = false;
             window.focus(&self.focus);
+        }
+        if self.focus_print {
+            self.focus_print = false;
+            window.focus(&self.print_focus);
         }
         if self.focus_pw {
             self.focus_pw = false;
@@ -2983,7 +2991,7 @@ impl Render for Reader {
         let (pages, bar) = self.prepare(window, &mut want);
         self.evict_thumbs(window);
         // the page may have moved under a still pointer (wheel, keys, a link followed)
-        if self.drag.is_none() {
+        if self.drag.is_none() && self.print.is_none() {
             let m = window.mouse_position();
             self.hover = self.hover_at(m.x.into(), m.y.into());
         }
@@ -3108,6 +3116,7 @@ impl Render for Reader {
             .child(panes)
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
+            .children(self.print_overlay(&t, window, cx))
     }
 }
 

@@ -24,6 +24,9 @@ const ICONS: &[(&str, &str)] = &[
     icon("error", r#"<circle cx="10" cy="10" r="7.5"/><path d="M10 6v5M10 13.8v.2"/>"#),
     icon("split", r#"<rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M10 4v12"/>"#),
     icon("link", r#"<path d="M8.4 11.6l3.2-3.2"/><path d="M9.1 6.4l1.3-1.3a2.9 2.9 0 0 1 4.1 4.1l-1.3 1.3"/><path d="M10.9 13.6l-1.3 1.3a2.9 2.9 0 0 1-4.1-4.1l1.3-1.3"/>"#),
+    icon("left", r#"<path d="M12.5 5l-5 5 5 5"/>"#),
+    icon("right", r#"<path d="M7.5 5l5 5-5 5"/>"#),
+    icon("check", r#"<path d="M4.5 10.5l3.5 3.5 7.5-8"/>"#),
     icon("lock", r#"<rect x="4.5" y="8.5" width="11" height="8.5" rx="2"/><path d="M7 8.5V6.5a3 3 0 0 1 6 0v2"/>"#),
     // the Skyleaf mark: a page with a turned corner, and a small cloud on it (Skyfold's family);
     // examples/make_icon.rs draws the same shapes for the app icon
