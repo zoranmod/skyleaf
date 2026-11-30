@@ -13,7 +13,8 @@ use crate::pdf::{Api, Document, PrintJob};
 /// when its orientation differs from the paper's, shrunk (never enlarged) to the printable area,
 /// centred. Returns x, y, w, h, rotate.
 pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i32, i32, i32) {
-    let rotate = (pt.0 > pt.1) != (paper.0 > paper.1);
+    let landscape = paper.0 as f32 / dpi.0.max(1) as f32 > paper.1 as f32 / dpi.1.max(1) as f32;
+    let rotate = (pt.0 > pt.1) != landscape;
     let (w_pt, h_pt) = if rotate { (pt.1, pt.0) } else { pt };
     let actual = (dpi.0 as f32 / 72.0, dpi.1 as f32 / 72.0);
     let fit = (paper.0 as f32 / (w_pt * actual.0)).min(paper.1 as f32 / (h_pt * actual.1)).min(1.0);
@@ -24,6 +25,15 @@ pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i
 /// One step of a print job (on the PDF thread): the first starts the document, then each prints
 /// one page, the last ends the document. `Some(result)` when the job is over.
 pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
+    let r = step_page(api, doc, job);
+    if r.is_some() {
+        // (the job is over: the copy a form prints from goes)
+        doc.drop_print_copy(api);
+    }
+    r
+}
+
+fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
     let dc = HDC(job.dc as *mut c_void);
     if !job.started {
         let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
@@ -49,14 +59,11 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
     let (x, y, w, h, rotate) = place(pt, paper, dpi);
     // each step counts only when the printer took it: the page started, drawn, and ended
-    let drawn = |doc: &mut Document| {
-        if doc.has_form() {
-            form_page(api, doc, p, dc, (x, y, w, h), rotate, job.gray)
-        } else {
-            doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray)
-        }
-    };
-    let ok = unsafe { StartPage(dc) } > 0 && drawn(doc) && unsafe { EndPage(dc) } > 0;
+    // (a document with a form prints from its copy with the fields flattened in: vector output,
+    // and fields marked not to print stay off paper)
+    let ok = unsafe { StartPage(dc) } > 0
+        && doc.printable(api).render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray)
+        && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
         job.finished = true;
@@ -64,30 +71,6 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     }
     job.printed += 1;
     None
-}
-
-/// A page of a PDF with a form: its fields are drawn only by the form engine, which draws into
-/// bitmaps, so the page goes to the printer as an image (about 300 dpi at most).
-fn form_page(api: &Api, doc: &mut Document, page: u32, dc: HDC, (x, y, w, h): (i32, i32, i32, i32), rotate: i32, gray: bool) -> bool {
-    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY, StretchDIBits};
-    if w <= 0 || h <= 0 {
-        return false;
-    }
-    let k = (3600.0 / w.max(h) as f32).min(1.0);
-    let (bw, bh) = (((w as f32 * k) as i32).max(1), ((h as f32 * k) as i32).max(1));
-    let Some(bits) = doc.render_page(api, page, bw, bh, rotate, gray) else { return false };
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: bw,
-        biHeight: -bh, // top-down
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let n = unsafe { StretchDIBits(dc, x, y, w, h, 0, 0, bw, bh, Some(bits.as_ptr() as *const c_void), &info, DIB_RGB_COLORS, SRCCOPY) };
-    n > 0
 }
 
 /// Ends a print job that didn't finish (the document changed, Skyleaf closed) and deletes the

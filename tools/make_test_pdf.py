@@ -219,7 +219,10 @@ def form_pdf():
     city = add(b"<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (city) "
                b"/Opt [(Sarajevo) (Mostar) (Tuzla) (Zenica)] /V (Sarajevo) /Rect [140 504 320 524] /F 4 "
                b"/P %d 0 R %s /MK << /BC [0.5 0.5 0.5] >> >>" % (page, da))
-    fields = [name, note, agree, city]
+    # shown on screen but not printed (no Print flag): it must not reach paper
+    screen = add(b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (screen) /V (Screen only) /Rect [140 440 420 460] "
+                 b"/F 0 /P %d 0 R %s /MK << /BC [0.5 0.5 0.5] >> >>" % (page, da))
+    fields = [name, note, agree, city, screen]
     refs = b" ".join(b"%d 0 R" % f for f in fields)
     objs[page - 1] = (b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 595 842] /Contents %d 0 R "
                       b"/Resources << /Font << /F1 %d 0 R >> >> /Annots [%s] >>" % (pages_id, contents, font, refs))

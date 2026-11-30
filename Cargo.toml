@@ -20,6 +20,7 @@ features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Printing",
+  "Win32_Storage_FileSystem",
   "Win32_Storage_Xps",
   "Win32_System_DataExchange",
   "Win32_System_Com",
@@ -39,6 +40,10 @@ features = [
 [patch.crates-io]
 # GPUI 0.2.2 with one start-up fix (see vendor/gpui/SKYLEAF-PATCH.md)
 gpui = { path = "vendor/gpui" }
+
+# Skyleaf's own code for size: its time goes into PDFium (a DLL) and GPUI (built for speed below)
+[profile.release.package.skyleaf]
+opt-level = "s"
 
 [build-dependencies]
 embed-resource = "3"

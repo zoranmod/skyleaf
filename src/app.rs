@@ -299,7 +299,7 @@ struct Side {
     toc: UniformListScrollHandle,
     followed: Option<(usize, bool)>,
     thumbs: HashMap<u32, Thumb>,
-    wanted: Vec<u32>,
+    wanted: Vec<(u64, u32, i32, i32, u8)>,
     outline: Option<Arc<Vec<OutlineItem>>>,
     outline_asked: bool,
 }
@@ -393,6 +393,8 @@ struct TabState {
     rot: u8,
     /// A form field was changed since the file was opened or saved; being saved now.
     dirty: bool,
+    /// Form edits sent and not yet handled by the PDF thread.
+    inflight: u32,
     saving: bool,
     /// The form field with the keyboard: page, kind, where (fractions of the page as stored).
     form_focus: Option<(u32, u8, [f32; 4])>,
@@ -426,6 +428,7 @@ impl TabState {
         TabState {
             rot: 0,
             dirty: false,
+            inflight: 0,
             saving: false,
             form_focus: None,
             doc_id: 0,
@@ -491,9 +494,12 @@ pub struct Reader {
     print: Option<PrintDialog>,
     /// Tiles a form redrew under: drawn again (shown until then).
     stale: HashSet<TileKey>,
+    /// Tiles the PDF thread couldn't draw, and how often (asked for again once).
+    failed: HashMap<TileKey, u8>,
     /// The "Save your changes?" card; the window closes once it's answered for every tab.
     ask_save: Option<AskSave>,
     close_window_pending: bool,
+    close_later: Option<forms_ui::CloseLater>,
     pending_opens: Vec<PathBuf>,
     save_focus: FocusHandle,
     focus_save: bool,
@@ -641,8 +647,10 @@ impl Reader {
             focus_pw: false,
             print: None,
             stale: HashSet::new(),
+            failed: HashMap::new(),
             ask_save: None,
             close_window_pending: false,
+            close_later: None,
             pending_opens: vec![],
             save_focus: cx.focus_handle(),
             focus_save: false,
@@ -1064,7 +1072,7 @@ impl Reader {
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
             Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
-            Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } => Some(self.tab_of(*doc, false)),
+            Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } | Msg::FormDone { doc } => Some(self.tab_of(*doc, false)),
             Msg::Found { id, .. } | Msg::Searched { id, .. } | Msg::HitRects { id, .. } => Some(
                 if self.t.find.id == *id { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].find.id == *id) },
             ),
@@ -1215,6 +1223,13 @@ impl Reader {
             }
             Msg::FormFocus { focus, .. } => self.got_form_focus(focus, cx),
             Msg::FormCopied { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Msg::FormDone { .. } => self.form_done(cx),
+            Msg::TileFailed { key } => {
+                *self.failed.entry(key).or_default() += 1;
+                // (the PDF thread took it off its list: the next frame sends the list again)
+                self.wanted.clear();
+            }
+            Msg::PreviewFailed { req } => self.preview_failed(req),
             Msg::Saved { path, result, .. } => self.got_saved(path, result, cx),
             Msg::Printed { result } => {
                 self.printing = false;
@@ -1877,9 +1892,8 @@ impl Reader {
                 missing.push((self.t.doc_id, i as u32, dw, dh, look));
             }
         }
-        let pages: Vec<u32> = missing.iter().map(|m| m.1).collect();
-        if pages != self.t.side.wanted {
-            self.t.side.wanted = pages;
+        if missing != self.t.side.wanted {
+            self.t.side.wanted = missing.clone();
             self.worker.thumbs(missing);
         }
         rows
@@ -2222,6 +2236,14 @@ impl Reader {
         self.clicks = Some((now, pos, count));
         let hit = self.page_point(pos.0, pos.1, false);
         let layer = hit.and_then(|(p, _, _)| self.t.layers.get(&(p as u32)).cloned());
+        if let (Some((page, fx, fy)), Some((fp, 4, rect))) = (hit, self.t.form_focus) {
+            if page as u32 == fp {
+                let field = crate::select::Field { rect, kind: 4, read_only: false };
+                if self.form_press(fp, fx, fy, field, &ev.modifiers, cx) {
+                    return;
+                }
+            }
+        }
         if let (Some((page, fx, fy)), Some(layer)) = (hit, &layer) {
             if let Some(field) = layer.field_at(fx, fy) {
                 if self.form_press(page as u32, fx, fy, field, &ev.modifiers, cx) {
@@ -2502,13 +2524,9 @@ impl Reader {
         let near = l.visible(sy - ahead, sy + vhi + ahead);
         let (cx_, cy_) = (sx + vwi / 2, sy + vhi / 2);
 
-        // tiles we have, by page (to draw something while a page's sharp tiles are coming)
-        let mut by_page: HashMap<u32, Vec<TileKey>> = HashMap::new();
-        for k in self.tiles.keys() {
-            if k.doc == self.t.doc_id && k.look == look && visible.contains(&(k.page as usize)) {
-                by_page.entry(k.page).or_default().push(*k);
-            }
-        }
+        // tiles we have, by page (to draw something while a page's sharp tiles are coming): made
+        // only when one is needed, not on every frame
+        let mut by_page: Option<HashMap<u32, Vec<TileKey>>> = None;
 
         let mut pages = vec![];
         let mut want: Vec<(i64, TileReq)> = vec![];
@@ -2564,7 +2582,9 @@ impl Reader {
                         }
                         let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
                         let prio = if on_screen { dist } else { 1_000_000_000 + dist };
-                        want.push((prio, TileReq { key, x, y, w, h }));
+                        if self.failed.get(&key).is_none_or(|&n| n < 2) {
+                            want.push((prio, TileReq { key, x, y, w, h }));
+                        }
                     }
                 }
             }
@@ -2575,6 +2595,15 @@ impl Reader {
             if missing {
                 all_visible_ready = false;
                 // the nearest other size of this page, stretched into place until the sharp one comes
+                let by_page = by_page.get_or_insert_with(|| {
+                    let mut m: HashMap<u32, Vec<TileKey>> = HashMap::new();
+                    for k in self.tiles.keys() {
+                        if k.doc == self.t.doc_id && k.look == look && visible.contains(&(k.page as usize)) {
+                            m.entry(k.page).or_default().push(*k);
+                        }
+                    }
+                    m
+                });
                 if let Some(keys) = by_page.get(&(i as u32)) {
                     let best = keys
                         .iter()

@@ -233,7 +233,7 @@ impl Reader {
                     )
                     .tooltip(tip(full, t))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if path.exists() || path.to_string_lossy().starts_with("\\\\") {
+                        if path.to_string_lossy().starts_with("\\\\") || path.exists() {
                             this.open(path.clone(), cx);
                         } else {
                             this.show_toast(format!("{name} isn't there any more"), cx);

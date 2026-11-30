@@ -6,6 +6,13 @@ use super::*;
 use crate::forms::{FIELD_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, SaveError};
 use crate::pdf::{FormEvent, MouseKind};
 
+/// A close waiting for edits on their way to the PDF thread.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum CloseLater {
+    Tab(u64),
+    Window,
+}
+
 /// Closing a document with changes: which, and whether the whole window is closing.
 pub(super) struct AskSave {
     pub doc_id: u64,
@@ -22,6 +29,26 @@ fn file_name(p: &std::path::Path) -> String {
 }
 
 impl Reader {
+    /// An edit for the form engine; counted until the PDF thread says it's done (closing and
+    /// saving wait for what was typed to arrive).
+    pub(super) fn send_form(&mut self, ev: FormEvent) {
+        self.t.inflight += 1;
+        self.worker.form(self.t.doc_id, ev);
+    }
+
+    /// The PDF thread handled one edit: a close that waited for it goes on.
+    pub(super) fn form_done(&mut self, cx: &mut Context<Self>) {
+        self.t.inflight = self.t.inflight.saturating_sub(1);
+        if self.t.inflight == 0 && !self.background {
+            match self.close_later.take() {
+                Some(CloseLater::Tab(doc)) if doc == self.t.doc_id => self.request_close_tab(self.cur, cx),
+                Some(CloseLater::Window) => self.close_window_pending = true,
+                other => self.close_later = other,
+            }
+            cx.notify();
+        }
+    }
+
     fn fillable(&self) -> bool {
         self.t.doc.as_ref().is_some_and(|d| d.forms == 1)
     }
@@ -37,8 +64,12 @@ impl Reader {
             return true;
         }
         self.t.selection = None;
-        self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx, fy, kind: MouseKind::Down, mods: mods(m) });
+        self.send_form(FormEvent::Mouse { page, fx, fy, kind: MouseKind::Down, mods: mods(m) });
         self.drag = Some(Drag::Field { page });
+        // (so the first keys typed right after the click aren't lost; the engine's answer follows)
+        if self.t.form_focus.map(|f| f.2) != Some(field.rect) {
+            self.t.form_focus = Some((page, field.kind, field.rect));
+        }
         cx.notify();
         true
     }
@@ -48,10 +79,10 @@ impl Reader {
         let kind = if up { MouseKind::Up } else { MouseKind::Drag };
         match self.page_point(x, y, true) {
             Some((p, fx, fy)) if p as u32 == page => {
-                self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx, fy, kind, mods: 0 });
+                self.send_form(FormEvent::Mouse { page, fx, fy, kind, mods: 0 });
             }
             // let go past the page: the press still ends (outside the field)
-            _ if up => self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx: -1.0, fy: -1.0, kind, mods: 0 }),
+            _ if up => self.send_form(FormEvent::Mouse { page, fx: -1.0, fy: -1.0, kind, mods: 0 }),
             _ => {}
         }
     }
@@ -59,7 +90,7 @@ impl Reader {
     /// The field loses the keyboard (what was typed stays).
     pub(super) fn form_leave(&mut self, cx: &mut Context<Self>) {
         if self.t.form_focus.take().is_some() {
-            self.worker.form(self.t.doc_id, FormEvent::KillFocus);
+            self.send_form(FormEvent::KillFocus);
             cx.notify();
         }
     }
@@ -89,13 +120,13 @@ impl Reader {
         if k.modifiers.control && !matches!(vk, 0x25..=0x28 | 0x24 | 0x23 | 0x08 | 0x2E) {
             return;
         }
-        self.worker.form(self.t.doc_id, FormEvent::Key { vk, ch, mods: mods(&k.modifiers) });
+        self.send_form(FormEvent::Key { vk, ch, mods: mods(&k.modifiers) });
         cx.stop_propagation();
     }
 
     pub(super) fn form_command(&mut self, ev: FormEvent, cx: &mut Context<Self>) {
         if self.t.form_focus.is_some() {
-            self.worker.form(self.t.doc_id, ev);
+            self.send_form(ev);
             cx.notify();
         }
     }
@@ -132,6 +163,8 @@ impl Reader {
                         r.to_drop.push(th.image);
                     }
                 }
+                // (the PDF thread may have taken the earlier request already)
+                r.t.side.wanted.clear();
             });
         }
     }
@@ -163,7 +196,8 @@ impl Reader {
     /// Ctrl+S (`as_new` false: the same file) or Save as (F12).
     pub(super) fn save(&mut self, as_new: bool, _: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = &self.t.doc else { return };
-        if doc.forms != 1 || self.t.saving || (!as_new && !self.t.dirty) {
+        // (edits still on their way count: the save is queued behind them)
+        if doc.forms != 1 || self.t.saving || (!as_new && !self.t.dirty && self.t.inflight == 0) {
             return;
         }
         let path = doc.path.clone();
@@ -240,6 +274,11 @@ impl Reader {
                         "This file is read-only. Save it under another name".to_string()
                     }
                     SaveError::Locked => format!("Couldn't save: {name} is open in another app"),
+                    SaveError::Changed => {
+                        let p = self.t.doc.as_ref().map(|d| d.path.clone()).unwrap_or(path);
+                        self.ask_save_as(p, cx);
+                        format!("{name} was changed by another app. Save under another name to keep both")
+                    }
                     SaveError::Other(_) => format!("Couldn't save {name}"),
                 };
                 match &mut self.ask_save {
@@ -256,6 +295,13 @@ impl Reader {
         if self.ask_save.is_some() {
             return;
         }
+        // edits typed a moment ago may not have reached the document yet: wait for them
+        let inflight = if i == self.cur { self.t.inflight } else { self.tabs.get(i).map_or(0, |t| t.inflight) };
+        if inflight > 0 {
+            self.switch_to(i, cx);
+            self.close_later = Some(CloseLater::Tab(self.t.doc_id));
+            return;
+        }
         let dirty = if i == self.cur { self.t.dirty } else { self.tabs.get(i).is_some_and(|t| t.dirty) };
         if !dirty {
             self.close_tab(i, cx);
@@ -270,6 +316,11 @@ impl Reader {
     /// Closing the window: asks about each tab with changes first; true when it may close now.
     pub(super) fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.ask_save.is_some() {
+            return false;
+        }
+        if let Some(i) = (0..self.tabs.len()).find(|&i| if i == self.cur { self.t.inflight > 0 } else { self.tabs[i].inflight > 0 }) {
+            self.switch_to(i, cx);
+            self.close_later = Some(CloseLater::Window);
             return false;
         }
         let first = if self.t.dirty { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].dirty) };
@@ -450,7 +501,7 @@ impl gpui::EntityInputHandler for Reader {
         // (control characters come as keys: Enter, Backspace, Tab)
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if !text.is_empty() && self.t.form_focus.is_some() {
-            self.worker.form(self.t.doc_id, FormEvent::Text(text));
+            self.send_form(FormEvent::Text(text));
             cx.notify();
         }
     }

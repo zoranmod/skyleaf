@@ -79,6 +79,12 @@ pub struct Setup {
     bytes: usize,
 }
 
+/// Room for a DEVMODE of `bytes` (u64s, so it is aligned; never less than the public part, so a
+/// reference to it is always in bounds).
+fn alloc(bytes: usize) -> Vec<u64> {
+    vec![0u64; bytes.max(size_of::<DEVMODEW>()).div_ceil(8)]
+}
+
 struct Handle(PRINTER_HANDLE);
 
 impl Handle {
@@ -107,7 +113,7 @@ impl Setup {
             if size <= 0 || size > 1 << 20 {
                 return None;
             }
-            let mut mode = vec![0u64; (size as usize).div_ceil(8)];
+            let mut mode = alloc(size as usize);
             let r = DocumentPropertiesW(None, h.0, &wname, Some(mode.as_mut_ptr() as *mut DEVMODEW), None, DM_OUT_BUFFER.0);
             (r > 0).then(|| Setup { name: name.to_string(), mode, bytes: size as usize })
         }
@@ -118,7 +124,12 @@ impl Setup {
     pub fn edit(&self, owner: isize) -> Option<Setup> {
         let wname = HSTRING::from(self.name.as_str());
         let h = Handle::open(&wname)?;
-        let mut out = self.clone();
+        // (the driver may want more room now than when these settings were read: asked again)
+        let size = unsafe { DocumentPropertiesW(None, h.0, &wname, None, None, 0) };
+        if size <= 0 || size > 1 << 20 {
+            return None;
+        }
+        let mut out = Setup { name: self.name.clone(), mode: alloc(size as usize), bytes: size as usize };
         let r = unsafe {
             DocumentPropertiesW(
                 Some(HWND(owner as *mut _)),
@@ -136,7 +147,7 @@ impl Setup {
     /// understands) and colour or black and white.
     fn with(&self, color: bool) -> Setup {
         let mut s = self.clone();
-        if s.bytes >= size_of::<DEVMODEW>() - 8 {
+        if s.public_size() >= 104 {
             let dm = unsafe { &mut *(s.mode.as_mut_ptr() as *mut DEVMODEW) };
             dm.Anonymous1.Anonymous1.dmCopies = 1;
             dm.dmColor = if color { DMCOLOR_COLOR } else { DMCOLOR_MONOCHROME };
@@ -147,7 +158,7 @@ impl Setup {
 
     /// The paper's name as the driver calls it ("A4"), and whether it prints on both sides.
     pub fn form(&self) -> (String, bool) {
-        if self.bytes < size_of::<DEVMODEW>() - 8 {
+        if self.public_size() < 168 {
             return (String::new(), false);
         }
         let dm = unsafe { &*(self.mode.as_ptr() as *const DEVMODEW) };
@@ -155,6 +166,13 @@ impl Setup {
         let form = String::from_utf16_lossy(&dm.dmFormName[..end]).trim().to_string();
         let two_sided = dm.dmFields.0 & DM_DUPLEX.0 != 0 && dm.dmDuplex.0 > 1;
         (form, two_sided)
+    }
+
+    /// How much of the public DEVMODE the driver filled in (bytes): fields past it belong to the
+    /// driver's private data and are never written.
+    fn public_size(&self) -> usize {
+        let dm = unsafe { &*(self.mode.as_ptr() as *const DEVMODEW) };
+        (dm.dmSize as usize).min(self.bytes)
     }
 
     fn mode(&self) -> *const DEVMODEW {

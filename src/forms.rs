@@ -83,8 +83,10 @@ pub struct FormState {
     /// The pages the engine knows (loaded and announced to it), by index.
     pub pages: HashMap<i32, FPage>,
     timers: Vec<Timer>,
-    next_timer: i32,
 }
+
+/// Timer ids for every document (PDFium looks timers up by id across the process).
+static NEXT_TIMER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
 struct Timer {
     id: i32,
@@ -103,19 +105,15 @@ unsafe extern "C" fn cb_invalidate(this: *mut FormInfo, page: FPage, l: f64, t: 
     state(this).invalid.push((page, [l, t, r, b]));
 }
 
-unsafe extern "C" fn cb_selected_rect(this: *mut FormInfo, page: FPage, l: f64, t: f64, r: f64, b: f64) {
-    state(this).invalid.push((page, [l, t, r, b]));
-}
-
 unsafe extern "C" fn cb_set_cursor(_: *mut FormInfo, _: i32) {}
 
 unsafe extern "C" fn cb_set_timer(this: *mut FormInfo, ms: i32, call: Option<TimerCallback>) -> i32 {
     let s = state(this);
     let Some(call) = call else { return 0 };
-    s.next_timer += 1;
+    let id = NEXT_TIMER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let every = Duration::from_millis(ms.clamp(10, 60_000) as u64);
-    s.timers.push(Timer { id: s.next_timer, every, due: Instant::now() + every, call });
-    s.next_timer
+    s.timers.push(Timer { id, every, due: Instant::now() + every, call });
+    id
 }
 
 unsafe extern "C" fn cb_kill_timer(this: *mut FormInfo, id: i32) {
@@ -156,7 +154,8 @@ impl FormInfo {
             version: 1,
             release: Some(cb_release),
             invalidate: Some(cb_invalidate),
-            output_selected_rect: Some(cb_selected_rect),
+            // (left unset: PDFium then paints the selection in a field itself)
+            output_selected_rect: None,
             set_cursor: Some(cb_set_cursor),
             set_timer: Some(cb_set_timer),
             kill_timer: Some(cb_kill_timer),
@@ -232,9 +231,21 @@ unsafe extern "C" fn write_block(this: *mut Writer, data: *const c_void, size: u
 }
 
 impl Writer {
-    pub fn create(path: &std::path::Path) -> Result<Writer, SaveError> {
-        let file = std::fs::File::create(path).map_err(map_io)?;
-        Ok(Writer { version: 1, write_block, file: std::io::BufWriter::new(file), written: 0, failed: false })
+    /// A new temporary file beside `path` (created here: an existing file is never reused) and a
+    /// writer into it.
+    pub fn create(path: &std::path::Path) -> Result<(Writer, std::path::PathBuf), SaveError> {
+        let mut n = 0u32;
+        loop {
+            let tmp = temp_for(path, n);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    let w = Writer { version: 1, write_block, file: std::io::BufWriter::new(file), written: 0, failed: false };
+                    return Ok((w, tmp));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 50 => n += 1,
+                Err(e) => return Err(map_io(e)),
+            }
+        }
     }
 
     /// Everything on the disk (flushed and synced).
@@ -249,7 +260,31 @@ impl Writer {
 pub enum SaveError {
     ReadOnly,
     Locked,
+    /// The file was changed (or replaced) by another app since it was opened.
+    Changed,
     Other(String),
+}
+
+/// PDFium's FPDF_FILEWRITE into memory (a copy of the document to print from).
+#[repr(C)]
+pub struct MemWriter {
+    version: i32,
+    write_block: unsafe extern "C" fn(*mut MemWriter, *const c_void, u32) -> i32,
+    pub out: Vec<u8>,
+}
+
+unsafe extern "C" fn mem_block(this: *mut MemWriter, data: *const c_void, size: u32) -> i32 {
+    if size > 0 && !data.is_null() {
+        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+        unsafe { (*this).out.extend_from_slice(bytes) };
+    }
+    1
+}
+
+impl MemWriter {
+    pub fn new() -> MemWriter {
+        MemWriter { version: 1, write_block: mem_block, out: Vec::new() }
+    }
 }
 
 fn map_io(e: std::io::Error) -> SaveError {
@@ -260,9 +295,15 @@ fn map_io(e: std::io::Error) -> SaveError {
     }
 }
 
-/// Where a file is written before it replaces `path`.
-pub fn temp_for(path: &std::path::Path) -> std::path::PathBuf {
-    path.with_extension(format!("skyleaf-{}.tmp", std::process::id()))
+/// Where a file is written before it replaces `path` (try `n`).
+fn temp_for(path: &std::path::Path, n: u32) -> std::path::PathBuf {
+    path.with_extension(format!("skyleaf-{}-{n}.tmp", std::process::id()))
+}
+
+/// A file's size and last change, to tell whether someone else changed it.
+pub fn stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
 /// Before writing: a file marked read-only can't be saved over.
@@ -273,8 +314,18 @@ pub fn check_writable(path: &std::path::Path) -> Result<(), SaveError> {
     Ok(())
 }
 
-/// Puts the written temporary file in the place of `path` (removed if that fails).
+/// Puts the written temporary file in the place of `path` (removed if that fails). An existing
+/// file is replaced the way Windows does it for documents (its permissions, attributes and
+/// other streams are kept); a new one is simply renamed into place.
 pub fn replace(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), SaveError> {
+    use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    use windows::core::{HSTRING, PCWSTR};
+    if path.exists() {
+        let r = unsafe { ReplaceFileW(&HSTRING::from(path.as_os_str()), &HSTRING::from(tmp.as_os_str()), PCWSTR::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) };
+        if r.is_ok() {
+            return Ok(());
+        }
+    }
     std::fs::rename(tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(tmp);
         // (access denied on a file that isn't read-only: another app holds it open)
@@ -288,9 +339,12 @@ pub fn replace(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), Save
 /// Writes `bytes` to `path` whole or not at all.
 #[cfg(test)]
 pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError> {
+    use std::io::Write;
     check_writable(path)?;
-    let tmp = temp_for(path);
-    std::fs::write(&tmp, bytes).map_err(map_io)?;
+    let (w, tmp) = Writer::create(path)?;
+    let mut file = w.file;
+    file.write_all(bytes).map_err(map_io)?;
+    drop(file);
     replace(&tmp, path)
 }
 

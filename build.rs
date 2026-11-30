@@ -25,8 +25,8 @@ fn main() {
     if let Some(dir) = target_dir {
         let src = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vendor/pdfium/pdfium.dll");
         let dst = dir.join("pdfium.dll");
-        let stale = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
-            (Ok(a), Ok(b)) => a.len() != b.len() || a.modified().ok() > b.modified().ok(),
+        let stale = match (std::fs::read(&src), std::fs::read(&dst)) {
+            (Ok(a), Ok(b)) => a != b,
             (Ok(_), Err(_)) => true,
             _ => false,
         };

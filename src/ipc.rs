@@ -174,7 +174,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let units = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
             let p = PathBuf::from(OsString::from_wide(units));
             // (a full path to a file that is there; anything else is refused)
-            if !p.is_absolute() || !p.is_file() {
+            // (only the form of the path here: checking the file could hang on a network share;
+            // opening it reports a missing file)
+            if !p.is_absolute() {
                 return LRESULT(0);
             }
             Some(p)

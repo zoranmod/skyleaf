@@ -105,7 +105,10 @@ impl Settings {
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(f, self.text());
+        let tmp = f.with_extension(format!("txt.{}", std::process::id()));
+        if std::fs::write(&tmp, self.text()).is_err() || std::fs::rename(&tmp, &f).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 

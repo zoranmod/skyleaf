@@ -44,7 +44,16 @@ pub(super) enum Range {
     Beyond,
 }
 
+/// Numbers for the dialog's questions to printers, unique across every dialog opened (a late
+/// answer to a closed one can't be taken for the new one's).
+fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) struct PrintDialog {
+    /// This dialog (a print it started only goes ahead while it is the one open).
+    dialog: u64,
     pub(super) doc_id: u64,
     opened: Instant,
     printers: Printers,
@@ -63,6 +72,8 @@ pub(super) struct PrintDialog {
     asked: Option<PreviewReq>,
     preview: Option<(PreviewReq, Arc<RenderImage>)>,
     pub(super) list_open: bool,
+    /// The preview asked for that couldn't be drawn.
+    failed: Option<PreviewReq>,
     list_closed: Option<Instant>,
     /// The driver's dialog is open, or the printer is being reached to print.
     busy: bool,
@@ -172,6 +183,7 @@ impl Reader {
             chosen: 0,
             caps: CapsState::Loading,
             seq: 0,
+            dialog: next_seq(),
             mode: PagesMode::All,
             current,
             count,
@@ -183,6 +195,7 @@ impl Reader {
             asked: None,
             preview: None,
             list_open: false,
+            failed: None,
             list_closed: None,
             busy: false,
             wheel: 0.0,
@@ -242,7 +255,7 @@ impl Reader {
         };
         d.chosen = i;
         d.caps = CapsState::Loading;
-        d.seq += 1;
+        d.seq = next_seq();
         let seq = d.seq;
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
@@ -271,7 +284,7 @@ impl Reader {
             return;
         }
         d.busy = true;
-        d.seq += 1;
+        d.seq = next_seq();
         let seq = d.seq;
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
@@ -350,7 +363,7 @@ impl Reader {
         let color = d.color_on();
         let once = d.pages();
         let pages: Vec<u32> = (0..d.copies).flat_map(|_| once.iter().copied()).collect();
-        let doc_id = d.doc_id;
+        let (doc_id, dialog) = (d.doc_id, d.dialog);
         d.busy = true;
         let name = self.t.doc.as_ref().and_then(|x| x.path.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
         let (tx, rx) = flume::bounded(1);
@@ -363,7 +376,7 @@ impl Reader {
                 let n = pages.len();
                 // (a job not used deletes its device context when dropped)
                 let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color });
-                let open = r.print.as_ref().is_some_and(|d| d.doc_id == doc_id) && r.t.doc_id == doc_id;
+                let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
                         r.worker.print(job);
@@ -383,6 +396,15 @@ impl Reader {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The page couldn't be drawn: the sheet says so (and it isn't asked for again).
+    pub(super) fn preview_failed(&mut self, req: PreviewReq) {
+        if let Some(d) = &mut self.print {
+            if d.asked == Some(req) {
+                d.failed = Some(req);
+            }
+        }
     }
 
     pub(super) fn got_preview(&mut self, req: PreviewReq, image: Arc<RenderImage>) {
@@ -444,12 +466,13 @@ impl Reader {
         let Some(&page) = pages.get(d.shown) else { return Some((sheet, None)) };
         let pt = doc.pages.get(page as usize).copied()?;
         let (x, y, w, h, rotate) = print::place(pt, (paper.printable.2, paper.printable.3), paper.dpi);
-        let k = sheet.2 / paper.size.0 as f32;
+        // (each axis its own scale: a printer's x and y resolutions can differ)
+        let (kx, ky) = (sheet.2 / paper.size.0 as f32, sheet.3 / paper.size.1 as f32);
         let r = (
-            snap(sheet.0 + (paper.printable.0 + x) as f32 * k),
-            snap(sheet.1 + (paper.printable.1 + y) as f32 * k),
-            snap(w as f32 * k),
-            snap(h as f32 * k),
+            snap(sheet.0 + (paper.printable.0 + x) as f32 * kx),
+            snap(sheet.1 + (paper.printable.1 + y) as f32 * ky),
+            snap(w as f32 * kx),
+            snap(h as f32 * ky),
         );
         let (mut dw, mut dh) = ((r.2 * s).round().max(1.0), (r.3 * s).round().max(1.0));
         let long = dw.max(dh);
@@ -645,6 +668,19 @@ impl Reader {
                 }
             }))
             .child(drawing)
+            .when(d.failed.is_some() && d.failed == d.asked, |w| {
+                w.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .text_color(with_alpha(gpui::rgb(0x1a1c21).into(), 0.52))
+                        .child("Preview unavailable"),
+                )
+            })
             .child(div().absolute().left_0().right_0().bottom(px(12.0)).flex().justify_center().child(nav))
     }
 
