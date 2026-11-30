@@ -4,6 +4,7 @@
 mod app;
 mod backdrop;
 mod dialog;
+mod forms;
 mod icons;
 mod input;
 mod ipc;

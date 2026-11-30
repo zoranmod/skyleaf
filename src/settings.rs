@@ -44,11 +44,15 @@ pub struct Settings {
     pub height: f32,
     pub maximized: bool,
     pub zoom: Zoom,
+    /// Pages drawn dark.
+    pub night: bool,
+    /// Recent files in the empty window.
+    pub recent: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true }
     }
 }
 
@@ -68,6 +72,8 @@ impl Settings {
                 "height" => s.height = v.parse().unwrap_or(s.height),
                 "maximized" => s.maximized = v == "1",
                 "zoom" => s.zoom = Zoom::from_key(v),
+                "night" => s.night = v == "1",
+                "recent" => s.recent = v != "0",
                 _ => {}
             }
         }
@@ -79,12 +85,14 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\n",
             self.theme.key(),
             self.width,
             self.height,
             self.maximized as u8,
-            self.zoom.key()
+            self.zoom.key(),
+            self.night as u8,
+            self.recent as u8
         )
     }
 
@@ -116,7 +124,7 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");

@@ -185,6 +185,61 @@ def links_pdf():
     return bytes(out)
 
 
+def form_pdf():
+    """One page with a form: a name field, a multi-line note, a check box and a choice."""
+    objs = []
+
+    def add(body):
+        objs.append(body)
+        return len(objs)
+
+    def stream(data, extra=b""):
+        return b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream"
+
+    catalog = add(None)
+    pages_id = add(None)
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    page = add(None)
+    text = (b"BT /F1 20 Tf 72 760 Td (Application) Tj ET "
+            b"BT /F1 12 Tf 72 712 Td (Name) Tj ET "
+            b"BT /F1 12 Tf 72 652 Td (Note) Tj ET "
+            b"BT /F1 12 Tf 100 556 Td (I agree) Tj ET "
+            b"BT /F1 12 Tf 72 512 Td (City) Tj ET")
+    contents = add(stream(text))
+    on = add(stream(b"0 0 0 rg 3 7 m 7 3 l 13 12 l 12 13 l 7 5 l 4 8 l f", b" /BBox [0 0 18 18]"))
+    off = add(stream(b"", b" /BBox [0 0 18 18]"))
+    da = b"/DA (/Helv 12 Tf 0 g)"
+    name = add(b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [140 704 420 724] /F 4 /P %d 0 R %s "
+               b"/MK << /BC [0.5 0.5 0.5] >> >>" % (page, da))
+    note = add(b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (note) /Ff 4096 /Rect [140 600 420 664] /F 4 /P %d 0 R %s "
+               b"/MK << /BC [0.5 0.5 0.5] >> >>" % (page, da))
+    agree = add(b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /V /Off /AS /Off /Rect [72 552 90 570] /F 4 "
+                b"/P %d 0 R /MK << /BC [0.5 0.5 0.5] /CA (4) >> /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>"
+                % (page, on, off))
+    city = add(b"<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (city) "
+               b"/Opt [(Sarajevo) (Mostar) (Tuzla) (Zenica)] /V (Sarajevo) /Rect [140 504 320 524] /F 4 "
+               b"/P %d 0 R %s /MK << /BC [0.5 0.5 0.5] >> >>" % (page, da))
+    fields = [name, note, agree, city]
+    refs = b" ".join(b"%d 0 R" % f for f in fields)
+    objs[page - 1] = (b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 595 842] /Contents %d 0 R "
+                      b"/Resources << /Font << /F1 %d 0 R >> >> /Annots [%s] >>" % (pages_id, contents, font, refs))
+    helv = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objs[catalog - 1] = (b"<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [%s] /NeedAppearances true "
+                         b"/DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 12 Tf 0 g) >> >>" % (pages_id, refs, helv))
+    objs[pages_id - 1] = b"<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for o in offsets:
+        out += b"%010d 00000 n \n" % o
+    out += b"trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, catalog, xref)
+    return bytes(out)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "."
     os.makedirs(out, exist_ok=True)
@@ -195,6 +250,8 @@ def main():
     sizes = [(595.0, 842.0), (842.0, 595.0), (612.0, 792.0)]
     with open(os.path.join(out, "mixed.pdf"), "wb") as f:
         f.write(pdf([text_page(i, *sizes[i % 3], seed=5) for i in range(40)]))
+    with open(os.path.join(out, "form.pdf"), "wb") as f:
+        f.write(form_pdf())
     with open(os.path.join(out, "locked.pdf"), "wb") as f:  # password: skyleaf
         f.write(locked_pdf())
     print("ok")

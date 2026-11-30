@@ -1,0 +1,264 @@
+//! Filling in PDF forms (AcroForms) with PDFium's own form-fill engine, on the PDF thread.
+//!
+//! PDFium draws the fields (values, caret, selection, highlight) and handles the editing; Skyleaf
+//! hands it clicks and keys and redraws what it says changed. The engine calls back through the
+//! FormInfo table below: what it asks for lands in FormState, which the PDF thread reads after
+//! each event. No JavaScript (this PDFium is built without V8), no XFA.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::time::{Duration, Instant};
+
+pub type FPage = *mut c_void;
+pub type FDoc = *mut c_void;
+
+pub const FIELD_PUSHBUTTON: u8 = 1;
+pub const FIELD_CHECKBOX: u8 = 2;
+pub const FIELD_RADIO: u8 = 3;
+pub const FIELD_COMBO: u8 = 4;
+pub const FIELD_LIST: u8 = 5;
+pub const FIELD_TEXT: u8 = 6;
+
+/// Modifier flags as PDFium's form events take them.
+pub const MOD_SHIFT: i32 = 1;
+pub const MOD_CTRL: i32 = 2;
+pub const MOD_ALT: i32 = 4;
+pub const MOD_LBUTTON: i32 = 1 << 6;
+
+#[repr(C)]
+#[derive(Default)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+type TimerCallback = unsafe extern "C" fn(i32);
+
+/// PDFium's FPDF_FORMFILLINFO (version 1: the stable interface), with Skyleaf's state after it.
+#[repr(C)]
+pub struct FormInfo {
+    version: i32,
+    release: Option<unsafe extern "C" fn(*mut FormInfo)>,
+    invalidate: Option<unsafe extern "C" fn(*mut FormInfo, FPage, f64, f64, f64, f64)>,
+    output_selected_rect: Option<unsafe extern "C" fn(*mut FormInfo, FPage, f64, f64, f64, f64)>,
+    set_cursor: Option<unsafe extern "C" fn(*mut FormInfo, i32)>,
+    set_timer: Option<unsafe extern "C" fn(*mut FormInfo, i32, Option<TimerCallback>) -> i32>,
+    kill_timer: Option<unsafe extern "C" fn(*mut FormInfo, i32)>,
+    get_local_time: Option<unsafe extern "C" fn(*mut FormInfo) -> SystemTime>,
+    on_change: Option<unsafe extern "C" fn(*mut FormInfo)>,
+    get_page: Option<unsafe extern "C" fn(*mut FormInfo, FDoc, i32) -> FPage>,
+    get_current_page: Option<unsafe extern "C" fn(*mut FormInfo, FDoc) -> FPage>,
+    get_rotation: Option<unsafe extern "C" fn(*mut FormInfo, FPage) -> i32>,
+    execute_named_action: Option<unsafe extern "C" fn(*mut FormInfo, *const c_char)>,
+    set_text_field_focus: Option<unsafe extern "C" fn(*mut FormInfo, *const u16, u32, i32)>,
+    do_uri_action: Option<unsafe extern "C" fn(*mut FormInfo, *const c_char)>,
+    do_goto_action: Option<unsafe extern "C" fn(*mut FormInfo, i32, i32, *mut f32, i32)>,
+    js_platform: *mut c_void,
+    xfa_disabled: i32,
+    /// Version 2 (XFA) callbacks: never called with version 1, kept null for the layout.
+    v2: [*mut c_void; 17],
+    /// Skyleaf's side (not read by PDFium).
+    pub state: FormState,
+}
+
+/// What the engine asked for since it was last looked at.
+#[derive(Default)]
+pub struct FormState {
+    /// Rectangles to redraw, in page coordinates, by page handle.
+    pub invalid: Vec<(FPage, [f64; 4])>,
+    /// A field's value changed (the document now differs from the file).
+    pub changed: bool,
+    /// The pages the engine knows (loaded and announced to it), by index.
+    pub pages: HashMap<i32, FPage>,
+    timers: Vec<Timer>,
+    next_timer: i32,
+}
+
+struct Timer {
+    id: i32,
+    every: Duration,
+    due: Instant,
+    call: TimerCallback,
+}
+
+fn state<'a>(this: *mut FormInfo) -> &'a mut FormState {
+    unsafe { &mut (*this).state }
+}
+
+unsafe extern "C" fn cb_release(_: *mut FormInfo) {}
+
+unsafe extern "C" fn cb_invalidate(this: *mut FormInfo, page: FPage, l: f64, t: f64, r: f64, b: f64) {
+    state(this).invalid.push((page, [l, t, r, b]));
+}
+
+unsafe extern "C" fn cb_selected_rect(this: *mut FormInfo, page: FPage, l: f64, t: f64, r: f64, b: f64) {
+    state(this).invalid.push((page, [l, t, r, b]));
+}
+
+unsafe extern "C" fn cb_set_cursor(_: *mut FormInfo, _: i32) {}
+
+unsafe extern "C" fn cb_set_timer(this: *mut FormInfo, ms: i32, call: Option<TimerCallback>) -> i32 {
+    let s = state(this);
+    let Some(call) = call else { return 0 };
+    s.next_timer += 1;
+    let every = Duration::from_millis(ms.clamp(10, 60_000) as u64);
+    s.timers.push(Timer { id: s.next_timer, every, due: Instant::now() + every, call });
+    s.next_timer
+}
+
+unsafe extern "C" fn cb_kill_timer(this: *mut FormInfo, id: i32) {
+    state(this).timers.retain(|t| t.id != id);
+}
+
+unsafe extern "C" fn cb_local_time(_: *mut FormInfo) -> SystemTime {
+    // (only used by date fields' JavaScript, which this PDFium doesn't run)
+    SystemTime { year: 2000, month: 1, day: 1, ..Default::default() }
+}
+
+unsafe extern "C" fn cb_on_change(this: *mut FormInfo) {
+    state(this).changed = true;
+}
+
+unsafe extern "C" fn cb_get_page(this: *mut FormInfo, _: FDoc, index: i32) -> FPage {
+    state(this).pages.get(&index).copied().unwrap_or(std::ptr::null_mut())
+}
+
+unsafe extern "C" fn cb_current_page(this: *mut FormInfo, _: FDoc) -> FPage {
+    state(this).pages.values().next().copied().unwrap_or(std::ptr::null_mut())
+}
+
+unsafe extern "C" fn cb_rotation(_: *mut FormInfo, _: FPage) -> i32 {
+    0
+}
+
+unsafe extern "C" fn cb_named_action(_: *mut FormInfo, _: *const c_char) {}
+unsafe extern "C" fn cb_text_focus(_: *mut FormInfo, _: *const u16, _: u32, _: i32) {}
+// (push buttons that open web addresses are not followed: links on the page are, with their checks)
+unsafe extern "C" fn cb_uri(_: *mut FormInfo, _: *const c_char) {}
+unsafe extern "C" fn cb_goto(_: *mut FormInfo, _: i32, _: i32, _: *mut f32, _: i32) {}
+
+impl FormInfo {
+    /// A new table, boxed (PDFium keeps its address).
+    pub fn new() -> Box<FormInfo> {
+        Box::new(FormInfo {
+            version: 1,
+            release: Some(cb_release),
+            invalidate: Some(cb_invalidate),
+            output_selected_rect: Some(cb_selected_rect),
+            set_cursor: Some(cb_set_cursor),
+            set_timer: Some(cb_set_timer),
+            kill_timer: Some(cb_kill_timer),
+            get_local_time: Some(cb_local_time),
+            on_change: Some(cb_on_change),
+            get_page: Some(cb_get_page),
+            get_current_page: Some(cb_current_page),
+            get_rotation: Some(cb_rotation),
+            execute_named_action: Some(cb_named_action),
+            set_text_field_focus: Some(cb_text_focus),
+            do_uri_action: Some(cb_uri),
+            do_goto_action: Some(cb_goto),
+            js_platform: std::ptr::null_mut(),
+            xfa_disabled: 1,
+            v2: [std::ptr::null_mut(); 17],
+            state: FormState::default(),
+        })
+    }
+
+    /// When the next timer is due.
+    pub fn run_timers_peek(&self) -> Option<Instant> {
+        self.state.timers.iter().map(|t| t.due).min()
+    }
+
+    /// Runs the timers that are due (the caret's blink); when the next one is due.
+    pub fn run_timers(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let due: Vec<(i32, TimerCallback)> = self.state.timers.iter().filter(|t| t.due <= now).map(|t| (t.id, t.call)).collect();
+        for t in self.state.timers.iter_mut().filter(|t| t.due <= now) {
+            t.due = now + t.every;
+        }
+        for (id, call) in due {
+            // (a timer killed by an earlier callback in this round is skipped)
+            if self.state.timers.iter().any(|t| t.id == id) {
+                unsafe { call(id) };
+            }
+        }
+        self.state.timers.iter().map(|t| t.due).min()
+    }
+}
+
+/// PDFium's FPDF_FILEWRITE, gathering what it writes into memory.
+#[repr(C)]
+pub struct Writer {
+    version: i32,
+    write_block: unsafe extern "C" fn(*mut Writer, *const c_void, u32) -> i32,
+    pub out: Vec<u8>,
+}
+
+unsafe extern "C" fn write_block(this: *mut Writer, data: *const c_void, size: u32) -> i32 {
+    if size > 0 && !data.is_null() {
+        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+        unsafe { (*this).out.extend_from_slice(bytes) };
+    }
+    1
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { version: 1, write_block, out: Vec::new() }
+    }
+}
+
+/// Why a save didn't work.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveError {
+    ReadOnly,
+    Locked,
+    Other(String),
+}
+
+/// Writes `bytes` to `path` whole or not at all: a temporary file beside it, then put in its place.
+pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError> {
+    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(SaveError::ReadOnly);
+    }
+    let tmp = path.with_extension(format!("skyleaf-{}.tmp", std::process::id()));
+    let map = |e: std::io::Error| match (e.kind(), e.raw_os_error()) {
+        (std::io::ErrorKind::PermissionDenied, _) | (_, Some(5)) => SaveError::ReadOnly,
+        (_, Some(32)) | (_, Some(33)) => SaveError::Locked,
+        _ => SaveError::Other(e.to_string()),
+    };
+    std::fs::write(&tmp, bytes).map_err(map)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        map(e)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_is_laid_out_as_pdfium_expects() {
+        // version, 15 callbacks, JS platform, xfa_disabled (padded), 17 more pointers
+        let p = size_of::<*const c_void>();
+        let before_state = std::mem::offset_of!(FormInfo, state);
+        assert_eq!(std::mem::offset_of!(FormInfo, js_platform), p * 16);
+        assert_eq!(before_state, p * 16 + p + p + 17 * p);
+    }
+
+    #[test]
+    fn writes_whole_files() {
+        let path = std::env::temp_dir().join(format!("skyleaf-write-{}.pdf", std::process::id()));
+        write_file(&path, b"one").unwrap();
+        write_file(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -22,7 +22,7 @@ use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
 use crate::positions::Positions;
 use crate::select::{Caret, Layer, Selection, Target};
-use crate::pdf::{DocInfo, Msg, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
+use crate::pdf::{DocInfo, LOOK_NIGHT, Msg, NIGHT, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
 use crate::settings::{Settings, Zoom};
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
 use crate::{backdrop, dialog, icons, print, search, trace};
@@ -32,7 +32,7 @@ actions!(
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
-        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, PrintGo, PrintPrev, PrintNext, PrintFirst,
+        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, PrintGo, PrintPrev, PrintNext, PrintFirst,
         PrintLast
     ]
 );
@@ -66,6 +66,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-s", ToggleSplit, r),
         KeyBinding::new("ctrl-shift-l", ToggleSync, r),
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
+        KeyBinding::new("ctrl-r", RotateRight, r),
+        KeyBinding::new("ctrl-shift-r", RotateLeft, r),
         KeyBinding::new("pagedown", PageDown, d),
         KeyBinding::new("space", PageDown, d),
         KeyBinding::new("pageup", PageUp, d),
@@ -193,6 +195,32 @@ struct Split {
     sync_at: Option<((usize, usize, u64, u64), f64, f64)>,
 }
 
+/// A point on a page as fractions (0..1 from its top left): from the page as stored to as shown
+/// turned `q` quarters clockwise, and back.
+fn rot_point(q: u8, (x, y): (f32, f32)) -> (f32, f32) {
+    match q & 3 {
+        1 => (1.0 - y, x),
+        2 => (1.0 - x, 1.0 - y),
+        3 => (y, 1.0 - x),
+        _ => (x, y),
+    }
+}
+
+fn unrot_point(q: u8, (u, v): (f32, f32)) -> (f32, f32) {
+    match q & 3 {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
+/// A rectangle [x0, y0, x1, y1] (fractions of the page as stored) as shown turned `q` quarters.
+fn rot_rect(q: u8, r: [f32; 4]) -> [f32; 4] {
+    let (a, b) = (rot_point(q, (r[0], r[1])), rot_point(q, (r[2], r[3])));
+    [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+}
+
 /// The line between two panes (hit area; drawn as a hairline).
 const DIVIDER_W: f32 = 7.0;
 
@@ -251,6 +279,7 @@ struct Side {
 struct Thumb {
     w: i32,
     h: i32,
+    look: u8,
     image: Arc<RenderImage>,
     used: u64,
 }
@@ -297,6 +326,7 @@ struct LayoutKey {
     zoom: u32,
     scale: u32,
     view_w: i32,
+    rot: u8,
 }
 
 struct PaintTile {
@@ -331,6 +361,8 @@ struct Bar {
 /// Everything about one open document (one tab): what it is, where it is scrolled to and how
 /// big, its search, selection and side panel.
 struct TabState {
+    /// The view turned this many quarters clockwise (not saved into the file; printing ignores it).
+    rot: u8,
     /// The document shown (its id), and the one being opened.
     doc_id: u64,
     opening_id: u64,
@@ -359,6 +391,7 @@ struct TabState {
 impl TabState {
     fn new(fit: Fit, zoom: f32, opening_id: u64, opening: Option<PathBuf>) -> TabState {
         TabState {
+            rot: 0,
             doc_id: 0,
             opening_id: opening_id,
             doc: None,
@@ -570,6 +603,61 @@ impl Reader {
             panes: [(0.0, 1.0), (1.0, 0.0)],
             win: (1.0, 1.0),
         }
+    }
+
+    /// How this tab's pages are drawn now (see pdf::TileKey::look).
+    fn look(&self) -> u8 {
+        let mut look = self.t.rot & 3;
+        if self.settings.night {
+            look |= self.night_variant() << 2;
+        }
+        look
+    }
+
+    /// Night pages' colours for the theme: 1 Light, 2 Dark, 3 OLED (see pdf::NIGHT).
+    fn night_variant(&self) -> u8 {
+        match self.theme().kind {
+            theme::Kind::Light => 1,
+            theme::Kind::Dark => 2,
+            theme::Kind::Oled => 3,
+        }
+    }
+
+    /// The paper under the pages: white, or the night paper.
+    fn paper_color(&self) -> Hsla {
+        if !self.settings.night {
+            return gpui::white();
+        }
+        let (paper, _) = NIGHT[(self.night_variant() - 1) as usize];
+        gpui::Rgba { r: paper[0] as f32 / 255.0, g: paper[1] as f32 / 255.0, b: paper[2] as f32 / 255.0, a: 1.0 }.into()
+    }
+
+    /// Turns the view a quarter (clockwise `by` = 1, back -1); the place read stays in view.
+    fn rotate(&mut self, by: i8, cx: &mut Context<Self>) {
+        if self.t.doc.is_none() {
+            return;
+        }
+        self.t.rot = ((self.t.rot as i8 + by).rem_euclid(4)) as u8;
+        self.t.selection = None;
+        self.drop_thumbs();
+        cx.notify();
+    }
+
+    fn toggle_night(&mut self, cx: &mut Context<Self>) {
+        self.settings.night = !self.settings.night;
+        self.settings.zoom = self.zoom_setting();
+        self.settings.save();
+        self.drop_thumbs();
+        let text = if self.settings.night { "Night pages: on" } else { "Night pages: off" };
+        self.show_toast(text.into(), cx);
+        cx.notify();
+    }
+
+    fn drop_thumbs(&mut self) {
+        for (_, th) in self.t.side.thumbs.drain() {
+            self.to_drop.push(th.image);
+        }
+        self.t.side.wanted.clear();
     }
 
     fn theme(&self) -> Theme {
@@ -998,8 +1086,8 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
-            Msg::Thumb { doc, page, w, h, image } if doc == self.t.doc_id => {
-                if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, image, used: self.frame }) {
+            Msg::Thumb { doc, page, w, h, look, image } if doc == self.t.doc_id => {
+                if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, look, image, used: self.frame }) {
                     self.to_drop.push(old.image);
                 }
             }
@@ -1129,6 +1217,7 @@ impl Reader {
         let base = self.t.target.unwrap_or(self.t.scroll);
         let to = match self.t.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
             Some(rs) => {
+                let rs: Vec<[f32; 4]> = rs.iter().map(|r| rot_rect(self.t.rot, *r)).collect();
                 let x0 = rs.iter().map(|r| r[0]).fold(1.0f32, f32::min) as f64 * page.w as f64 + page.x as f64;
                 let x1 = rs.iter().map(|r| r[2]).fold(0.0f32, f32::max) as f64 * page.w as f64 + page.x as f64;
                 let y0 = rs.iter().map(|r| r[1]).fold(1.0f32, f32::min) as f64 * page.h as f64 + page.y as f64;
@@ -1232,10 +1321,13 @@ impl Reader {
         let p = l.pages[i];
         let fx = ((dx - p.x as f64) / p.w as f64) as f32;
         let fy = ((dy - p.y as f64) / p.h as f64) as f32;
+        let q = self.t.rot;
         if clamp {
-            return Some((i, fx.clamp(-0.01, 1.01), fy.clamp(-0.01, 1.01)));
+            let (x, y) = unrot_point(q, (fx.clamp(-0.01, 1.01), fy.clamp(-0.01, 1.01)));
+            return Some((i, x, y));
         }
-        (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0).then_some((i, fx, fy))
+        let (x, y) = unrot_point(q, (fx, fy));
+        (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0).then_some((i, x, y))
     }
 
     /// Asks for the text layers of the pages shown; forgets far-away ones.
@@ -1267,9 +1359,11 @@ impl Reader {
                 let Some((_, l)) = &self.t.layout else { return };
                 let Some(p) = l.pages.get(page as usize).copied() else { return };
                 let top = (layout::TOP * self.scale) as f64;
-                let y = match y {
-                    Some(f) => p.y as f64 + f as f64 * p.h as f64 - top,
-                    None => p.y as f64 - top,
+                // (turned a quarter, "how far down" no longer is: the page's top)
+                let y = match (y, self.t.rot) {
+                    (Some(f), 0) => p.y as f64 + f as f64 * p.h as f64 - top,
+                    (Some(f), 2) => p.y as f64 + (1.0 - f) as f64 * p.h as f64 - top,
+                    _ => p.y as f64 - top,
                 };
                 let x = self.t.target.unwrap_or(self.t.scroll).0;
                 self.scroll_to((x, y), true, cx);
@@ -1606,6 +1700,7 @@ impl Reader {
     /// The size a page is drawn at in the panel (logical pixels).
     fn thumb_size(&self, page: usize) -> (f32, f32) {
         let (w, h) = self.t.doc.as_ref().and_then(|d| d.pages.get(page).copied()).unwrap_or((612.0, 792.0));
+        let (w, h) = if self.t.rot % 2 == 1 { (h, w) } else { (w, h) };
         let k = (THUMB_BOX.0 / w).min(THUMB_BOX.1 / h);
         ((w * k).round().max(8.0), (h * k).round().max(8.0))
     }
@@ -1614,6 +1709,8 @@ impl Reader {
     fn thumb_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let current = self.current_page();
         let scale = self.scale;
+        let look = self.look();
+        let paper = self.paper_color();
         let mut missing = vec![];
         let rows: Vec<AnyElement> = range
             .clone()
@@ -1621,12 +1718,12 @@ impl Reader {
                 let (w, h) = self.thumb_size(i);
                 let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
                 let image = match self.t.side.thumbs.get_mut(&(i as u32)) {
-                    Some(th) if th.w == dw && th.h == dh => {
+                    Some(th) if th.w == dw && th.h == dh && th.look == look => {
                         th.used = self.frame;
                         Some(th.image.clone())
                     }
                     _ => {
-                        missing.push((self.t.doc_id, i as u32, dw, dh));
+                        missing.push((self.t.doc_id, i as u32, dw, dh, look));
                         None
                     }
                 };
@@ -1648,7 +1745,7 @@ impl Reader {
                             .w(px(w))
                             .h(px(h))
                             .flex_none()
-                            .bg(gpui::white())
+                            .bg(paper)
                             .rounded(px(2.0))
                             .overflow_hidden()
                             .when(here, |d| d.border_2().border_color(accent))
@@ -1672,8 +1769,8 @@ impl Reader {
         for i in range.end..(range.end + 3).min(n) {
             let (w, h) = self.thumb_size(i);
             let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-            if !self.t.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh) {
-                missing.push((self.t.doc_id, i as u32, dw, dh));
+            if !self.t.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh && th.look == look) {
+                missing.push((self.t.doc_id, i as u32, dw, dh, look));
             }
         }
         let pages: Vec<u32> = missing.iter().map(|m| m.1).collect();
@@ -2224,15 +2321,25 @@ impl Reader {
         let scale = self.scale;
         let (vw, vh) = self.view_dev();
         let current = self.t.layout.as_ref().map(|(_, l)| l.page_at((self.t.scroll.1 + vh / 2.0) as i32)).unwrap_or(0);
+        let turned = self.t.rot % 2 == 1;
+        let look = self.look();
         self.t.zoom = match self.t.fit {
-            Fit::Width => layout::fit_width(&[(doc.widest, 1.0)], vw_l),
-            Fit::Page => layout::fit_page(doc.pages[current.min(doc.pages.len() - 1)], vw_l, vh_l),
+            Fit::Width => layout::fit_width(&[(if turned { doc.tallest } else { doc.widest }, 1.0)], vw_l),
+            Fit::Page => {
+                let p = doc.pages[current.min(doc.pages.len() - 1)];
+                layout::fit_page(if turned { (p.1, p.0) } else { p }, vw_l, vh_l)
+            }
             Fit::Free => self.t.zoom,
         }
-        .min(layout::max_zoom_for(doc.tall, doc.pages.len(), scale));
-        let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32 };
+        .min(layout::max_zoom_for(if turned { doc.wide_sum } else { doc.tall }, doc.pages.len(), scale));
+        let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32, rot: self.t.rot };
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
-            let new = Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32));
+            let new = if self.t.rot % 2 == 1 {
+                let turned: Vec<(f32, f32)> = doc.pages.iter().map(|p| (p.1, p.0)).collect();
+                Rc::new(layout::layout(&turned, self.t.zoom, scale, vw as i32))
+            } else {
+                Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32))
+            };
             if let Some((old_key, old)) = &self.t.layout {
                 let anchor = self.t.anchor.take().or_else(|| {
                     if old_key.doc != key.doc || self.t.scroll.1 < 1.0 {
@@ -2275,7 +2382,7 @@ impl Reader {
         // tiles we have, by page (to draw something while a page's sharp tiles are coming)
         let mut by_page: HashMap<u32, Vec<TileKey>> = HashMap::new();
         for k in self.tiles.keys() {
-            if k.doc == self.t.doc_id && visible.contains(&(k.page as usize)) {
+            if k.doc == self.t.doc_id && k.look == look && visible.contains(&(k.page as usize)) {
                 by_page.entry(k.page).or_default().push(*k);
             }
         }
@@ -2311,6 +2418,7 @@ impl Reader {
                         page_h: p.h as u32,
                         tx: tx as u16,
                         ty: ty as u16,
+                        look,
                     };
                     if let Some(t) = self.tiles.get_mut(&key) {
                         t.used = self.frame;
@@ -2371,6 +2479,7 @@ impl Reader {
                 for (n, hit) in rects.iter().enumerate() {
                     let current = self.t.find.current == Some((i as u32, n));
                     for r in hit {
+                        let r = &rot_rect(self.t.rot, *r);
                         let pad = 1.5 * scale;
                         marks.push((
                             (p.x - sx) as f32 + r[0] * p.w as f32 - pad,
@@ -2385,6 +2494,7 @@ impl Reader {
             if let (Some(sel), Some(layer)) = (self.t.selection, self.t.layers.get(&(i as u32))) {
                 let (a, b) = sel.on_page(i as u32, layer.chars.len() as u32);
                 for r in layer.rects(a, b) {
+                    let r = rot_rect(self.t.rot, r);
                     marks.push((
                         (p.x - sx) as f32 + r[0] * p.w as f32,
                         (p.y - sy) as f32 + r[1] * p.h as f32,
@@ -2444,12 +2554,14 @@ impl Reader {
 
     fn evict(&mut self, l: Option<&Layout>, window: &mut Window) {
         let frame = self.frame;
+        let look = self.look();
         let stale: Vec<TileKey> = self
             .tiles
             .iter()
             .filter(|(k, t)| {
                 t.used != frame
                     && (!self.has_doc(k.doc)
+                        || (k.doc == self.t.doc_id && k.look != look)
                         || (k.doc == self.t.doc_id
                             && l.is_some_and(|l| {
                                 l.pages.get(k.page as usize).is_none_or(|p| p.w as u32 != k.page_w || p.h as u32 != k.page_h)
@@ -3091,6 +3203,9 @@ impl Render for Reader {
                 this.switch_to(i, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
+            .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
+            .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNight, _, cx| this.toggle_night(cx)))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
@@ -3128,6 +3243,7 @@ impl Reader {
         let page_shadow = t.page_shadow;
         let page_edge = t.page_edge;
         let scale = self.scale;
+        let paper = self.paper_color();
         let doc_view = canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
@@ -3148,7 +3264,7 @@ impl Reader {
                                 ],
                             );
                         }
-                        window.paint_quad(gpui::fill(rect, gpui::white()));
+                        window.paint_quad(gpui::fill(rect, paper));
                         for tl in p.under.iter().chain(p.tiles.iter()) {
                             let _ = window.paint_image(r(tl.x, tl.y, tl.w, tl.h), Corners::default(), tl.image.clone(), 0, false);
                         }
@@ -3338,6 +3454,34 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_points_and_rects() {
+        for q in 0..4u8 {
+            for pt in [(0.1, 0.2), (0.9, 0.05), (0.5, 0.5)] {
+                let back = unrot_point(q, rot_point(q, pt));
+                assert!((back.0 - pt.0).abs() < 1e-6 && (back.1 - pt.1).abs() < 1e-6);
+            }
+        }
+        // a quarter clockwise: the top left corner goes to the top right
+        assert_eq!(rot_point(1, (0.0, 0.0)), (1.0, 0.0));
+        assert_eq!(rot_rect(1, [0.1, 0.2, 0.3, 0.4]), [0.6, 0.1, 0.8, 0.3]);
+        assert_eq!(rot_rect(2, [0.0, 0.0, 0.5, 0.25]), [0.5, 0.75, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn night_pages_turn_lightness_over() {
+        // white paper, black ink, pure red (BGRA)
+        let mut px = vec![255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 255];
+        crate::pdf::night(&mut px, 2);
+        let (paper, ink) = NIGHT[1];
+        assert_eq!(&px[0..3], &[paper[2], paper[1], paper[0]], "white paper → the night paper (BGR)");
+        assert_eq!(&px[4..7], &[ink[2], ink[1], ink[0]], "black ink → the night ink");
+        assert!(px[10] > px[8] && px[10] > px[9], "red stays red");
+        let mut white = vec![255, 255, 255, 255];
+        crate::pdf::night(&mut white, 3);
+        assert_eq!(&white[0..3], &[0, 0, 0]);
+    }
 
     #[test]
     fn page_positions_round_trip() {

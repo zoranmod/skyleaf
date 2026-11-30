@@ -25,6 +25,24 @@ pub struct Layer {
     pub chars: Vec<char>,
     pub boxes: Vec<[f32; 4]>,
     pub links: Vec<Link>,
+    /// The form's fields on the page (a PDF with a form).
+    pub fields: Vec<Field>,
+}
+
+/// A form field on a page: where (fractions of the page as stored), what kind (forms::FIELD_*),
+/// and whether it can be changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field {
+    pub rect: [f32; 4],
+    pub kind: u8,
+    pub read_only: bool,
+}
+
+impl Layer {
+    /// The field under a point of the page (fractions of the page as stored).
+    pub fn field_at(&self, x: f32, y: f32) -> Option<Field> {
+        self.fields.iter().rev().find(|f| x >= f.rect[0] && x <= f.rect[2] && y >= f.rect[1] && y <= f.rect[3]).copied()
+    }
 }
 
 /// A position between characters: before character `pos` of `page` (`pos` = the count: after
@@ -261,7 +279,7 @@ mod tests {
             boxes.push([x, y, x + 0.05, y + 0.1]);
             x += 0.05;
         }
-        Layer { chars: text.chars().collect(), boxes, links: vec![] }
+        Layer { chars: text.chars().collect(), boxes, links: vec![], fields: vec![] }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 use windows::core::{HSTRING, PCSTR};
 
+use crate::forms::{FormInfo, SaveError, Writer};
 use crate::trace;
 
 type FDoc = *mut c_void;
@@ -101,7 +102,41 @@ pub struct Api {
     bm_title: unsafe extern "system" fn(FBookmark, *mut c_void, u32) -> u32,
     bm_dest: unsafe extern "system" fn(FDoc, FBookmark) -> FDest,
     bm_action: unsafe extern "system" fn(FBookmark) -> FAction,
+    // forms
+    form_type: unsafe extern "system" fn(FDoc) -> i32,
+    form_init: unsafe extern "system" fn(FDoc, *mut FormInfo) -> FForm,
+    form_exit: unsafe extern "system" fn(FForm),
+    form_after_load: unsafe extern "system" fn(FPage, FForm),
+    form_before_close: unsafe extern "system" fn(FPage, FForm),
+    ffl_draw: unsafe extern "system" fn(FForm, FBitmap, FPage, i32, i32, i32, i32, i32, i32),
+    form_hl_color: unsafe extern "system" fn(FForm, i32, u32),
+    form_hl_alpha: unsafe extern "system" fn(FForm, u8),
+    form_mouse_move: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
+    form_mouse_down: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
+    form_mouse_up: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
+    form_key_down: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
+    form_key_up: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
+    form_char: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
+    form_kill_focus: unsafe extern "system" fn(FForm) -> i32,
+    form_focused: unsafe extern "system" fn(FForm, *mut i32, *mut FAnnot) -> i32,
+    form_selected_text: unsafe extern "system" fn(FForm, FPage, *mut c_void, u32) -> u32,
+    form_replace: unsafe extern "system" fn(FForm, FPage, *const u16),
+    form_select_all: unsafe extern "system" fn(FForm, FPage) -> i32,
+    form_undo: unsafe extern "system" fn(FForm, FPage) -> i32,
+    form_redo: unsafe extern "system" fn(FForm, FPage) -> i32,
+    annot_field_type: unsafe extern "system" fn(FForm, FAnnot) -> i32,
+    annot_field_flags: unsafe extern "system" fn(FForm, FAnnot) -> i32,
+    annot_count: unsafe extern "system" fn(FPage) -> i32,
+    annot_get: unsafe extern "system" fn(FPage, i32) -> FAnnot,
+    annot_close: unsafe extern "system" fn(FAnnot),
+    annot_subtype: unsafe extern "system" fn(FAnnot) -> i32,
+    annot_rect: unsafe extern "system" fn(FAnnot, *mut RectF) -> i32,
+    device_to_page: unsafe extern "system" fn(FPage, i32, i32, i32, i32, i32, i32, i32, *mut f64, *mut f64) -> i32,
+    save_copy: unsafe extern "system" fn(FDoc, *mut Writer, u32) -> i32,
 }
+
+type FForm = *mut c_void;
+type FAnnot = *mut c_void;
 
 impl Api {
     /// Loads `pdfium.dll` from `dir` (a full path: never whatever DLL of that name Windows finds).
@@ -150,6 +185,36 @@ impl Api {
             text_rect: sym!("FPDFText_GetRect"),
             page_to_device: sym!("FPDF_PageToDevice"),
             text_loose_box: sym!("FPDFText_GetLooseCharBox"),
+            form_type: sym!("FPDF_GetFormType"),
+            form_init: sym!("FPDFDOC_InitFormFillEnvironment"),
+            form_exit: sym!("FPDFDOC_ExitFormFillEnvironment"),
+            form_after_load: sym!("FORM_OnAfterLoadPage"),
+            form_before_close: sym!("FORM_OnBeforeClosePage"),
+            ffl_draw: sym!("FPDF_FFLDraw"),
+            form_hl_color: sym!("FPDF_SetFormFieldHighlightColor"),
+            form_hl_alpha: sym!("FPDF_SetFormFieldHighlightAlpha"),
+            form_mouse_move: sym!("FORM_OnMouseMove"),
+            form_mouse_down: sym!("FORM_OnLButtonDown"),
+            form_mouse_up: sym!("FORM_OnLButtonUp"),
+            form_key_down: sym!("FORM_OnKeyDown"),
+            form_key_up: sym!("FORM_OnKeyUp"),
+            form_char: sym!("FORM_OnChar"),
+            form_kill_focus: sym!("FORM_ForceToKillFocus"),
+            form_focused: sym!("FORM_GetFocusedAnnot"),
+            form_selected_text: sym!("FORM_GetSelectedText"),
+            form_replace: sym!("FORM_ReplaceSelection"),
+            form_select_all: sym!("FORM_SelectAllText"),
+            form_undo: sym!("FORM_Undo"),
+            form_redo: sym!("FORM_Redo"),
+            annot_field_type: sym!("FPDFAnnot_GetFormFieldType"),
+            annot_field_flags: sym!("FPDFAnnot_GetFormFieldFlags"),
+            annot_count: sym!("FPDFPage_GetAnnotCount"),
+            annot_get: sym!("FPDFPage_GetAnnot"),
+            annot_close: sym!("FPDFPage_CloseAnnot"),
+            annot_subtype: sym!("FPDFAnnot_GetSubtype"),
+            annot_rect: sym!("FPDFAnnot_GetRect"),
+            device_to_page: sym!("FPDF_DeviceToPage"),
+            save_copy: sym!("FPDF_SaveAsCopy"),
             link_enumerate: sym!("FPDFLink_Enumerate"),
             link_rect: sym!("FPDFLink_GetAnnotRect"),
             link_dest: sym!("FPDFLink_GetDest"),
@@ -250,6 +315,11 @@ pub struct Document {
     texts: Vec<Option<Box<[char]>>>,
     pub can_print: bool,
     pub can_copy: bool,
+    /// The form engine (null without an AcroForm), and its callbacks' table (alive as long).
+    form: FForm,
+    form_info: Option<Box<FormInfo>>,
+    /// 0 no form, 1 a form Skyleaf can fill, 2 an XFA form it can't.
+    pub forms: u8,
 }
 
 const OPEN_PAGES: usize = 12;
@@ -299,7 +369,25 @@ impl Document {
             texts,
             can_print: true,
             can_copy: true,
+            form: std::ptr::null_mut(),
+            form_info: None,
+            forms: 0,
         };
+        let mut doc = doc;
+        match unsafe { (api.form_type)(raw) } {
+            1 | 3 => {
+                let mut info = FormInfo::new();
+                let form = unsafe { (api.form_init)(raw, &mut *info) };
+                if !form.is_null() {
+                    unsafe { (api.form_hl_color)(form, 0, 0x4A90FF) };
+                    doc.form = form;
+                    doc.form_info = Some(info);
+                    doc.forms = 1;
+                }
+            }
+            2 => doc.forms = 2,
+            _ => {}
+        }
         if doc.pages.is_empty() {
             doc.close(api);
             return Err(OpenError::NotPdf);
@@ -335,13 +423,27 @@ impl Document {
         if self.recent_pages.len() >= OPEN_PAGES {
             if let Some(old) = self.recent_pages.pop_front() {
                 if let Some(op) = self.open_pages.remove(&old) {
+                    self.forget_page(api, old, op);
                     unsafe { (api.close_page)(op) };
                 }
             }
         }
+        if let Some(info) = &mut self.form_info {
+            unsafe { (api.form_after_load)(p, self.form) };
+            info.state.pages.insert(index, p);
+        }
         self.open_pages.insert(index, p);
         self.recent_pages.push_back(index);
         Some(p)
+    }
+
+    /// Tells the form engine a page is about to close.
+    fn forget_page(&mut self, api: &Api, index: i32, p: FPage) {
+        if let Some(info) = &mut self.form_info {
+            if info.state.pages.remove(&index).is_some() {
+                unsafe { (api.form_before_close)(p, self.form) };
+            }
+        }
     }
 
     /// One tile of a page drawn `page_w` Ãƒâ€” `page_h` device pixels: the rectangle x, y, w, h of it,
@@ -356,8 +458,18 @@ impl Document {
                 return None;
             }
             (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
-            (api.render_bitmap)(bmp, page, -req.x, -req.y, req.key.page_w as i32, req.key.page_h as i32, 0, FPDF_ANNOT);
+            let rotate = (req.key.look & 3) as i32;
+            let (pw, ph) = (req.key.page_w as i32, req.key.page_h as i32);
+            (api.render_bitmap)(bmp, page, -req.x, -req.y, pw, ph, rotate, FPDF_ANNOT);
+            // the form's fields (their values as typed, the caret, the tint), drawn by its engine
+            if !self.form.is_null() {
+                (api.form_hl_alpha)(self.form, if req.key.look & LOOK_NIGHT != 0 { 56 } else { 32 });
+                (api.ffl_draw)(self.form, bmp, page, -req.x, -req.y, pw, ph, rotate, FPDF_ANNOT);
+            }
             (api.bitmap_destroy)(bmp);
+        }
+        if req.key.look & LOOK_NIGHT != 0 {
+            night(&mut buf, (req.key.look & LOOK_NIGHT) >> 2);
         }
         Some(buf)
     }
@@ -461,6 +573,7 @@ impl Document {
         let (w, h) = self.pages[index as usize];
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let raw = self.raw;
+        let form = self.form;
         // (lent out for the closure below, put back after)
         let sizes = std::mem::take(&mut self.pages);
         let layer = self.with_page(api, index, |p| unsafe {
@@ -529,6 +642,25 @@ impl Document {
                 if let Some(target) = target {
                     let rr = rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
                     layer.links.push(Link { rects: vec![rr], target });
+                }
+            }
+            // the form's fields: where they are, what kind, whether they can be changed
+            if !form.is_null() {
+                for i in 0..(api.annot_count)(p).clamp(0, 10_000) {
+                    let a = (api.annot_get)(p, i);
+                    if a.is_null() {
+                        continue;
+                    }
+                    let mut r = RectF::default();
+                    if (api.annot_subtype)(a) == 20 && (api.annot_rect)(a, &mut r) != 0 {
+                        let kind = (api.annot_field_type)(form, a).clamp(0, 255) as u8;
+                        let read_only = (api.annot_field_flags)(form, a) & 1 != 0;
+                        if kind > 0 && kind < 8 {
+                            let rr = rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
+                            layer.fields.push(crate::select::Field { rect: rr, kind, read_only });
+                        }
+                    }
+                    (api.annot_close)(a);
                 }
             }
             let tp = (api.text_load)(p);
@@ -653,6 +785,208 @@ impl Document {
         .unwrap_or_default()
     }
 
+    /// A page point as fractions (0..1 from the top left, the page as stored) in PDF coordinates.
+    fn page_coords(&self, api: &Api, p: FPage, index: u32, fx: f32, fy: f32) -> (f64, f64) {
+        let (w, h) = self.pages.get(index as usize).copied().unwrap_or((612.0, 792.0));
+        let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
+        let (mut x, mut y) = (0.0, 0.0);
+        unsafe { (api.device_to_page)(p, 0, 0, sx, sy, 0, (fx * sx as f32) as i32, (fy * sy as f32) as i32, &mut x, &mut y) };
+        (x, y)
+    }
+
+    /// PDF coordinates on page `index` as a rectangle of fractions of the page as stored.
+    fn page_rect(&self, api: &Api, p: FPage, index: u32, r: [f64; 4]) -> [f32; 4] {
+        let (w, h) = self.pages.get(index as usize).copied().unwrap_or((612.0, 792.0));
+        let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
+        let to = |x: f64, y: f64| {
+            let (mut dx, mut dy) = (0, 0);
+            unsafe { (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy) };
+            (dx as f32 / sx as f32, dy as f32 / sy as f32)
+        };
+        let (a, b) = (to(r[0], r[1]), to(r[2], r[3]));
+        [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+    }
+
+    /// The field that has the keyboard: its page, kind and where it is.
+    fn focused_field(&mut self, api: &Api) -> Option<(u32, u8, [f32; 4])> {
+        if self.form.is_null() {
+            return None;
+        }
+        let (mut page, mut annot) = (-1, std::ptr::null_mut());
+        if unsafe { (api.form_focused)(self.form, &mut page, &mut annot) } == 0 || annot.is_null() || page < 0 {
+            return None;
+        }
+        let kind = unsafe { (api.annot_field_type)(self.form, annot) }.clamp(0, 255) as u8;
+        let mut r = RectF::default();
+        let ok = unsafe { (api.annot_rect)(annot, &mut r) } != 0;
+        unsafe { (api.annot_close)(annot) };
+        let p = self.page(api, page)?;
+        let rect = if ok { self.page_rect(api, p, page as u32, [r.left as f64, r.top as f64, r.right as f64, r.bottom as f64]) } else { [0.0; 4] };
+        Some((page as u32, kind, rect))
+    }
+
+    /// One event for the form; what came of it.
+    pub fn form_event(&mut self, api: &Api, ev: FormEvent) -> FormOut {
+        let mut out = FormOut::default();
+        if self.form.is_null() {
+            return out;
+        }
+        let form = self.form;
+        let focused_page = |d: &mut Document| -> Option<FPage> {
+            let (mut page, mut annot) = (-1, std::ptr::null_mut());
+            if unsafe { (api.form_focused)(form, &mut page, &mut annot) } == 0 || page < 0 {
+                return None;
+            }
+            if !annot.is_null() {
+                unsafe { (api.annot_close)(annot) };
+            }
+            d.page(api, page)
+        };
+        let mut report_focus = false;
+        let ev_kind = match &ev {
+            FormEvent::Text(_) | FormEvent::Paste(_) | FormEvent::Cut | FormEvent::Undo | FormEvent::Redo => EvKind::Edit,
+            // (Backspace, Delete, Enter and Space change text; arrows and Tab only move)
+            FormEvent::Key { vk, .. } if matches!(vk, 0x08 | 0x2E | 0x0D | 0x20) => EvKind::Edit,
+            FormEvent::Mouse { kind: MouseKind::Up, .. } => EvKind::Click,
+            _ => EvKind::Other,
+        };
+        match ev {
+            FormEvent::Mouse { page, fx, fy, kind, mods } => {
+                let Some(p) = self.page(api, page as i32) else { return out };
+                let (x, y) = self.page_coords(api, p, page, fx, fy);
+                // (as a real mouse: over the field first, the button held while pressed and dragged)
+                use crate::forms::MOD_LBUTTON;
+                unsafe {
+                    match kind {
+                        MouseKind::Move => (api.form_mouse_move)(form, p, mods, x, y),
+                        MouseKind::Drag => (api.form_mouse_move)(form, p, mods | MOD_LBUTTON, x, y),
+                        MouseKind::Down => {
+                            (api.form_mouse_move)(form, p, mods, x, y);
+                            (api.form_mouse_down)(form, p, mods | MOD_LBUTTON, x, y)
+                        }
+                        MouseKind::Up => (api.form_mouse_up)(form, p, mods, x, y),
+                    }
+                };
+                report_focus = kind != MouseKind::Move;
+            }
+            FormEvent::Key { vk, ch, mods } => {
+                if let Some(p) = focused_page(self) {
+                    unsafe {
+                        (api.form_key_down)(form, p, vk, mods);
+                        if let Some(c) = ch {
+                            (api.form_char)(form, p, c as i32, mods);
+                        }
+                        (api.form_key_up)(form, p, vk, mods);
+                    }
+                }
+                report_focus = true;
+            }
+            FormEvent::Text(text) => {
+                if let Some(p) = focused_page(self) {
+                    for u in text.encode_utf16().filter(|&u| u >= 0x20) {
+                        unsafe { (api.form_char)(form, p, u as i32, 0) };
+                    }
+                }
+            }
+            FormEvent::Copy | FormEvent::Cut => {
+                if let Some(p) = focused_page(self) {
+                    let n = unsafe { (api.form_selected_text)(form, p, std::ptr::null_mut(), 0) };
+                    if n > 2 && n < 4 << 20 {
+                        let mut buf = vec![0u16; n as usize / 2];
+                        unsafe { (api.form_selected_text)(form, p, buf.as_mut_ptr() as *mut c_void, n) };
+                        while buf.last() == Some(&0) {
+                            buf.pop();
+                        }
+                        out.copied = Some(String::from_utf16_lossy(&buf));
+                    }
+                    if matches!(ev, FormEvent::Cut) && out.copied.is_some() {
+                        let empty = [0u16];
+                        unsafe { (api.form_replace)(form, p, empty.as_ptr()) };
+                    }
+                }
+            }
+            FormEvent::Paste(text) => {
+                if let Some(p) = focused_page(self) {
+                    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                    unsafe { (api.form_replace)(form, p, wide.as_ptr()) };
+                }
+            }
+            FormEvent::SelectAll => {
+                if let Some(p) = focused_page(self) {
+                    unsafe { (api.form_select_all)(form, p) };
+                }
+            }
+            FormEvent::Undo | FormEvent::Redo => {
+                if let Some(p) = focused_page(self) {
+                    unsafe {
+                        if matches!(ev, FormEvent::Undo) { (api.form_undo)(form, p) } else { (api.form_redo)(form, p) }
+                    };
+                }
+            }
+            FormEvent::KillFocus => {
+                unsafe { (api.form_kill_focus)(form) };
+                report_focus = true;
+            }
+        }
+        if report_focus {
+            out.focus = Some(self.focused_field(api));
+        }
+        self.form_collect(api, &mut out);
+        let edit = match &ev_kind {
+            EvKind::Edit => true,
+            // a click that switched a check box, a radio button or a list's choice
+            EvKind::Click => matches!(out.focus, Some(Some((_, k, _))) if (2..=5).contains(&k)),
+            EvKind::Other => false,
+        };
+        if edit && !out.dirty.is_empty() {
+            out.changed = true;
+        }
+        out
+    }
+
+    /// What the engine asked to redraw, as fractions of pages; whether a value changed.
+    fn form_collect(&mut self, api: &Api, out: &mut FormOut) {
+        let Some(info) = &mut self.form_info else { return };
+        let invalid = std::mem::take(&mut info.state.invalid);
+        out.changed |= std::mem::take(&mut info.state.changed);
+        let by_handle: HashMap<usize, i32> = info.state.pages.iter().map(|(&i, &p)| (p as usize, i)).collect();
+        for (p, r) in invalid {
+            if let Some(&i) = by_handle.get(&(p as usize)) {
+                let rect = self.page_rect(api, p, i as u32, r);
+                // (a little margin: the caret and borders reach just outside)
+                let pad = 0.004;
+                let r = [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad];
+                match out.dirty.iter_mut().find(|(q, _)| *q == i as u32) {
+                    Some((_, u)) => *u = [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])],
+                    None => out.dirty.push((i as u32, r)),
+                }
+            }
+        }
+    }
+
+    /// Runs the form's due timers (the caret's blink); when the next one is due.
+    pub fn form_timers(&mut self, api: &Api, out: &mut FormOut) -> Option<Instant> {
+        let next = self.form_info.as_mut()?.run_timers();
+        self.form_collect(api, out);
+        next
+    }
+
+    pub fn next_form_timer(&self) -> Option<Instant> {
+        self.form_info.as_ref()?.run_timers_peek()
+    }
+
+    /// The document as it is now (the form as filled), written to `path`.
+    pub fn save(&mut self, api: &Api, path: &Path) -> Result<(), SaveError> {
+        if !self.form.is_null() {
+            unsafe { (api.form_kill_focus)(self.form) };
+        }
+        let mut w = Writer::new();
+        if unsafe { (api.save_copy)(self.raw, &mut w, 1) } == 0 || w.out.is_empty() {
+            return Err(SaveError::Other("PDFium couldn't write the document".into()));
+        }
+        crate::forms::write_file(path, &w.out)
+    }
+
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
     pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
         let Some(page) = self.page(api, index as i32) else { return false };
@@ -661,9 +995,16 @@ impl Document {
     }
 
     pub fn close(mut self, api: &Api) {
-        for (_, p) in self.open_pages.drain() {
+        let pages: Vec<(i32, FPage)> = self.open_pages.drain().collect();
+        for (i, p) in pages {
+            self.forget_page(api, i, p);
             unsafe { (api.close_page)(p) };
         }
+        if !self.form.is_null() {
+            unsafe { (api.form_exit)(self.form) };
+        }
+        // (the callbacks' table outlives the engine)
+        drop(self.form_info.take());
         unsafe {
             (api.close_doc)(self.raw);
             drop(Box::from_raw(self.access));
@@ -706,6 +1047,37 @@ pub struct TileKey {
     pub page_h: u32,
     pub tx: u16,
     pub ty: u16,
+    /// How the page is drawn: quarter turns clockwise (bits 0-1) and night pages (bits 2-3: 0
+    /// off, else the theme's paper and ink, see NIGHT).
+    pub look: u8,
+}
+
+/// Night pages, the look's bits 2-3.
+pub const LOOK_NIGHT: u8 = 0b1100;
+
+/// Night paper and ink (r, g, b) for the Light, Dark and OLED themes (look night 1, 2, 3).
+pub const NIGHT: [([u8; 3], [u8; 3]); 3] = [
+    ([0x24, 0x27, 0x2e], [0xe6, 0xe8, 0xec]),
+    ([0x1a, 0x1c, 0x21], [0xd9, 0xdc, 0xe2]),
+    ([0x00, 0x00, 0x00], [0xd0, 0xd0, 0xd0]),
+];
+
+/// Night pages: the lightness turned over (white paper dark, black ink light) with hues kept
+/// (d = 255 − (max + min), each channel + d), then put between the night paper and ink. In
+/// place, BGRA; `variant` 1-3 as NIGHT.
+pub fn night(buf: &mut [u8], variant: u8) {
+    let (paper, ink) = NIGHT[(variant.clamp(1, 3) - 1) as usize];
+    // per channel, BGRA order
+    let lo = [paper[2] as i32, paper[1] as i32, paper[0] as i32];
+    let span = [ink[2] as i32 - lo[0], ink[1] as i32 - lo[1], ink[0] as i32 - lo[2]];
+    for px in buf.chunks_exact_mut(4) {
+        let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let d = 255 - r.max(g).max(b) - r.min(g).min(b);
+        for (i, c) in px[..3].iter_mut().enumerate() {
+            let v = (*c as i32 + d).clamp(0, 255);
+            *c = (lo[i] + span[i] * v / 255) as u8;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -721,9 +1093,16 @@ pub struct DocInfo {
     pub path: PathBuf,
     pub pages: Vec<(f32, f32)>,
     pub title: Option<String>,
-    /// The widest page and all pages' heights added up (points).
+    /// 0 no form, 1 a form that can be filled in here, 2 an XFA form (can't); and whether the
+    /// file allows filling it.
+    pub forms: u8,
+    pub can_fill: bool,
+    /// The widest page and all pages' heights added up (points); turned a quarter, the tallest
+    /// page and all widths.
     pub widest: f32,
     pub tall: f32,
+    pub tallest: f32,
+    pub wide_sum: f32,
     /// What the file allows (its author can forbid printing or copying text).
     pub can_print: bool,
     pub can_copy: bool,
@@ -744,12 +1123,64 @@ pub enum Msg {
     Layer { doc: u64, page: u32, layer: Arc<crate::select::Layer> },
     /// Text for the clipboard.
     Copied { doc: u64, text: String },
-    /// A page drawn small (for the side panel), `w` × `h` device pixels.
-    Thumb { doc: u64, page: u32, w: i32, h: i32, image: Arc<RenderImage> },
+    /// A page drawn small (for the side panel), `w` × `h` device pixels, as `look` says.
+    Thumb { doc: u64, page: u32, w: i32, h: i32, look: u8, image: Arc<RenderImage> },
     /// The document's outline.
     Outline { doc: u64, items: Arc<Vec<OutlineItem>> },
     /// A page as it will print (see Worker::preview).
     Preview { req: PreviewReq, image: Arc<RenderImage> },
+    /// Parts of pages the form engine changed: to be drawn again.
+    FormDirty { doc: u64, rects: Vec<(u32, [f32; 4])> },
+    /// A field's value changed: the document differs from its file.
+    FormChanged { doc: u64 },
+    /// The field that has the keyboard: page, kind, where; None when none has.
+    FormFocus { doc: u64, focus: Option<(u32, u8, [f32; 4])> },
+    /// Text copied from a field.
+    FormCopied { text: String },
+    /// A save finished.
+    Saved { doc: u64, path: PathBuf, result: Result<(), SaveError> },
+}
+
+enum EvKind {
+    Edit,
+    Click,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    Move,
+    /// Moved with the button held (selecting text in a field).
+    Drag,
+    Down,
+    Up,
+}
+
+/// Something for the form engine.
+#[derive(Clone, Debug)]
+pub enum FormEvent {
+    /// The pointer at a point of a page (fractions of the page as stored).
+    Mouse { page: u32, fx: f32, fy: f32, kind: MouseKind, mods: i32 },
+    /// A key that isn't text (Windows' virtual key), with the character it also types, if any.
+    Key { vk: i32, ch: Option<u16>, mods: i32 },
+    Text(String),
+    Copy,
+    Cut,
+    Paste(String),
+    SelectAll,
+    Undo,
+    Redo,
+    KillFocus,
+}
+
+/// What came of form events: rectangles to redraw (page, fractions of the page as stored),
+/// whether a value changed, the field that has the keyboard now (if asked), text copied.
+#[derive(Default, Debug)]
+pub struct FormOut {
+    pub dirty: Vec<(u32, [f32; 4])>,
+    pub changed: bool,
+    pub focus: Option<Option<(u32, u8, [f32; 4])>>,
+    pub copied: Option<String>,
 }
 
 /// A print preview: page `page` of `doc` drawn `w` × `h`, turned `rotate` quarters, grey or not.
@@ -824,10 +1255,12 @@ struct State {
     /// Tiles the window dropped: rendered again when asked, even if just rendered.
     forget: Vec<TileKey>,
     /// Small pages wished for by the side panel (doc, page, w, h), most important first.
-    thumbs: Vec<(u64, u32, i32, i32)>,
+    thumbs: Vec<(u64, u32, i32, i32, u8)>,
     outline: Vec<u64>,
     close: Vec<u64>,
     preview: Option<PreviewReq>,
+    forms: VecDeque<(u64, FormEvent)>,
+    saves: VecDeque<(u64, PathBuf)>,
     quit: bool,
 }
 
@@ -870,6 +1303,8 @@ impl Worker {
             s.layers.retain(|(d, _)| *d != doc);
             s.thumbs.retain(|t| t.0 != doc);
             s.outline.retain(|d| *d != doc);
+            s.forms.retain(|(d, _)| *d != doc);
+            s.saves.retain(|(d, _)| *d != doc);
             s.rects.retain(|r| r.doc != doc);
             if s.copy.as_ref().is_some_and(|c| c.doc == doc) {
                 s.copy = None;
@@ -901,7 +1336,7 @@ impl Worker {
     }
 
     /// The small pages the side panel wants now (replaces the earlier wishes).
-    pub fn thumbs(&self, list: Vec<(u64, u32, i32, i32)>) {
+    pub fn thumbs(&self, list: Vec<(u64, u32, i32, i32, u8)>) {
         self.with(|s| s.thumbs = list);
     }
 
@@ -919,6 +1354,16 @@ impl Worker {
         if !keys.is_empty() {
             self.with(|s| s.forget.extend(keys));
         }
+    }
+
+    /// Hands an event to document `doc`'s form engine.
+    pub fn form(&self, doc: u64, ev: FormEvent) {
+        self.with(|s| s.forms.push_back((doc, ev)));
+    }
+
+    /// Writes document `doc` (as filled in) to `path`.
+    pub fn save(&self, doc: u64, path: PathBuf) {
+        self.with(|s| s.saves.push_back((doc, path)));
     }
 
     /// Draws a page for the print dialog (replaces a preview not drawn yet).
@@ -958,15 +1403,35 @@ impl Drop for Worker {
 enum Task {
     Close(u64),
     Open(u64, PathBuf, Option<String>),
-    Thumb(u64, u32, i32, i32),
+    Thumb(u64, u32, i32, i32, u8),
     Outline(u64),
     Layer(u64, u32),
     Copy(CopyJob),
     Preview(PreviewReq),
+    Form(u64, FormEvent),
+    Save(u64, PathBuf),
+    Timers,
     Tile(TileReq),
     Rects(RectsJob),
     Search(SearchJob),
     Print(PrintJob),
+}
+
+/// Sends what form events came to, and lets the redrawn pages' tiles be drawn again.
+fn send_form(tx: &flume::Sender<Msg>, doc: u64, out: FormOut, recent: &mut VecDeque<(TileKey, Instant)>) {
+    if !out.dirty.is_empty() {
+        recent.retain(|(k, _)| !(k.doc == doc && out.dirty.iter().any(|(p, _)| *p == k.page)));
+        let _ = tx.send(Msg::FormDirty { doc, rects: out.dirty });
+    }
+    if out.changed {
+        let _ = tx.send(Msg::FormChanged { doc });
+    }
+    if let Some(focus) = out.focus {
+        let _ = tx.send(Msg::FormFocus { doc, focus });
+    }
+    if let Some(text) = out.copied {
+        let _ = tx.send(Msg::FormCopied { text });
+    }
 }
 
 fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
@@ -999,6 +1464,17 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some((id, p, pw)) = s.open.pop_front() {
                     break Task::Open(id, p, pw);
                 }
+                if let Some((d, ev)) = s.forms.pop_front() {
+                    break Task::Form(d, ev);
+                }
+                if let Some((d, p)) = s.saves.pop_front() {
+                    break Task::Save(d, p);
+                }
+                // the forms' timers (a field's caret blinking)
+                let next_timer = docs.values().filter_map(|d| d.next_form_timer()).min();
+                if next_timer.is_some_and(|t| t <= Instant::now()) {
+                    break Task::Timers;
+                }
                 if let Some(job) = s.copy.take() {
                     break Task::Copy(job);
                 }
@@ -1019,8 +1495,8 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     break Task::Outline(s.outline.remove(0));
                 }
                 if !s.thumbs.is_empty() {
-                    let (d, p, w, h) = s.thumbs.remove(0);
-                    break Task::Thumb(d, p, w, h);
+                    let (d, p, w, h, look) = s.thumbs.remove(0);
+                    break Task::Thumb(d, p, w, h, look);
                 }
                 if let Some(job) = s.print.take() {
                     break Task::Print(job);
@@ -1028,7 +1504,10 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some(job) = s.search.take() {
                     break Task::Search(job);
                 }
-                s = c.wait(s).unwrap();
+                s = match next_timer {
+                    Some(t) => c.wait_timeout(s, t.saturating_duration_since(Instant::now())).unwrap().0,
+                    None => c.wait(s).unwrap(),
+                };
             }
         };
         match task {
@@ -1058,9 +1537,14 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                             pages: d.pages.clone(),
                             widest: d.pages.iter().map(|p| p.0).fold(1.0, f32::max),
                             tall: d.pages.iter().map(|p| p.1).sum(),
+                            tallest: d.pages.iter().map(|p| p.1).fold(1.0, f32::max),
+                            wide_sum: d.pages.iter().map(|p| p.0).sum(),
                             title: d.title(api),
                             can_print: perms & (1 << 2) != 0,
                             can_copy: perms & (1 << 4) != 0,
+                            forms: d.forms,
+                            // (bit 6: annotations and forms; bit 9: filling in alone)
+                            can_fill: perms & ((1 << 5) | (1 << 8)) != 0,
                         };
                         d.can_print = info.can_print;
                         d.can_copy = info.can_copy;
@@ -1089,17 +1573,40 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
                 }
             }
-            Task::Thumb(d_id, page, w, h) => {
+            Task::Thumb(d_id, page, w, h, look) => {
                 let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
                 if page as usize >= d.pages.len() || w <= 0 || h <= 0 || w > 2048 || h > 2048 {
                     continue;
                 }
-                let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0 };
+                let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0, look };
                 if let Some(bytes) = d.render_tile(api, &TileReq { key, x: 0, y: 0, w, h }) {
                     let img = image::RgbaImage::from_raw(w as u32, h as u32, bytes).expect("thumb size");
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
-                    let _ = tx.send(Msg::Thumb { doc: d_id, page, w, h, image });
+                    let _ = tx.send(Msg::Thumb { doc: d_id, page, w, h, look, image });
                 }
+            }
+            Task::Form(d_id, ev) => {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
+                let out = d.form_event(api, ev);
+                send_form(&tx, d_id, out, &mut recent);
+            }
+            Task::Timers => {
+                let Ok(api) = &api else { continue };
+                for (&d_id, d) in docs.iter_mut() {
+                    let mut out = FormOut::default();
+                    d.form_timers(api, &mut out);
+                    send_form(&tx, d_id, out, &mut recent);
+                }
+            }
+            Task::Save(d_id, path) => {
+                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
+                let result = d.save(api, &path);
+                // (committing the field being typed in may have redrawn it)
+                let mut out = FormOut::default();
+                d.form_collect(api, &mut out);
+                out.focus = Some(None);
+                send_form(&tx, d_id, out, &mut recent);
+                let _ = tx.send(Msg::Saved { doc: d_id, path, result });
             }
             Task::Preview(req) => {
                 let (Ok(api), Some(d)) = (&api, docs.get_mut(&req.doc)) else { continue };
@@ -1295,7 +1802,7 @@ pub(crate) mod tests {
         let mut doc = Document::open(&api, &path, None).expect("open");
         assert_eq!(doc.pages, vec![(200.0, 100.0)]);
         // the page at 2 px per point is 400 Ãƒâ€” 200; take the tile 0..200 Ãƒâ€” 0..200 (the left half)
-        let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0 };
+        let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0, look: 0 };
         let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
         let at = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
         // the square spans x 40..140 and (from the top) y 60..160 at this size
@@ -1416,10 +1923,76 @@ mod outline_tests {
         assert_eq!(o[1].target, Some(Target::Page { page: 2, y: Some(0.0) }));
         assert!(matches!(o[2].target, Some(Target::Page { page: 2, y: Some(y) }) if (y - 0.5).abs() < 0.01));
         // a thumbnail is a whole page drawn small
-        let key = TileKey { doc: 1, page: 0, page_w: 60, page_h: 85, tx: 0, ty: 0 };
+        let key = TileKey { doc: 1, page: 0, page_w: 60, page_h: 85, tx: 0, ty: 0, look: 0 };
         let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 60, h: 85 }).unwrap();
         assert_eq!(px.len(), 60 * 85 * 4);
         let _ = &mut doc;
         doc.close(&api);
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    /// form.pdf (tools/make_test_pdf.py): Name (text) at 140..420 × 118..138 pt from the top,
+    /// Note (multi-line), "I agree" (check box), City (combo box).
+    #[test]
+    fn fills_in_and_saves_a_form() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/testpdf/form.pdf");
+        if !path.exists() {
+            return;
+        }
+        let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let mut doc = Document::open(&api, &path, None).unwrap();
+        assert_eq!(doc.forms, 1);
+        let layer = doc.layer(&api, 0);
+        let kinds: Vec<u8> = layer.fields.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, vec![crate::forms::FIELD_TEXT, crate::forms::FIELD_TEXT, crate::forms::FIELD_CHECKBOX, crate::forms::FIELD_COMBO]);
+        let name = layer.fields[0].rect;
+        assert!((name[0] - 140.0 / 595.0).abs() < 0.01 && (name[1] - 118.0 / 842.0).abs() < 0.01, "{name:?}");
+
+        // a click in Name gives it the keyboard
+        let (cx, cy) = ((name[0] + name[2]) / 2.0, (name[1] + name[3]) / 2.0);
+        for kind in [MouseKind::Down, MouseKind::Up] {
+            let out = doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind, mods: 0 });
+            if kind == MouseKind::Up {
+                let focus = out.focus.expect("focus asked").expect("a field has focus");
+                assert_eq!((focus.0, focus.1), (0, crate::forms::FIELD_TEXT));
+            }
+        }
+        let out = doc.form_event(&api, FormEvent::Text("Zoran Š".into()));
+        assert!(out.changed, "typing changes the document");
+        assert!(!out.dirty.is_empty(), "and redraws the field");
+        // Backspace, then select all and copy
+        doc.form_event(&api, FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
+        doc.form_event(&api, FormEvent::SelectAll);
+        let copied = doc.form_event(&api, FormEvent::Copy).copied;
+        assert_eq!(copied.as_deref(), Some("Zoran "));
+        // the check box
+        let agree = layer.fields[2].rect;
+        let (ax, ay) = ((agree[0] + agree[2]) / 2.0, (agree[1] + agree[3]) / 2.0);
+        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Down, mods: 0 });
+        let up = doc.form_event(&api, FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Up, mods: 0 });
+        assert!(up.changed, "checking it changes the document");
+        // drawn with its fields
+        let key = TileKey { doc: 1, page: 0, page_w: 595, page_h: 842, tx: 0, ty: 0, look: 0 };
+        assert!(doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 595, h: 842 }).is_some());
+
+        // saved, the values are in the file
+        let out_path = std::env::temp_dir().join(format!("skyleaf-form-{}.pdf", std::process::id()));
+        doc.save(&api, &out_path).unwrap();
+        doc.close(&api);
+        let saved = std::fs::read(&out_path).unwrap();
+        assert!(saved.len() > std::fs::metadata(&path).unwrap().len() as usize);
+        let mut again = Document::open(&api, &out_path, None).unwrap();
+        assert_eq!(again.forms, 1);
+        let _ = again.layer(&api, 0);
+        again.close(&api);
+        let text = String::from_utf8_lossy(&saved);
+        assert!(text.contains("Zoran") || text.contains("005A006F"), "the typed name is saved");
+        assert!(text.contains("/V /Yes") || text.contains("/V/Yes"), "the check box is saved checked");
+        let _ = std::fs::remove_file(&out_path);
     }
 }
