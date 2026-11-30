@@ -120,6 +120,7 @@ pub struct Api {
     form_kill_focus: unsafe extern "system" fn(FForm) -> i32,
     form_focused: unsafe extern "system" fn(FForm, *mut i32, *mut FAnnot) -> i32,
     form_selected_text: unsafe extern "system" fn(FForm, FPage, *mut c_void, u32) -> u32,
+    form_focused_text: unsafe extern "system" fn(FForm, FPage, *mut c_void, u32) -> u32,
     form_replace: unsafe extern "system" fn(FForm, FPage, *const u16),
     form_select_all: unsafe extern "system" fn(FForm, FPage) -> i32,
     form_undo: unsafe extern "system" fn(FForm, FPage) -> i32,
@@ -202,6 +203,7 @@ impl Api {
             form_kill_focus: sym!("FORM_ForceToKillFocus"),
             form_focused: sym!("FORM_GetFocusedAnnot"),
             form_selected_text: sym!("FORM_GetSelectedText"),
+            form_focused_text: sym!("FORM_GetFocusedText"),
             form_replace: sym!("FORM_ReplaceSelection"),
             form_select_all: sym!("FORM_SelectAllText"),
             form_undo: sym!("FORM_Undo"),
@@ -858,6 +860,30 @@ impl Document {
             }
             d.page(api, page)
         };
+        // what the text field being typed in holds before the edit (to tell a real change from a
+        // key that changed nothing, such as Backspace in an empty field)
+        let text_now = |d: &mut Document| -> Option<String> {
+            let (mut page, mut annot) = (-1, std::ptr::null_mut());
+            if unsafe { (api.form_focused)(form, &mut page, &mut annot) } == 0 || page < 0 || annot.is_null() {
+                return None;
+            }
+            let kind = unsafe { (api.annot_field_type)(form, annot) };
+            unsafe { (api.annot_close)(annot) };
+            if kind != crate::forms::FIELD_TEXT as i32 {
+                return None;
+            }
+            let p = d.page(api, page)?;
+            let n = unsafe { (api.form_focused_text)(form, p, std::ptr::null_mut(), 0) };
+            if n < 2 || n > 4 << 20 {
+                return Some(String::new());
+            }
+            let mut buf = vec![0u16; n as usize / 2];
+            unsafe { (api.form_focused_text)(form, p, buf.as_mut_ptr() as *mut c_void, n) };
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            Some(String::from_utf16_lossy(&buf))
+        };
         let mut report_focus = false;
         let ev_kind = match &ev {
             FormEvent::Text(_) | FormEvent::Paste(_) | FormEvent::Cut | FormEvent::Undo | FormEvent::Redo => EvKind::Edit,
@@ -867,6 +893,7 @@ impl Document {
             FormEvent::Mouse { kind: MouseKind::Up, .. } => EvKind::Click,
             _ => EvKind::Other,
         };
+        let before = if matches!(ev_kind, EvKind::Edit) { text_now(self) } else { None };
         match ev {
             FormEvent::Mouse { page, fx, fy, kind, mods } => {
                 let Some(p) = self.page(api, page as i32) else { return out };
@@ -900,8 +927,14 @@ impl Document {
             }
             FormEvent::Text(text) => {
                 if let Some(p) = focused_page(self) {
-                    for u in text.encode_utf16().filter(|&u| u >= 0x20) {
-                        unsafe { (api.form_char)(form, p, u as i32, 0) };
+                    if text.chars().any(|c| c as u32 > 0xFFFF) {
+                        // (one character a key at a time would arrive as two halves)
+                        let wide: Vec<u16> = text.chars().filter(|c| !c.is_control()).collect::<String>().encode_utf16().chain(Some(0)).collect();
+                        unsafe { (api.form_replace)(form, p, wide.as_ptr()) };
+                    } else {
+                        for u in text.encode_utf16().filter(|&u| u >= 0x20) {
+                            unsafe { (api.form_char)(form, p, u as i32, 0) };
+                        }
                     }
                 }
             }
@@ -952,7 +985,8 @@ impl Document {
         }
         self.form_collect(api, &mut out);
         let edit = match &ev_kind {
-            EvKind::Edit => true,
+            // a text field: changed only if its text did
+            EvKind::Edit => before.is_none() || before != text_now(self),
             // a click that switched a check box, a radio button or a list's choice
             EvKind::Click => matches!(out.focus, Some(Some((_, k, _))) if (2..=5).contains(&k)),
             // choosing in a combo or list box with the keys
@@ -2004,6 +2038,22 @@ mod form_tests {
         let out = doc.form_event(&api, FormEvent::Text("Zoran Š".into()));
         assert!(out.changed, "typing changes the document");
         assert!(!out.dirty.is_empty(), "and redraws the field");
+        // Backspace in an empty field changes nothing (Note is empty)
+        let note = layer.fields[1].rect;
+        let (nx, ny) = ((note[0] + note[2]) / 2.0, (note[1] + note[3]) / 2.0);
+        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Down, mods: 0 });
+        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Up, mods: 0 });
+        let out = doc.form_event(&api, FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
+        assert!(!out.changed, "Backspace in an empty field is no change");
+        // an emoji goes in whole
+        let out = doc.form_event(&api, FormEvent::Text("a😀b".into()));
+        assert!(out.changed);
+        doc.form_event(&api, FormEvent::SelectAll);
+        assert_eq!(doc.form_event(&api, FormEvent::Copy).copied.as_deref(), Some("a😀b"));
+        // back to Name
+        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Down, mods: 0 });
+        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Up, mods: 0 });
+        doc.form_event(&api, FormEvent::Key { vk: 0x23, ch: None, mods: 0 });
         // Backspace, then select all and copy
         doc.form_event(&api, FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
         doc.form_event(&api, FormEvent::SelectAll);
