@@ -12,10 +12,16 @@ use std::time::{Duration, Instant};
 pub type FPage = *mut c_void;
 pub type FDoc = *mut c_void;
 
+// (all the kinds, as PDFium numbers them; not every one is named in the code)
+#[allow(dead_code)]
 pub const FIELD_PUSHBUTTON: u8 = 1;
+#[allow(dead_code)]
 pub const FIELD_CHECKBOX: u8 = 2;
+#[allow(dead_code)]
 pub const FIELD_RADIO: u8 = 3;
+#[allow(dead_code)]
 pub const FIELD_COMBO: u8 = 4;
+#[allow(dead_code)]
 pub const FIELD_LIST: u8 = 5;
 pub const FIELD_TEXT: u8 = 6;
 

@@ -379,7 +379,8 @@ impl Document {
                 let mut info = FormInfo::new();
                 let form = unsafe { (api.form_init)(raw, &mut *info) };
                 if !form.is_null() {
-                    unsafe { (api.form_hl_color)(form, 0, 0x4A90FF) };
+                    // (#4a90ff, written as Windows colours are: 0x00BBGGRR)
+                    unsafe { (api.form_hl_color)(form, 0, 0x00FF904A) };
                     doc.form = form;
                     doc.form_info = Some(info);
                     doc.forms = 1;

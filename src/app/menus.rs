@@ -1,0 +1,284 @@
+//! The More (⋯) menu in the title bar — rotate, night pages, recent files, save — and the
+//! recent files listed in the empty window.
+
+use super::*;
+
+/// A file on the recent list: its path as on disk, the key it is remembered by, its page.
+#[derive(Clone, Debug)]
+pub(super) struct RecentFile {
+    pub path: PathBuf,
+    pub key: String,
+    pub page: u32,
+}
+
+/// The menus' items: a check slot, the label, the keys.
+fn item(id: &'static str, label: &'static str, keys: &'static str, checked: Option<bool>, enabled: bool, t: &Theme) -> Stateful<Div> {
+    let (hover, pressed, text, text3, accent) = (t.hover, t.pressed, t.text, t.text3, t.accent_fg);
+    div()
+        .id(id)
+        .h(px(32.0))
+        .pl(px(8.0))
+        .pr(px(12.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(4.0))
+        .text_size(px(13.0))
+        .text_color(if enabled { text } else { with_alpha(text, 0.35) })
+        .when(enabled, move |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+        .child(div().w(px(16.0)).flex_none().when(checked == Some(true), |d| d.child(icon("check", 14.0, accent))))
+        .child(div().flex_1().child(label))
+        .child(div().text_size(px(12.0)).text_color(if enabled { text3 } else { with_alpha(text, 0.25) }).child(keys))
+}
+
+fn separator(t: &Theme) -> Div {
+    div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2)
+}
+
+impl Reader {
+    pub(super) fn more_menu(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_doc = self.t.doc.is_some();
+        let forms = self.t.doc.as_ref().is_some_and(|d| d.forms == 1);
+        let (ww, _) = self.win;
+        let left = (ww - 189.0 - 248.0).max(4.0);
+        let close = |this: &mut Reader| this.more = false;
+        div()
+            .id("more-menu")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(TITLE_H + 2.0))
+            .w(px(248.0))
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .rounded(px(8.0))
+            .bg(t.pill)
+            .border_1()
+            .border_color(t.stroke2)
+            .shadow(vec![
+                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+            ])
+            .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                close(this);
+                this.more_closed = Some(Instant::now());
+                cx.notify();
+            }))
+            .child(item("mm-rot-r", "Rotate right", "Ctrl+R", None, has_doc, t).when(has_doc, |d| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    close(this);
+                    this.rotate(1, cx);
+                }))
+            }))
+            .child(item("mm-rot-l", "Rotate left", "Ctrl+Shift+R", None, has_doc, t).when(has_doc, |d| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    close(this);
+                    this.rotate(-1, cx);
+                }))
+            }))
+            .child(separator(t))
+            .child(item("mm-night", "Night pages", "Ctrl+I", Some(self.settings.night), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_night(cx);
+            })))
+            .child(item("mm-recent", "Show recent files", "", Some(self.settings.recent), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.settings.recent = !this.settings.recent;
+                this.settings.zoom = this.zoom_setting();
+                this.settings.save();
+                this.recent_dirty = true;
+                let text = if this.settings.recent { "Recent files: on" } else { "Recent files: off" };
+                this.show_toast(text.into(), cx);
+            })))
+            .when(forms, |m| {
+                let dirty = self.t.dirty;
+                m.child(separator(t))
+                    .child(item("mm-save", "Save", "Ctrl+S", None, dirty, t).when(dirty, |d| {
+                        d.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                            close(this);
+                            this.save(false, w, cx);
+                        }))
+                    }))
+                    .child(item("mm-save-as", "Save as…", "F12", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                        close(this);
+                        this.save(true, w, cx);
+                    })))
+            })
+            .child(separator(t))
+            .child(div().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
+    }
+
+    /// Reads the recent list again (which files still exist, their names as on disk), off the UI
+    /// thread.
+    pub(super) fn load_recent(&mut self, cx: &mut Context<Self>) {
+        if self.recent_loading {
+            return;
+        }
+        self.recent_dirty = false;
+        self.recent_loading = true;
+        let list = self.positions.recent();
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            for (key, page) in list.into_iter().take(24) {
+                if out.len() >= 8 {
+                    break;
+                }
+                let path = if key.starts_with("\\\\") {
+                    Some(PathBuf::from(&key)) // (a network path: not checked, it could take long)
+                } else {
+                    std::fs::canonicalize(&key).ok().map(|p| {
+                        let s = p.to_string_lossy();
+                        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+                    })
+                };
+                if let Some(path) = path {
+                    out.push(RecentFile { path, key, page });
+                }
+            }
+            let _ = tx.send(out);
+        });
+        cx.spawn(async move |this, cx| {
+            let list = rx.recv_async().await.unwrap_or_default();
+            let _ = this.update(cx, |r, cx| {
+                r.recent = list;
+                r.recent_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn forget_recent(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.positions.unlist(key);
+        self.positions.save();
+        self.recent.retain(|r| r.key != key);
+        self.recent_dirty = true;
+        cx.notify();
+    }
+
+    /// The recent files under the empty window's welcome (none when turned off).
+    pub(super) fn recent_list(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.settings.recent || self.recent.is_empty() {
+            return None;
+        }
+        let (ww, wh) = self.win;
+        let n = self.recent.len().min(8).min(((wh - 338.0) / 32.0).floor().max(0.0) as usize);
+        if n == 0 {
+            return None;
+        }
+        let (hover, pressed, text3, text) = (t.hover, t.pressed, t.text3, t.text);
+        let link = |id: &'static str, label: &'static str, tooltip: &'static str| {
+            div()
+                .id(id)
+                .text_size(px(12.0))
+                .text_color(text3)
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.text_color(text).underline())
+                .active(|s| s.opacity(0.75))
+                .child(label)
+                .tooltip(tip(tooltip, t))
+        };
+        let rows: Vec<AnyElement> = self
+            .recent
+            .iter()
+            .take(n)
+            .enumerate()
+            .map(|(i, f)| {
+                let name = f.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let folder = match f.path.parent() {
+                    Some(p) if p.parent().is_none() => p.to_string_lossy().into_owned(),
+                    Some(p) => p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                    None => String::new(),
+                };
+                let meta = if f.page > 0 { format!("{folder} · p. {}", f.page + 1) } else { folder };
+                let group: SharedString = format!("recent{i}").into();
+                let (path, key, key2) = (f.path.clone(), f.key.clone(), f.key.clone());
+                let full = f.path.to_string_lossy().into_owned();
+                div()
+                    .id(("recent", i))
+                    .group(group.clone())
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+                    .child(icon("mark", 14.0, t.text3))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(t.text).child(name.clone()))
+                    .child(div().flex_none().max_w(px(160.0)).truncate().text_size(px(12.0)).text_color(t.text3).child(meta))
+                    .child(
+                        div()
+                            .id(("recent-x", i))
+                            .size(px(20.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
+                            .invisible()
+                            .group_hover(group, |s| s.visible())
+                            .hover(move |s| s.bg(hover))
+                            .child(icon("close", 12.0, t.text2))
+                            .tooltip(tip("Remove from the list", t))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_recent(&key, cx);
+                            })),
+                    )
+                    .tooltip(tip(full, t))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if path.exists() || path.to_string_lossy().starts_with("\\\\") {
+                            this.open(path.clone(), cx);
+                        } else {
+                            this.show_toast(format!("{name} isn't there any more"), cx);
+                            this.forget_recent(&key2, cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id("recent-list")
+                .occlude()
+                .mt(px(28.0))
+                .w(px((ww - 32.0).min(380.0)))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .mb(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child("Recent"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(12.0))
+                                .child(link("recent-clear", "Clear", "Forget this list").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.positions.clear_recent();
+                                    this.positions.save();
+                                    this.recent.clear();
+                                    this.show_toast("Recent files cleared".into(), cx);
+                                })))
+                                .child(link("recent-hide", "Hide", "Don't show recent files").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.settings.recent = false;
+                                    this.settings.zoom = this.zoom_setting();
+                                    this.settings.save();
+                                    this.show_toast("Recent files hidden. Turn them back on in More (⋯)".into(), cx);
+                                }))),
+                        ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+}

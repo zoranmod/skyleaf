@@ -22,7 +22,7 @@ use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
 use crate::positions::Positions;
 use crate::select::{Caret, Layer, Selection, Target};
-use crate::pdf::{DocInfo, LOOK_NIGHT, Msg, NIGHT, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
+use crate::pdf::{DocInfo, Msg, NIGHT, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
 use crate::settings::{Settings, Zoom};
 use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
 use crate::{backdrop, dialog, icons, print, search, trace};
@@ -32,18 +32,25 @@ actions!(
     [
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
-        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, PrintGo, PrintPrev, PrintNext, PrintFirst,
+        GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
+        FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, AskSaveYes, AskSaveNo, PrintGo, PrintPrev, PrintNext, PrintFirst,
         PrintLast
     ]
 );
 
+mod forms_ui;
+mod menus;
 mod print_dialog;
+use forms_ui::AskSave;
+use menus::RecentFile;
 use print_dialog::PrintDialog;
 
 pub fn bind_keys(cx: &mut App) {
     // "Reader": anywhere in the window. "Doc": only while the document has the keyboard, so
     // typing in the search box (Space, arrows, Home, End) edits the text instead of scrolling.
     let (r, d, p) = (Some("Reader"), Some("Doc"), Some("PrintDialog"));
+    // "Form": instead of "Doc" while a form field has the keyboard; "SaveCard": the save question
+    let (f, sc) = (Some("Form"), Some("SaveCard"));
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
         KeyBinding::new("ctrl-p", Print, r),
@@ -67,6 +74,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-l", ToggleSync, r),
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
         KeyBinding::new("ctrl-r", RotateRight, r),
+        KeyBinding::new("ctrl-i", ToggleNight, r),
+        KeyBinding::new("ctrl-s", Save, r),
+        KeyBinding::new("f12", SaveAs, r),
+        KeyBinding::new("ctrl-c", FormCopy, f),
+        KeyBinding::new("ctrl-insert", FormCopy, f),
+        KeyBinding::new("ctrl-x", FormCut, f),
+        KeyBinding::new("shift-delete", FormCut, f),
+        KeyBinding::new("ctrl-v", FormPaste, f),
+        KeyBinding::new("shift-insert", FormPaste, f),
+        KeyBinding::new("ctrl-a", FormSelectAll, f),
+        KeyBinding::new("ctrl-z", FormUndo, f),
+        KeyBinding::new("ctrl-y", FormRedo, f),
+        KeyBinding::new("ctrl-shift-z", FormRedo, f),
+        KeyBinding::new("enter", AskSaveYes, sc),
+        KeyBinding::new("n", AskSaveNo, sc),
         KeyBinding::new("ctrl-shift-r", RotateLeft, r),
         KeyBinding::new("pagedown", PageDown, d),
         KeyBinding::new("space", PageDown, d),
@@ -179,6 +201,8 @@ enum Drag {
     Select,
     /// Moving the line between two documents side by side.
     Divider,
+    /// Pressed in a form field (selecting its text, or about to click it).
+    Field { page: u32 },
 }
 
 /// Two tabs side by side: the live one (keyboard, side panel) and `other`.
@@ -253,6 +277,8 @@ enum Hover {
     None,
     Text,
     Link(Option<String>),
+    /// A form field (its kind; 0: read-only).
+    Field(u8),
 }
 
 /// The side panel: small pages (and the outline, if the PDF has one) that slide in from the left
@@ -363,6 +389,11 @@ struct Bar {
 struct TabState {
     /// The view turned this many quarters clockwise (not saved into the file; printing ignores it).
     rot: u8,
+    /// A form field was changed since the file was opened or saved; being saved now.
+    dirty: bool,
+    saving: bool,
+    /// The form field with the keyboard: page, kind, where (fractions of the page as stored).
+    form_focus: Option<(u32, u8, [f32; 4])>,
     /// The document shown (its id), and the one being opened.
     doc_id: u64,
     opening_id: u64,
@@ -392,6 +423,9 @@ impl TabState {
     fn new(fit: Fit, zoom: f32, opening_id: u64, opening: Option<PathBuf>) -> TabState {
         TabState {
             rot: 0,
+            dirty: false,
+            saving: false,
+            form_focus: None,
             doc_id: 0,
             opening_id: opening_id,
             doc: None,
@@ -453,6 +487,24 @@ pub struct Reader {
     focus_pw: bool,
     /// Skyleaf's print dialog, while it is open; its keyboard focus, and its page-range field.
     print: Option<PrintDialog>,
+    /// Tiles a form redrew under: drawn again (shown until then).
+    stale: HashSet<TileKey>,
+    /// The "Save your changes?" card; the window closes once it's answered for every tab.
+    ask_save: Option<AskSave>,
+    close_window_pending: bool,
+    save_focus: FocusHandle,
+    focus_save: bool,
+    /// Files that already said "This PDF has fields you can fill in" (once each).
+    fill_toasted: HashSet<String>,
+    /// The More menu, and when a click outside closed it (so the button doesn't reopen it).
+    more: bool,
+    more_closed: Option<Instant>,
+    /// The recent files in the empty window.
+    recent: Vec<RecentFile>,
+    recent_dirty: bool,
+    recent_loading: bool,
+    /// The window (owner of Windows' dialogs).
+    hwnd: isize,
     print_focus: FocusHandle,
     focus_print: bool,
     range_input: Entity<TextInput>,
@@ -519,11 +571,9 @@ impl Reader {
         })
         .detach();
         let this = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            if let Some(this) = this.upgrade() {
-                this.update(cx, |r, _| r.save_window(window));
-            }
-            true
+        window.on_window_should_close(cx, move |window, cx| match this.upgrade() {
+            Some(this) => this.update(cx, |r, cx| r.request_close_window(window, cx)),
+            None => true,
         });
 
         let find_input = cx.new(|cx| TextInput::new("Find in document", cx));
@@ -587,6 +637,18 @@ impl Reader {
             pw_input,
             focus_pw: false,
             print: None,
+            stale: HashSet::new(),
+            ask_save: None,
+            close_window_pending: false,
+            save_focus: cx.focus_handle(),
+            focus_save: false,
+            fill_toasted: HashSet::new(),
+            more: false,
+            more_closed: None,
+            recent: vec![],
+            recent_dirty: true,
+            recent_loading: false,
+            hwnd: 0,
             print_focus: cx.focus_handle(),
             focus_print: false,
             range_input,
@@ -703,7 +765,7 @@ impl Reader {
         let (Some(doc), Some((_, l))) = (&self.t.doc, &self.t.layout) else { return };
         let (vw, _) = self.view_dev();
         if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (layout::TOP * self.scale) as f64) {
-            self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32);
+            self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32, self.t.rot);
         }
     }
 
@@ -831,6 +893,8 @@ impl Reader {
     /// The window's shared parts follow the tab now shown.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
         self.close_print(cx);
+        self.more = false;
+        self.recent_dirty = true;
         self.title_dirty = true;
         self.press = None;
         self.hover = Hover::None;
@@ -990,6 +1054,7 @@ impl Reader {
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
             Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
+            Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } => Some(self.tab_of(*doc, false)),
             Msg::Found { id, .. } | Msg::Searched { id, .. } | Msg::HitRects { id, .. } => Some(
                 if self.t.find.id == *id { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].find.id == *id) },
             ),
@@ -1038,6 +1103,20 @@ impl Reader {
                 self.t.password = None;
                 if let Some(d) = &self.t.doc {
                     self.t.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
+                    self.t.rot = self.positions.rot(&d.path);
+                    let key = d.path.to_string_lossy().to_lowercase();
+                    let text = match (d.forms, d.can_fill) {
+                        (1, true) => Some("This PDF has fields you can fill in"),
+                        (2, _) => Some("This kind of form (XFA) can't be filled in here"),
+                        _ => None,
+                    };
+                    if let Some(text) = text.filter(|_| !self.background && self.fill_toasted.insert(key)) {
+                        self.show_toast(text.into(), cx);
+                    }
+                }
+                self.t.dirty = false;
+                self.t.form_focus = None;
+                if false {
                 }
                 self.restart_search(cx);
                 for (_, th) in self.t.side.thumbs.drain() {
@@ -1079,6 +1158,7 @@ impl Reader {
                 if self.tiles.is_empty() {
                     trace::mark("first tile");
                 }
+                self.stale.remove(&key);
                 if let Some(old) = self.tiles.insert(key, Tile { image, bytes, used: self.frame }) {
                     self.tile_bytes -= old.bytes;
                     self.to_drop.push(old.image);
@@ -1118,6 +1198,16 @@ impl Reader {
                 self.t.find.rects.insert(page, rects);
             }
             Msg::Preview { req, image } => self.got_preview(req, image),
+            Msg::FormDirty { doc, rects } => self.got_form_dirty(doc, rects),
+            Msg::FormChanged { .. } => {
+                if !self.t.dirty {
+                    self.t.dirty = true;
+                    self.title_dirty = true;
+                }
+            }
+            Msg::FormFocus { focus, .. } => self.got_form_focus(focus, cx),
+            Msg::FormCopied { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Msg::Saved { path, result, .. } => self.got_saved(path, result, cx),
             Msg::Printed { result } => {
                 self.printing = false;
                 let text = match result {
@@ -1464,8 +1554,15 @@ impl Reader {
 
     /// Esc: closes the innermost thing open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.print.is_some() {
+        if self.ask_save.is_some() {
+            self.ask_save_answer(2, window, cx);
+        } else if self.print.is_some() {
             self.print_escape(cx);
+        } else if self.more {
+            self.more = false;
+            cx.notify();
+        } else if self.t.form_focus.is_some() {
+            self.form_leave(cx);
         } else if self.menu.take().is_some() {
             cx.notify();
         } else if self.t.page_edit {
@@ -1499,7 +1596,7 @@ impl Reader {
                 .child(div().text_size(px(12.0)).text_color(text3).child(keys))
         };
         let (vw, vh) = (self.win.0, self.win.1 + TITLE_H);
-        let (w, h) = (220.0, 4.0 * 32.0 + 8.0 + 9.0 + 9.0 + 24.0);
+        let (w, h) = (220.0, 6.0 * 32.0 + 8.0 + 9.0 + 9.0);
         let x = at.0.min(vw - w - 8.0).max(4.0);
         let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(TITLE_H) } else { at.1 };
         div()
@@ -1545,15 +1642,14 @@ impl Reader {
                 this.start_page_edit(w, cx);
             })))
             .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .font_family(NUM_FONT)
-                    .text_size(px(11.0))
-                    .text_color(t.text3)
-                    .child(version_label()),
-            )
+            .child(item("m-rot-r", "Rotate right", "Ctrl+R", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.menu = None;
+                this.rotate(1, cx);
+            })))
+            .child(item("m-rot-l", "Rotate left", "Ctrl+Shift+R", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.menu = None;
+                this.rotate(-1, cx);
+            })))
     }
 
     fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1971,6 +2067,7 @@ impl Reader {
     }
 
     fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_leave(cx);
         let Some(doc) = &self.t.doc else { return };
         if self.printing || self.asking {
             return;
@@ -2117,6 +2214,14 @@ impl Reader {
         self.clicks = Some((now, pos, count));
         let hit = self.page_point(pos.0, pos.1, false);
         let layer = hit.and_then(|(p, _, _)| self.t.layers.get(&(p as u32)).cloned());
+        if let (Some((page, fx, fy)), Some(layer)) = (hit, &layer) {
+            if let Some(field) = layer.field_at(fx, fy) {
+                if self.form_press(page as u32, fx, fy, field, &ev.modifiers, cx) {
+                    return;
+                }
+            }
+        }
+        self.form_leave(cx);
         if let (Some((page, fx, fy)), Some(layer)) = (hit, layer) {
             let page = page as u32;
             if let Some(link) = layer.link_at(fx, fy).filter(|_| count == 1 && !ev.modifiers.shift) {
@@ -2153,6 +2258,12 @@ impl Reader {
 
     fn on_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+        if let Some(Drag::Field { page }) = self.drag {
+            self.form_pointer(page, pos.0, pos.1, true);
+            self.drag = None;
+            cx.notify();
+            return;
+        }
         if let Some((target, at)) = self.press.take() {
             if (pos.0 - at.0).abs() < 4.0 && (pos.1 - at.1).abs() < 4.0 {
                 self.drag = None;
@@ -2181,7 +2292,10 @@ impl Reader {
         if inside && self.t.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.t.password.is_none() {
             if let Some((p, fx, fy)) = self.page_point(x, y, false) {
                 if let Some(layer) = self.t.layers.get(&(p as u32)) {
-                    if let Some(link) = layer.link_at(fx, fy) {
+                    let fillable = self.t.doc.as_ref().is_some_and(|d| d.forms == 1 && d.can_fill);
+                    if let Some(field) = layer.field_at(fx, fy).filter(|_| fillable) {
+                        hover = Hover::Field(if field.read_only { 0 } else { field.kind });
+                    } else if let Some(link) = layer.link_at(fx, fy) {
                         hover = Hover::Link(match &link.target {
                             Target::Uri(u) => Some(u.clone()),
                             Target::Page { page, .. } => Some(format!("Page {}", page + 1)),
@@ -2236,6 +2350,7 @@ impl Reader {
             }
         }
         match drag {
+            Drag::Field { page } => self.form_pointer(page, pos.0, pos.1, false),
             Drag::Divider => {
                 let w = (self.win.0 - DIVIDER_W).max(1.0);
                 if let Some(s) = &mut self.split {
@@ -2431,6 +2546,10 @@ impl Reader {
                                 image: t.image.clone(),
                             });
                         }
+                        if self.stale.contains(&key) {
+                            let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
+                            want.push((if on_screen { dist } else { 1_000_000_000 + dist }, TileReq { key, x, y, w, h }));
+                        }
                     } else {
                         if on_screen {
                             missing = true;
@@ -2589,6 +2708,7 @@ impl Reader {
     }
 
     fn remove_tile(&mut self, k: &TileKey, window: &mut Window) {
+        self.stale.remove(k);
         if let Some(t) = self.tiles.remove(k) {
             self.tile_bytes -= t.bytes;
             let _ = window.drop_image(t.image);
@@ -2802,6 +2922,13 @@ impl Reader {
                     .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing && self.t.doc.as_ref().is_some_and(|d| d.can_print), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
                         |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
+                    .child(self.ghost("more", t, 32.0, 28.0, true, self.more, "More".into(),
+                        |c| icon("more", 16.0, c).into_any_element(), cx, |this, _, cx| {
+                            let just_closed = this.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
+                            this.more = !this.more && !just_closed;
+                            this.menu = None;
+                            cx.notify();
+                        }))
                     .child(self.ghost("theme", t, 32.0, 28.0, true, false,
                         format!("Theme: {} (click for the next)", self.settings.theme.name()),
                         |c| icon("theme", 16.0, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx))),
@@ -2854,7 +2981,15 @@ impl Reader {
                 })
                 .when(beside, move |d| d.bg(with_alpha(chosen, chosen.a * 0.45)))
                 .when(!active, move |d| d.hover(move |s| s.bg(hover)))
-                .child(icon("mark", 14.0, if active { accent } else { with_alpha(text2, 0.6) }))
+                .when(!state.dirty, |d| d.child(icon("mark", 14.0, if active { accent } else { with_alpha(text2, 0.6) })))
+                // a document with unsaved changes: a dot instead of the leaf
+                .when(state.dirty, |d| {
+                    d.child(
+                        div().size(px(14.0)).flex_none().flex().items_center().justify_center().child(
+                            div().size(px(7.0)).rounded_full().bg(if active { accent } else { with_alpha(text2, 0.6) }),
+                        ),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -2879,12 +3014,12 @@ impl Reader {
                         .child(icon("close", 12.0, text2))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            this.close_tab(i, cx);
+                            this.request_close_tab(i, cx);
                         })),
                 )
                 .tooltip(tip(name, t))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.switch_to(i, cx)))
-                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_tab(i, cx)))
+                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.request_close_tab(i, cx)))
         };
         let tabs: Vec<_> = (0..n).map(|i| tab(i, cx)).collect();
         div()
@@ -2984,6 +3119,7 @@ impl Reader {
             .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("A small, fast PDF reader."))
             .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a PDF", t, cx)))
             .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
+            .children(self.recent_list(t, cx))
             .child(
                 div()
                     .absolute()
@@ -3041,9 +3177,10 @@ impl Render for Reader {
             let title = match &self.t.doc {
                 Some(d) => {
                     let name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let star = if self.t.dirty { "*" } else { "" };
                     match &d.title {
-                        Some(doc_title) if !doc_title.is_empty() => format!("{name} – {doc_title} – Skyleaf"),
-                        _ => format!("{name} – Skyleaf"),
+                        Some(doc_title) if !doc_title.is_empty() => format!("{star}{name} – {doc_title} – Skyleaf"),
+                        _ => format!("{star}{name} – Skyleaf"),
                     }
                 }
                 None => "Skyleaf".into(),
@@ -3063,6 +3200,20 @@ impl Render for Reader {
         if self.focus_doc {
             self.focus_doc = false;
             window.focus(&self.focus);
+        }
+        self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
+        if self.focus_save {
+            self.focus_save = false;
+            window.focus(&self.save_focus);
+        }
+        if self.close_window_pending && self.ask_save.is_none() {
+            self.close_window_pending = false;
+            if self.request_close_window(window, cx) {
+                window.remove_window();
+            }
+        }
+        if self.t.doc.is_none() && self.settings.recent && self.recent_dirty {
+            self.load_recent(cx);
         }
         if self.focus_print {
             self.focus_print = false;
@@ -3182,16 +3333,27 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, w, _| { this.save_window(w); w.remove_window() }))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if this.tabs.len() > 1 {
-                    let i = this.cur;
-                    this.close_tab(i, cx);
-                } else {
-                    this.save_window(w);
+            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
+                if this.request_close_window(w, cx) {
                     w.remove_window();
                 }
             }))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if this.tabs.len() > 1 {
+                    let i = this.cur;
+                    this.request_close_tab(i, cx);
+                } else if this.request_close_window(w, cx) {
+                    w.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Save, w, cx| this.save(false, w, cx)))
+            .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save(true, w, cx)))
+            .on_action(cx.listener(|this, _: &FormCopy, _, cx| this.form_command(crate::pdf::FormEvent::Copy, cx)))
+            .on_action(cx.listener(|this, _: &FormCut, _, cx| this.form_command(crate::pdf::FormEvent::Cut, cx)))
+            .on_action(cx.listener(|this, _: &FormPaste, _, cx| this.form_paste(cx)))
+            .on_action(cx.listener(|this, _: &FormSelectAll, _, cx| this.form_command(crate::pdf::FormEvent::SelectAll, cx)))
+            .on_action(cx.listener(|this, _: &FormUndo, _, cx| this.form_command(crate::pdf::FormEvent::Undo, cx)))
+            .on_action(cx.listener(|this, _: &FormRedo, _, cx| this.form_command(crate::pdf::FormEvent::Redo, cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 let n = this.tabs.len();
                 let i = (this.cur + 1) % n;
@@ -3232,6 +3394,8 @@ impl Render for Reader {
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
             .children(self.print_overlay(&t, window, cx))
+            .when(self.more, |d| d.child(self.more_menu(&t, cx)))
+            .children(self.ask_save_overlay(&t, cx))
     }
 }
 
@@ -3241,12 +3405,18 @@ impl Reader {
     /// the other pane makes it the live one first.
     fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
-        let page_edge = t.page_edge;
+        // (night pages on a dark theme: an edge, so a dark page doesn't melt into the window)
+        let page_edge = if self.settings.night && t.kind != theme::Kind::Light { t.stroke2 } else { t.page_edge };
         let scale = self.scale;
         let paper = self.paper_color();
+        // text typed into a form field comes through an input handler, as for any text box
+        let input = (live && self.t.form_focus.is_some()).then(|| (self.focus.clone(), cx.entity()));
         let doc_view = canvas(
             |_, _, _| (),
-            move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+            move |bounds: Bounds<Pixels>, (), window: &mut Window, app: &mut App| {
+                if let Some((focus, entity)) = &input {
+                    window.handle_input(focus, gpui::ElementInputHandler::new(bounds, entity.clone()), app);
+                }
                 let o = bounds.origin;
                 let r = |x: f32, y: f32, w: f32, h: f32| {
                     Bounds::new(point(o.x + px(x / scale), o.y + px(y / scale)), size(px(w / scale), px(h / scale)))
@@ -3302,7 +3472,11 @@ impl Reader {
             .overflow_hidden()
             // (focus lives here, not on the root: a focusable root would claim every click, title
             // bar included, and Windows could no longer move or maximize)
-            .when(live, |d| d.track_focus(&self.focus).key_context("Doc"))
+            .when(live, |d| {
+                d.track_focus(&self.focus)
+                    .key_context(if self.t.form_focus.is_some() { "Form" } else { "Doc" })
+                    .on_key_down(cx.listener(Self::on_form_key))
+            })
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| this.focus_pane(side, cx)))
             .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, w, cx| {
@@ -3314,6 +3488,9 @@ impl Reader {
             .when(live && !dragging_pan, |d| match (&self.drag, &self.hover) {
                 (Some(Drag::Select), _) | (None, Hover::Text) => d.cursor(CursorStyle::IBeam),
                 (None, Hover::Link(_)) => d.cursor(CursorStyle::PointingHand),
+                (None, Hover::Field(k)) if forms_ui::is_text(*k) => d.cursor(CursorStyle::IBeam),
+                (None, Hover::Field(k)) if *k != 0 => d.cursor(CursorStyle::PointingHand),
+                (Some(Drag::Field { .. }), _) => d.cursor(CursorStyle::IBeam),
                 _ => d,
             })
             .child(doc_view)
