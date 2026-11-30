@@ -112,3 +112,6 @@ Start-up measurements: `.\tools\bench.ps1 -Pdf file.pdf -Exe target\release\skyl
 
 Skyleaf: Apache-2.0. GPUI: Apache-2.0. PDFium and its parts: BSD-3-Clause / Apache-2.0 and
 others, see `vendor/pdfium/LICENSE` and `vendor/pdfium/licenses/`.
+The Rust crates built into skyleaf.exe are all permissive (MIT, Apache-2.0, BSD, Zlib and
+similar); `python tools/third_party.py <out.txt>` gathers their notices, which the release zip
+carries as `licenses/rust-crates.txt`.
