@@ -177,46 +177,70 @@ impl FormInfo {
     }
 
     /// When the next timer is due.
-    pub fn run_timers_peek(&self) -> Option<Instant> {
-        self.state.timers.iter().map(|t| t.due).min()
+    ///
+    /// Safety: `this` is a live table (no Rust reference to it is held across PDFium calls:
+    /// PDFium writes to it from its callbacks).
+    pub unsafe fn next_timer(this: *mut FormInfo) -> Option<Instant> {
+        unsafe { (*this).state.timers.iter().map(|t| t.due).min() }
     }
 
     /// Runs the timers that are due (the caret's blink); when the next one is due.
-    pub fn run_timers(&mut self) -> Option<Instant> {
+    ///
+    /// Safety: as `next_timer`.
+    pub unsafe fn run_timers(this: *mut FormInfo) -> Option<Instant> {
         let now = Instant::now();
-        let due: Vec<(i32, TimerCallback)> = self.state.timers.iter().filter(|t| t.due <= now).map(|t| (t.id, t.call)).collect();
-        for t in self.state.timers.iter_mut().filter(|t| t.due <= now) {
-            t.due = now + t.every;
-        }
+        let due: Vec<(i32, TimerCallback)> = unsafe {
+            let s = &mut (*this).state;
+            let due = s.timers.iter().filter(|t| t.due <= now).map(|t| (t.id, t.call)).collect();
+            for t in s.timers.iter_mut().filter(|t| t.due <= now) {
+                t.due = now + t.every;
+            }
+            due
+        };
         for (id, call) in due {
             // (a timer killed by an earlier callback in this round is skipped)
-            if self.state.timers.iter().any(|t| t.id == id) {
+            if unsafe { (*this).state.timers.iter().any(|t| t.id == id) } {
                 unsafe { call(id) };
             }
         }
-        self.state.timers.iter().map(|t| t.due).min()
+        unsafe { Self::next_timer(this) }
     }
 }
 
-/// PDFium's FPDF_FILEWRITE, gathering what it writes into memory.
+/// PDFium's FPDF_FILEWRITE, writing straight into a file (a large PDF is never held in memory).
 #[repr(C)]
 pub struct Writer {
     version: i32,
     write_block: unsafe extern "C" fn(*mut Writer, *const c_void, u32) -> i32,
-    pub out: Vec<u8>,
+    file: std::io::BufWriter<std::fs::File>,
+    pub written: u64,
+    pub failed: bool,
 }
 
 unsafe extern "C" fn write_block(this: *mut Writer, data: *const c_void, size: u32) -> i32 {
+    use std::io::Write;
+    let w = unsafe { &mut *this };
     if size > 0 && !data.is_null() {
         let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
-        unsafe { (*this).out.extend_from_slice(bytes) };
+        if w.file.write_all(bytes).is_err() {
+            w.failed = true;
+            return 0;
+        }
+        w.written += size as u64;
     }
     1
 }
 
 impl Writer {
-    pub fn new() -> Writer {
-        Writer { version: 1, write_block, out: Vec::new() }
+    pub fn create(path: &std::path::Path) -> Result<Writer, SaveError> {
+        let file = std::fs::File::create(path).map_err(map_io)?;
+        Ok(Writer { version: 1, write_block, file: std::io::BufWriter::new(file), written: 0, failed: false })
+    }
+
+    /// Everything on the disk (flushed and synced).
+    pub fn finish(self) -> Result<(), SaveError> {
+        let file = self.file.into_inner().map_err(|e| map_io(e.into_error()))?;
+        file.sync_all().map_err(map_io)
     }
 }
 
@@ -228,22 +252,46 @@ pub enum SaveError {
     Other(String),
 }
 
-/// Writes `bytes` to `path` whole or not at all: a temporary file beside it, then put in its place.
-pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError> {
-    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
-        return Err(SaveError::ReadOnly);
-    }
-    let tmp = path.with_extension(format!("skyleaf-{}.tmp", std::process::id()));
-    let map = |e: std::io::Error| match (e.kind(), e.raw_os_error()) {
+fn map_io(e: std::io::Error) -> SaveError {
+    match (e.kind(), e.raw_os_error()) {
         (std::io::ErrorKind::PermissionDenied, _) | (_, Some(5)) => SaveError::ReadOnly,
         (_, Some(32)) | (_, Some(33)) => SaveError::Locked,
         _ => SaveError::Other(e.to_string()),
-    };
-    std::fs::write(&tmp, bytes).map_err(map)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        map(e)
+    }
+}
+
+/// Where a file is written before it replaces `path`.
+pub fn temp_for(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension(format!("skyleaf-{}.tmp", std::process::id()))
+}
+
+/// Before writing: a file marked read-only can't be saved over.
+pub fn check_writable(path: &std::path::Path) -> Result<(), SaveError> {
+    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(SaveError::ReadOnly);
+    }
+    Ok(())
+}
+
+/// Puts the written temporary file in the place of `path` (removed if that fails).
+pub fn replace(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), SaveError> {
+    std::fs::rename(tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        // (access denied on a file that isn't read-only: another app holds it open)
+        match map_io(e) {
+            SaveError::ReadOnly if !std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) => SaveError::Locked,
+            other => other,
+        }
     })
+}
+
+/// Writes `bytes` to `path` whole or not at all.
+#[cfg(test)]
+pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError> {
+    check_writable(path)?;
+    let tmp = temp_for(path);
+    std::fs::write(&tmp, bytes).map_err(map_io)?;
+    replace(&tmp, path)
 }
 
 #[cfg(test)]

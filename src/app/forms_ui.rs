@@ -45,12 +45,15 @@ impl Reader {
 
     /// The pointer moved or was let go while pressing in a field.
     pub(super) fn form_pointer(&mut self, page: u32, x: f32, y: f32, up: bool) {
-        let Some((p, fx, fy)) = self.page_point(x, y, true) else { return };
-        if p as u32 != page {
-            return;
-        }
         let kind = if up { MouseKind::Up } else { MouseKind::Drag };
-        self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx, fy, kind, mods: 0 });
+        match self.page_point(x, y, true) {
+            Some((p, fx, fy)) if p as u32 == page => {
+                self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx, fy, kind, mods: 0 });
+            }
+            // let go past the page: the press still ends (outside the field)
+            _ if up => self.worker.form(self.t.doc_id, FormEvent::Mouse { page, fx: -1.0, fy: -1.0, kind, mods: 0 }),
+            _ => {}
+        }
     }
 
     /// The field loses the keyboard (what was typed stays).
@@ -105,7 +108,7 @@ impl Reader {
 
     /// Parts of pages the form engine drew anew: the tiles over them are drawn again (the old
     /// ones stay on screen until then), the small pages too.
-    pub(super) fn got_form_dirty(&mut self, doc: u64, rects: Vec<(u32, [f32; 4])>) {
+    pub(super) fn got_form_dirty(&mut self, doc: u64, rects: Vec<(u32, [f32; 4])>, edit: bool) {
         let hits = |a: [f32; 4], b: [f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
         let keys: Vec<TileKey> = self.tiles.keys().filter(|k| k.doc == doc && rects.iter().any(|(p, _)| *p == k.page)).copied().collect();
         for k in keys {
@@ -117,7 +120,8 @@ impl Reader {
                 self.stale.insert(k);
             }
         }
-        if let Some(i) = self.tab_of(doc, false) {
+        // (the small pages only when a value changed, not for the caret's blink)
+        if let Some(i) = self.tab_of(doc, false).filter(|_| edit) {
             self.with_tab(i, |r| {
                 for (p, _) in &rects {
                     if let Some(th) = r.t.side.thumbs.remove(p) {
@@ -220,7 +224,7 @@ impl Reader {
                 } else {
                     self.show_toast("Saved".into(), cx);
                 }
-                if self.ask_save.as_ref().is_some_and(|a| a.doc_id == self.t.doc_id) {
+                if !self.background && self.ask_save.as_ref().is_some_and(|a| a.doc_id == self.t.doc_id) {
                     self.finish_close(cx);
                 }
             }
@@ -245,6 +249,9 @@ impl Reader {
 
     /// Closing tab `i`: asks first if it has changes.
     pub(super) fn request_close_tab(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.ask_save.is_some() {
+            return;
+        }
         let dirty = if i == self.cur { self.t.dirty } else { self.tabs.get(i).is_some_and(|t| t.dirty) };
         if !dirty {
             self.close_tab(i, cx);

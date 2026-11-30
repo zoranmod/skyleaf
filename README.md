@@ -47,6 +47,16 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
   links open in your browser or mail app (other kinds, such as files or programs, never open).
   The pointer shows a hand over a link and its address appears bottom left.
 - **Passwords:** a protected PDF asks for its password in a small card.
+- **Forms:** a PDF with a form (AcroForm) shows its fields tinted blue; click a field and type
+  (any keyboard layout), Tab moves to the next one, check boxes and lists work as usual. Ctrl+S
+  saves into the same file, F12 saves a copy under another name; a tab with unsaved changes shows a
+  dot, and closing it asks first. (XFA forms and form JavaScript are not supported.)
+- **Rotate:** Ctrl+R turns the view a quarter clockwise, Ctrl+Shift+R back (also in the ⋯ menu and
+  the right-click menu); remembered per file, never written into the PDF.
+- **Night pages:** Ctrl+I (or ⋯ → Night pages) draws pages dark with light text, colours kept, in
+  the theme's own shades; printing is never affected.
+- **Recent files:** the empty window lists the last PDFs opened; × takes one off the list, Clear
+  empties it, ⋯ → Show recent files turns the list off (or on again).
 - **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
   bottom (a click on the percentage = actual size). Ctrl+0 fit width, Ctrl+1 actual size, Ctrl+2
   fit page. The next PDF opens at the zoom the last one was left at (fit width the first time).

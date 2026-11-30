@@ -317,7 +317,11 @@ pub struct Document {
     pub can_copy: bool,
     /// The form engine (null without an AcroForm), and its callbacks' table (alive as long).
     form: FForm,
-    form_info: Option<Box<FormInfo>>,
+    /// (a raw pointer, from Box::into_raw: PDFium writes to it from its callbacks, so no Rust
+    /// reference to it is held across a PDFium call)
+    form_info: Option<*mut FormInfo>,
+    /// The page with the field that has the keyboard (kept loaded: closing it would end the edit).
+    focus_page: Option<i32>,
     /// 0 no form, 1 a form Skyleaf can fill, 2 an XFA form it can't.
     pub forms: u8,
 }
@@ -371,6 +375,7 @@ impl Document {
             can_copy: true,
             form: std::ptr::null_mut(),
             form_info: None,
+            focus_page: None,
             forms: 0,
         };
         let mut doc = doc;
@@ -382,7 +387,7 @@ impl Document {
                     // (#4a90ff, written as Windows colours are: 0x00BBGGRR)
                     unsafe { (api.form_hl_color)(form, 0, 0x00FF904A) };
                     doc.form = form;
-                    doc.form_info = Some(info);
+                    doc.form_info = Some(Box::into_raw(info));
                     doc.forms = 1;
                 }
             }
@@ -422,16 +427,21 @@ impl Document {
             return None;
         }
         if self.recent_pages.len() >= OPEN_PAGES {
-            if let Some(old) = self.recent_pages.pop_front() {
+            // the oldest page, but never the one being typed in
+            let focus = self.focus_page;
+            if let Some(pos) = self.recent_pages.iter().position(|&i| Some(i) != focus) {
+                let old = self.recent_pages.remove(pos).unwrap_or(-1);
                 if let Some(op) = self.open_pages.remove(&old) {
                     self.forget_page(api, old, op);
                     unsafe { (api.close_page)(op) };
                 }
             }
         }
-        if let Some(info) = &mut self.form_info {
-            unsafe { (api.form_after_load)(p, self.form) };
-            info.state.pages.insert(index, p);
+        if let Some(info) = self.form_info {
+            unsafe {
+                (api.form_after_load)(p, self.form);
+                (*info).state.pages.insert(index, p);
+            }
         }
         self.open_pages.insert(index, p);
         self.recent_pages.push_back(index);
@@ -440,8 +450,8 @@ impl Document {
 
     /// Tells the form engine a page is about to close.
     fn forget_page(&mut self, api: &Api, index: i32, p: FPage) {
-        if let Some(info) = &mut self.form_info {
-            if info.state.pages.remove(&index).is_some() {
+        if let Some(info) = self.form_info {
+            if unsafe { (*info).state.pages.remove(&index).is_some() } {
                 unsafe { (api.form_before_close)(p, self.form) };
             }
         }
@@ -488,6 +498,11 @@ impl Document {
             (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
             let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
             (api.render_bitmap)(bmp, page, 0, 0, w, h, rotate, flags);
+            // the form's fields as filled in (only the engine draws them), without the tint
+            if !self.form.is_null() {
+                (api.form_hl_alpha)(self.form, 0);
+                (api.ffl_draw)(self.form, bmp, page, 0, 0, w, h, rotate, flags);
+            }
             (api.bitmap_destroy)(bmp);
         }
         Some(buf)
@@ -848,6 +863,7 @@ impl Document {
             FormEvent::Text(_) | FormEvent::Paste(_) | FormEvent::Cut | FormEvent::Undo | FormEvent::Redo => EvKind::Edit,
             // (Backspace, Delete, Enter and Space change text; arrows and Tab only move)
             FormEvent::Key { vk, .. } if matches!(vk, 0x08 | 0x2E | 0x0D | 0x20) => EvKind::Edit,
+            FormEvent::Key { vk, .. } if (0x21..=0x28).contains(vk) => EvKind::Nav,
             FormEvent::Mouse { kind: MouseKind::Up, .. } => EvKind::Click,
             _ => EvKind::Other,
         };
@@ -930,13 +946,17 @@ impl Document {
             }
         }
         if report_focus {
-            out.focus = Some(self.focused_field(api));
+            let f = self.focused_field(api);
+            self.focus_page = f.map(|f| f.0 as i32);
+            out.focus = Some(f);
         }
         self.form_collect(api, &mut out);
         let edit = match &ev_kind {
             EvKind::Edit => true,
             // a click that switched a check box, a radio button or a list's choice
             EvKind::Click => matches!(out.focus, Some(Some((_, k, _))) if (2..=5).contains(&k)),
+            // choosing in a combo or list box with the keys
+            EvKind::Nav => matches!(out.focus, Some(Some((_, k, _))) if k == 4 || k == 5),
             EvKind::Other => false,
         };
         if edit && !out.dirty.is_empty() {
@@ -947,10 +967,13 @@ impl Document {
 
     /// What the engine asked to redraw, as fractions of pages; whether a value changed.
     fn form_collect(&mut self, api: &Api, out: &mut FormOut) {
-        let Some(info) = &mut self.form_info else { return };
-        let invalid = std::mem::take(&mut info.state.invalid);
-        out.changed |= std::mem::take(&mut info.state.changed);
-        let by_handle: HashMap<usize, i32> = info.state.pages.iter().map(|(&i, &p)| (p as usize, i)).collect();
+        let Some(info) = self.form_info else { return };
+        let (invalid, changed, by_handle) = unsafe {
+            let s = &mut (*info).state;
+            let by_handle: HashMap<usize, i32> = s.pages.iter().map(|(&i, &p)| (p as usize, i)).collect();
+            (std::mem::take(&mut s.invalid), std::mem::take(&mut s.changed), by_handle)
+        };
+        out.changed |= changed;
         for (p, r) in invalid {
             if let Some(&i) = by_handle.get(&(p as usize)) {
                 let rect = self.page_rect(api, p, i as u32, r);
@@ -967,25 +990,37 @@ impl Document {
 
     /// Runs the form's due timers (the caret's blink); when the next one is due.
     pub fn form_timers(&mut self, api: &Api, out: &mut FormOut) -> Option<Instant> {
-        let next = self.form_info.as_mut()?.run_timers();
+        let next = unsafe { FormInfo::run_timers(self.form_info?) };
         self.form_collect(api, out);
         next
     }
 
     pub fn next_form_timer(&self) -> Option<Instant> {
-        self.form_info.as_ref()?.run_timers_peek()
+        unsafe { FormInfo::next_timer(self.form_info?) }
     }
 
-    /// The document as it is now (the form as filled), written to `path`.
+    /// The document as it is now (the form as filled), written to `path`: into a temporary file
+    /// beside it, synced, then put in its place.
     pub fn save(&mut self, api: &Api, path: &Path) -> Result<(), SaveError> {
         if !self.form.is_null() {
             unsafe { (api.form_kill_focus)(self.form) };
+            self.focus_page = None;
         }
-        let mut w = Writer::new();
-        if unsafe { (api.save_copy)(self.raw, &mut w, 1) } == 0 || w.out.is_empty() {
-            return Err(SaveError::Other("PDFium couldn't write the document".into()));
+        crate::forms::check_writable(path)?;
+        let tmp = crate::forms::temp_for(path);
+        let mut w = Writer::create(&tmp)?;
+        let ok = unsafe { (api.save_copy)(self.raw, &mut w, 1) } != 0 && !w.failed && w.written > 0;
+        let done = if ok { w.finish() } else { Err(SaveError::Other("PDFium couldn't write the document".into())) };
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        crate::forms::write_file(path, &w.out)
+        crate::forms::replace(&tmp, path)
+    }
+
+    /// Whether the document has a form (its pages print with their fields drawn by the engine).
+    pub fn has_form(&self) -> bool {
+        !self.form.is_null()
     }
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
@@ -1005,7 +1040,9 @@ impl Document {
             unsafe { (api.form_exit)(self.form) };
         }
         // (the callbacks' table outlives the engine)
-        drop(self.form_info.take());
+        if let Some(info) = self.form_info.take() {
+            drop(unsafe { Box::from_raw(info) });
+        }
         unsafe {
             (api.close_doc)(self.raw);
             drop(Box::from_raw(self.access));
@@ -1131,7 +1168,7 @@ pub enum Msg {
     /// A page as it will print (see Worker::preview).
     Preview { req: PreviewReq, image: Arc<RenderImage> },
     /// Parts of pages the form engine changed: to be drawn again.
-    FormDirty { doc: u64, rects: Vec<(u32, [f32; 4])> },
+    FormDirty { doc: u64, rects: Vec<(u32, [f32; 4])>, edit: bool },
     /// A field's value changed: the document differs from its file.
     FormChanged { doc: u64 },
     /// The field that has the keyboard: page, kind, where; None when none has.
@@ -1145,6 +1182,7 @@ pub enum Msg {
 enum EvKind {
     Edit,
     Click,
+    Nav,
     Other,
 }
 
@@ -1305,7 +1343,6 @@ impl Worker {
             s.thumbs.retain(|t| t.0 != doc);
             s.outline.retain(|d| *d != doc);
             s.forms.retain(|(d, _)| *d != doc);
-            s.saves.retain(|(d, _)| *d != doc);
             s.rects.retain(|r| r.doc != doc);
             if s.copy.as_ref().is_some_and(|c| c.doc == doc) {
                 s.copy = None;
@@ -1422,7 +1459,7 @@ enum Task {
 fn send_form(tx: &flume::Sender<Msg>, doc: u64, out: FormOut, recent: &mut VecDeque<(TileKey, Instant)>) {
     if !out.dirty.is_empty() {
         recent.retain(|(k, _)| !(k.doc == doc && out.dirty.iter().any(|(p, _)| *p == k.page)));
-        let _ = tx.send(Msg::FormDirty { doc, rects: out.dirty });
+        let _ = tx.send(Msg::FormDirty { doc, rects: out.dirty, edit: out.changed });
     }
     if out.changed {
         let _ = tx.send(Msg::FormChanged { doc });
@@ -1459,6 +1496,10 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     }
                     return;
                 }
+                // (a save asked for before its tab closed is still written)
+                if let Some((d, p)) = s.saves.pop_front() {
+                    break Task::Save(d, p);
+                }
                 if let Some(id) = s.close.pop() {
                     break Task::Close(id);
                 }
@@ -1467,9 +1508,6 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
                 if let Some((d, ev)) = s.forms.pop_front() {
                     break Task::Form(d, ev);
-                }
-                if let Some((d, p)) = s.saves.pop_front() {
-                    break Task::Save(d, p);
                 }
                 // the forms' timers (a field's caret blinking)
                 let next_timer = docs.values().filter_map(|d| d.next_form_timer()).min();
@@ -1980,6 +2018,12 @@ mod form_tests {
         // drawn with its fields
         let key = TileKey { doc: 1, page: 0, page_w: 595, page_h: 842, tx: 0, ty: 0, look: 0 };
         assert!(doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 595, h: 842 }).is_some());
+
+        // printed (and previewed), the fields show what was typed
+        let px = doc.render_page(&api, 0, 595, 842, 0, false).unwrap();
+        let (x0, y0, x1, y1) = ((name[0] * 595.0) as usize, (name[1] * 842.0) as usize, (name[2] * 595.0) as usize, (name[3] * 842.0) as usize);
+        let dark = (y0 + 3..y1 - 3).flat_map(|y| (x0 + 3..x1 - 3).map(move |x| (x, y))).filter(|&(x, y)| px[(y * 595 + x) * 4] < 100).count();
+        assert!(dark > 20, "the typed name is drawn for printing ({dark} dark pixels)");
 
         // saved, the values are in the file
         let out_path = std::env::temp_dir().join(format!("skyleaf-form-{}.pdf", std::process::id()));

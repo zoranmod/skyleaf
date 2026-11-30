@@ -492,6 +492,7 @@ pub struct Reader {
     /// The "Save your changes?" card; the window closes once it's answered for every tab.
     ask_save: Option<AskSave>,
     close_window_pending: bool,
+    pending_opens: Vec<PathBuf>,
     save_focus: FocusHandle,
     focus_save: bool,
     /// Files that already said "This PDF has fields you can fill in" (once each).
@@ -640,6 +641,7 @@ impl Reader {
             stale: HashSet::new(),
             ask_save: None,
             close_window_pending: false,
+            pending_opens: vec![],
             save_focus: cx.focus_handle(),
             focus_save: false,
             fill_toasted: HashSet::new(),
@@ -772,6 +774,11 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.ask_save.is_some() {
+            // (opened once the save question is answered)
+            self.pending_opens.push(path);
+            return;
+        }
         self.close_print(cx);
         let key = path.to_string_lossy().to_lowercase();
         let same = |t: &TabState| {
@@ -815,7 +822,7 @@ impl Reader {
 
     /// Shows tab `i`.
     fn switch_to(&mut self, i: usize, cx: &mut Context<Self>) {
-        if i == self.cur || i >= self.tabs.len() {
+        if i == self.cur || i >= self.tabs.len() || self.ask_save.is_some() {
             return;
         }
         self.remember_position();
@@ -1001,6 +1008,7 @@ impl Reader {
         for id in [doc_id, opening_id] {
             if id != 0 {
                 self.worker.close(id);
+                self.stale.retain(|k| k.doc != id);
                 let keys: Vec<TileKey> = self.tiles.keys().filter(|k| k.doc == id).copied().collect();
                 for k in keys {
                     if let Some(t) = self.tiles.remove(&k) {
@@ -1116,8 +1124,6 @@ impl Reader {
                 }
                 self.t.dirty = false;
                 self.t.form_focus = None;
-                if false {
-                }
                 self.restart_search(cx);
                 for (_, th) in self.t.side.thumbs.drain() {
                     self.to_drop.push(th.image);
@@ -1198,7 +1204,7 @@ impl Reader {
                 self.t.find.rects.insert(page, rects);
             }
             Msg::Preview { req, image } => self.got_preview(req, image),
-            Msg::FormDirty { doc, rects } => self.got_form_dirty(doc, rects),
+            Msg::FormDirty { doc, rects, edit } => self.got_form_dirty(doc, rects, edit),
             Msg::FormChanged { .. } => {
                 if !self.t.dirty {
                     self.t.dirty = true;
@@ -3206,13 +3212,18 @@ impl Render for Reader {
             self.focus_save = false;
             window.focus(&self.save_focus);
         }
+        if self.ask_save.is_none() && !self.pending_opens.is_empty() && !self.close_window_pending {
+            for p in std::mem::take(&mut self.pending_opens) {
+                self.open(p, cx);
+            }
+        }
         if self.close_window_pending && self.ask_save.is_none() {
             self.close_window_pending = false;
             if self.request_close_window(window, cx) {
                 window.remove_window();
             }
         }
-        if self.t.doc.is_none() && self.settings.recent && self.recent_dirty {
+        if self.t.doc.is_none() && self.t.opening.is_none() && self.settings.recent && self.recent_dirty {
             self.load_recent(cx);
         }
         if self.focus_print {

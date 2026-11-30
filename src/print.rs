@@ -49,7 +49,14 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
     let (x, y, w, h, rotate) = place(pt, paper, dpi);
     // each step counts only when the printer took it: the page started, drawn, and ended
-    let ok = unsafe { StartPage(dc) } > 0 && doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray) && unsafe { EndPage(dc) } > 0;
+    let drawn = |doc: &mut Document| {
+        if doc.has_form() {
+            form_page(api, doc, p, dc, (x, y, w, h), rotate, job.gray)
+        } else {
+            doc.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray)
+        }
+    };
+    let ok = unsafe { StartPage(dc) } > 0 && drawn(doc) && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
         job.finished = true;
@@ -57,6 +64,30 @@ pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<
     }
     job.printed += 1;
     None
+}
+
+/// A page of a PDF with a form: its fields are drawn only by the form engine, which draws into
+/// bitmaps, so the page goes to the printer as an image (about 300 dpi at most).
+fn form_page(api: &Api, doc: &mut Document, page: u32, dc: HDC, (x, y, w, h): (i32, i32, i32, i32), rotate: i32, gray: bool) -> bool {
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY, StretchDIBits};
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let k = (3600.0 / w.max(h) as f32).min(1.0);
+    let (bw, bh) = (((w as f32 * k) as i32).max(1), ((h as f32 * k) as i32).max(1));
+    let Some(bits) = doc.render_page(api, page, bw, bh, rotate, gray) else { return false };
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: bw,
+        biHeight: -bh, // top-down
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let n = unsafe { StretchDIBits(dc, x, y, w, h, 0, 0, bw, bh, Some(bits.as_ptr() as *const c_void), &info, DIB_RGB_COLORS, SRCCOPY) };
+    n > 0
 }
 
 /// Ends a print job that didn't finish (the document changed, Skyleaf closed) and deletes the
