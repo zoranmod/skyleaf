@@ -75,6 +75,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
         KeyBinding::new("ctrl-r", RotateRight, r),
         KeyBinding::new("ctrl-i", ToggleNight, r),
+        // (in the menu "Ctrl+I" reads much like "Ctrl+l": both work)
+        KeyBinding::new("ctrl-l", ToggleNight, r),
         KeyBinding::new("ctrl-s", Save, r),
         KeyBinding::new("f12", SaveAs, r),
         KeyBinding::new("ctrl-c", FormCopy, f),
