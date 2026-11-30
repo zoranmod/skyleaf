@@ -406,7 +406,14 @@ impl Reader {
         let content: f32 = 24.0 + 14.0 + 32.0 + 4.0 + 20.0 + 8.0 + 32.0 + if custom { 6.0 + 32.0 } else { 0.0 }
             + if error { 2.0 + 16.0 } else { 0.0 } + 8.0 + 32.0 + if color_row { 8.0 + 32.0 } else { 0.0 } + 16.0 + 32.0;
         let (cw, ch) = if wide {
-            ((ww - 32.0).min(720.0), (wh - 32.0).min(480.0))
+            // as tall as the window allows (up to 1000), as wide as the paper at that height needs
+            // (the preview fills its well), never under the 720 × 480 it starts from
+            let ch = if wh - 48.0 > 480.0 { (wh - 48.0).min(1000.0) } else { (wh - 32.0).min(480.0) };
+            let p = d.caps().map(|c| c.paper);
+            let aspect = p.map_or(210.0 / 297.0, |p| (p.size.0 as f32 / p.dpi.0 as f32) / (p.size.1 as f32 / p.dpi.1 as f32));
+            let well_w = (ch - 32.0 - 20.0 - 60.0) * aspect + 40.0;
+            let cw = (well_w + COL_W + 48.0).max(720.0).min(ww - if ww - 48.0 > 720.0 { 48.0 } else { 32.0 });
+            (cw.round(), ch.round())
         } else {
             ((ww - 16.0).min(328.0), (content + 32.0).min(wh - 16.0))
         };
