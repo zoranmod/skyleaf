@@ -65,6 +65,21 @@ impl Reader {
                 this.more_closed = Some(Instant::now());
                 cx.notify();
             }))
+            // saving first (what a filled-in form needs most), when the document has a form
+            .when(forms, |m| {
+                let dirty = self.t.dirty;
+                m.child(item("mm-save", "Save", "Ctrl+S", None, dirty, t).when(dirty, |d| {
+                    d.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                        close(this);
+                        this.save(false, w, cx);
+                    }))
+                }))
+                .child(item("mm-save-as", "Save as…", "F12", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                    close(this);
+                    this.save(true, w, cx);
+                })))
+                .child(separator(t))
+            })
             .child(item("mm-rot-r", "Rotate right", "Ctrl+R", None, has_doc, t).when(has_doc, |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     close(this);
@@ -91,20 +106,6 @@ impl Reader {
                 let text = if this.settings.recent { "Recent files: on" } else { "Recent files: off" };
                 this.show_toast(text.into(), cx);
             })))
-            .when(forms, |m| {
-                let dirty = self.t.dirty;
-                m.child(separator(t))
-                    .child(item("mm-save", "Save", "Ctrl+S", None, dirty, t).when(dirty, |d| {
-                        d.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                            close(this);
-                            this.save(false, w, cx);
-                        }))
-                    }))
-                    .child(item("mm-save-as", "Save as…", "F12", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                        close(this);
-                        this.save(true, w, cx);
-                    })))
-            })
             .child(separator(t))
             .child(div().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
     }

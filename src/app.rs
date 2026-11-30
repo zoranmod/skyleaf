@@ -2879,7 +2879,9 @@ impl Reader {
                     d.hover(|s| s.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
                         .active(|s| s.bg(gpui::rgb(0xb3271a)).text_color(gpui::white()))
                 })
-                .child(glyph)
+                // (the glyph carries its own font: in the pressed state the button's text style
+                // was drawn with the UI font for a moment, and the × showed as a box)
+                .child(div().font_family(CAPTION_FONT).text_size(px(10.0)).child(glyph))
         };
         div()
             .h(px(TITLE_H))
