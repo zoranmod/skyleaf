@@ -334,6 +334,7 @@ impl Reader {
             }
             None => {
                 self.save_window(window);
+                self.restart_if_updated();
                 true
             }
         }
@@ -366,6 +367,7 @@ impl Reader {
             _ => {
                 self.ask_save = None;
                 self.close_window_pending = false;
+                self.restart_cancelled(cx);
                 self.focus_doc = true;
                 cx.notify();
             }

@@ -21,6 +21,13 @@ app, choose the default.)
 The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the first time
 ("More info" → "Run anyway").
 
+**Updates:** from 0.7.1 Skyleaf looks for a new version once a day and offers it in a card with
+what's new; "Install and restart" downloads it, checks it against the SHA-256 published with the
+release, swaps the files and opens Skyleaf again with the same PDFs (a filled-in form is offered
+for saving first). ⋯ → Check for updates checks right away; ⋯ → Check daily turns the daily look
+off. Only GitHub is asked, and only "Skyleaf/<version>" is sent. Installing needs Windows 10 1803
+or later; in a folder Skyleaf can't write to, the download page opens instead.
+
 ## Use
 
 - **Open:** the folder button or Ctrl+O, drop PDFs on the window, or "Open with → Skyleaf"
@@ -71,6 +78,8 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
   will print (Page Up / Page Down or the arrows step through it). Pages are drawn straight to the
   printer at its resolution, landscape pages turned to fit, oversized pages shrunk. A PDF whose
   author forbids printing or copying text is respected.
+- **Updates:** ⋯ → Check for updates; a new version is also offered by itself once a day (⋯ →
+  Check daily turns that off). "Skip this version" leaves that one alone.
 - **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the
   window size and zoom, in `%APPDATA%\Skyleaf\settings.txt`.
 

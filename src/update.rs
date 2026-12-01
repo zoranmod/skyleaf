@@ -1,0 +1,750 @@
+//! Updates from Skyleaf's own GitHub releases.
+//!
+//! Checking asks GitHub's public API for the latest release; nothing about the user is sent, only
+//! "Skyleaf/<version>" as the client name. Installing downloads that release's zip, checks it
+//! against the SHA-256 published next to it (`<zip>.sha256`), unpacks it beside the app and swaps
+//! the files in: a running exe and a loaded DLL may be renamed on Windows, so the old ones step
+//! aside as `*.skyleaf-old` (deleted at the next start) and the new ones take their names. If any
+//! step fails, what was swapped is put back. Settings and positions live in %APPDATA% and are never
+//! touched. Then Skyleaf starts again with the same files open.
+//!
+//! Everything here blocks: it runs on a thread of its own.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Networking::WinHttp::*;
+use windows::core::{HSTRING, PCWSTR};
+
+pub const REPO: &str = "zoranmod/skyleaf";
+/// The releases page (opened when Skyleaf can't install by itself).
+pub const PAGE: &str = "https://github.com/zoranmod/skyleaf/releases/latest";
+const STAGE: &str = ".skyleaf-update";
+const OLD: &str = ".skyleaf-old";
+/// The most a release zip may be (it is about 7 MB).
+const MAX_ZIP: usize = 64 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
+    /// What's new, as plain lines (Markdown marks taken out).
+    pub notes: String,
+    pub page: String,
+    pub zip_url: String,
+    pub sha_url: String,
+}
+
+/// Where releases are looked up: GitHub, or (for tests only) a server on this computer named in
+/// SKYLEAF_UPDATE_FEED ("http://127.0.0.1:<port>"), laid out the same way.
+struct Feed {
+    api: String,
+    page: String,
+    downloads: String,
+}
+
+fn feed() -> Feed {
+    if let Ok(base) = std::env::var("SKYLEAF_UPDATE_FEED") {
+        if base.starts_with("http://127.0.0.1:") {
+            let base = base.trim_end_matches('/');
+            return Feed {
+                api: format!("{base}/api/latest"),
+                page: format!("{base}/latest"),
+                downloads: format!("{base}/download/"),
+            };
+        }
+    }
+    Feed {
+        api: format!("https://api.github.com/repos/{REPO}/releases/latest"),
+        page: PAGE.into(),
+        downloads: format!("https://github.com/{REPO}/releases/download/"),
+    }
+}
+
+pub fn current() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+pub fn parse_version(s: &str) -> Option<Vec<u32>> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let parts: Option<Vec<u32>> = s.split('.').map(|p| if p.is_empty() || p.len() > 6 { None } else { p.parse().ok() }).collect();
+    parts.filter(|p| (2..=4).contains(&p.len()))
+}
+
+pub fn is_newer(candidate: &str, than: &str) -> bool {
+    match (parse_version(candidate), parse_version(than)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+fn zip_name(version: &str) -> String {
+    format!("Skyleaf-{version}-win-x64.zip")
+}
+
+// ---- checking ------------------------------------------------------------------------------
+
+/// The latest published release (whatever its version), or why it couldn't be found.
+pub fn latest() -> Result<Release, String> {
+    let f = feed();
+    match get(&f.api, 4 << 20, true, &mut |_, _| true) {
+        Ok(r) if r.status == 200 => from_api(&f, &r.body),
+        // GitHub limits how often one address may ask its API: the releases page then tells the
+        // latest version (without its notes)
+        Ok(r) if r.status == 403 || r.status == 429 => from_page(&f),
+        Ok(r) => Err(format!("GitHub answered {}", r.status)),
+        Err(e) => Err(e),
+    }
+}
+
+fn from_api(f: &Feed, body: &[u8]) -> Result<Release, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "GitHub's answer wasn't readable")?;
+    let v = json::parse(text).ok_or("GitHub's answer wasn't readable")?;
+    let tag = v.get("tag_name").and_then(|t| t.str()).unwrap_or_default();
+    let version = tag.strip_prefix('v').unwrap_or_default().to_string();
+    if parse_version(&version).is_none() {
+        return Err("The latest release has no version number".into());
+    }
+    if v.get("draft").and_then(|d| d.bool()) == Some(true) || v.get("prerelease").and_then(|d| d.bool()) == Some(true) {
+        return Err("The latest release isn't final".into());
+    }
+    // only this release's own files, at their own addresses
+    let base = format!("{}{tag}/", f.downloads);
+    let zip = zip_name(&version);
+    let (zip_url, sha_url) = (format!("{base}{zip}"), format!("{base}{zip}.sha256"));
+    let mut has = (false, false);
+    for a in v.get("assets").and_then(|a| a.arr()).unwrap_or(&[]) {
+        let url = a.get("browser_download_url").and_then(|u| u.str()).unwrap_or_default();
+        has.0 |= url == zip_url;
+        has.1 |= url == sha_url;
+    }
+    // (an older or the same version needs no files: it is only compared)
+    if !(has.0 && has.1) && is_newer(&version, current()) {
+        return Err(format!("Skyleaf {version} is published, but its download isn't complete yet. Try again later."));
+    }
+    let page = v
+        .get("html_url")
+        .and_then(|u| u.str())
+        .filter(|u| u.starts_with(&format!("https://github.com/{REPO}/releases/")))
+        .map(String::from)
+        .unwrap_or_else(|| f.page.clone());
+    let notes = plain_notes(v.get("body").and_then(|b| b.str()).unwrap_or_default());
+    Ok(Release { version, notes, page, zip_url, sha_url })
+}
+
+fn from_page(f: &Feed) -> Result<Release, String> {
+    let r = get(&f.page, 1 << 20, false, &mut |_, _| true)?;
+    let tag = r
+        .location
+        .as_deref()
+        .and_then(|l| l.rsplit_once("/releases/tag/").map(|(_, t)| t.to_string()))
+        .ok_or("GitHub is busy. Try again in a while.")?;
+    let version = tag.strip_prefix('v').unwrap_or_default().to_string();
+    if parse_version(&version).is_none() {
+        return Err("GitHub is busy. Try again in a while.".into());
+    }
+    let base = format!("{}{tag}/", f.downloads);
+    let zip = zip_name(&version);
+    Ok(Release {
+        page: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+        zip_url: format!("{base}{zip}"),
+        sha_url: format!("{base}{zip}.sha256"),
+        notes: String::new(),
+        version,
+    })
+}
+
+/// Release notes as plain lines: headings, bold marks, links and the download part go.
+pub fn plain_notes(md: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut skipping = false;
+    for line in md.lines() {
+        let l = line.trim_end();
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            let title = t.trim_start_matches('#').trim();
+            skipping = title.to_lowercase().starts_with("download") || title.to_lowercase().starts_with("install");
+            if skipping || title.is_empty() {
+                continue;
+            }
+            out.push(strip_marks(title));
+            continue;
+        }
+        if skipping || t == "---" {
+            continue;
+        }
+        let t = if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) { format!("•  {}", strip_marks(rest)) } else { strip_marks(t) };
+        if t.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            continue;
+        }
+        out.push(t);
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+fn strip_marks(s: &str) -> String {
+    // [text](link) → text; **bold**, `code` → their text
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find("](").and_then(|j| after[j..].find(')').map(|k| (j, j + k))) {
+            Some((j, k)) => {
+                out.push_str(&after[..j]);
+                rest = &after[k + 1..];
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "")
+}
+
+// ---- installing ----------------------------------------------------------------------------
+
+/// The folder Skyleaf runs from, if it may write there (else the release page is offered).
+pub fn app_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    if !dir.join("pdfium.dll").is_file() {
+        return None;
+    }
+    let probe = dir.join(".skyleaf-write-test");
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok.then_some(dir)
+}
+
+/// Downloads, checks and unpacks `rel` beside the app; `progress(done, total)` returns false to
+/// stop. Gives the unpacked folder (with skyleaf.exe in it).
+pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
+    let sha = get(&rel.sha_url, 4096, true, &mut |_, _| true)?;
+    if sha.status != 200 {
+        return Err(format!("The checksum couldn't be downloaded ({})", sha.status));
+    }
+    let expected = String::from_utf8_lossy(&sha.body).split_whitespace().next().unwrap_or_default().to_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("The release's checksum isn't readable".into());
+    }
+    let zip = get(&rel.zip_url, MAX_ZIP, true, progress)?;
+    if zip.status != 200 {
+        return Err(format!("The update couldn't be downloaded ({})", zip.status));
+    }
+    if sha256_hex(&zip.body) != expected {
+        return Err("The download doesn't match its checksum, so it wasn't installed".into());
+    }
+    let stage = dir.join(STAGE);
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| format!("Couldn't unpack the update ({e})"))?;
+    let file = stage.join("update.zip");
+    std::fs::write(&file, &zip.body).map_err(|e| format!("Couldn't unpack the update ({e})"))?;
+    unzip(&file, &stage)?;
+    let _ = std::fs::remove_file(&file);
+    let new = stage.join("Skyleaf");
+    if !new.join("skyleaf.exe").is_file() || !new.join("pdfium.dll").is_file() {
+        return Err("The update is missing its files".into());
+    }
+    Ok(new)
+}
+
+/// Windows' own tar (in System32 since Windows 10 1803) reads zips; it refuses paths that leave
+/// the folder.
+fn unzip(zip: &Path, into: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let out = std::process::Command::new(root.join("System32").join("tar.exe"))
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(into)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("Couldn't unpack the update ({e})"))?;
+    if !out.status.success() {
+        return Err("Couldn't unpack the update".into());
+    }
+    Ok(())
+}
+
+/// Every file under `dir`, as paths relative to it.
+fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        for e in std::fs::read_dir(dir.join(&rel))? {
+            let e = e?;
+            let r = rel.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                todo.push(r);
+            } else {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where `p` steps aside to: `<name>.skyleaf-old`, or `.skyleaf-old2`… when an earlier one is
+/// still in use (a Skyleaf from before the last update still running).
+fn old_name(p: &Path) -> Option<PathBuf> {
+    (1..10).find_map(|n| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(OLD);
+        if n > 1 {
+            s.push(n.to_string());
+        }
+        let old = PathBuf::from(s);
+        let _ = std::fs::remove_file(&old);
+        (!old.exists()).then_some(old)
+    })
+}
+
+/// Swaps the unpacked files into `dir`; on any failure puts back what was swapped.
+pub fn install(new: &Path, dir: &Path) -> Result<(), String> {
+    let list = files(new).map_err(|e| format!("Couldn't install the update ({e})"))?;
+    // the program itself last: if anything before it fails, the old one still runs as it was
+    let mut list = list;
+    list.sort_by_key(|p| p.as_os_str().eq_ignore_ascii_case("skyleaf.exe"));
+    // (each file swapped, and where its old one went)
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+    let mut fail = None;
+    for rel in &list {
+        let (from, to) = (new.join(rel), dir.join(rel));
+        let old = if to.exists() {
+            let Some(old) = old_name(&to) else {
+                fail = Some(std::io::Error::other("an old file is in use"));
+                break;
+            };
+            if let Err(e) = std::fs::rename(&to, &old) {
+                fail = Some(e);
+                break;
+            }
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::rename(&from, &to) {
+            if let Some(old) = &old {
+                let _ = std::fs::rename(old, &to);
+            }
+            fail = Some(e);
+            break;
+        }
+        done.push((to, old));
+    }
+    if let Some(e) = fail {
+        for (to, old) in done.into_iter().rev() {
+            let _ = std::fs::remove_file(&to);
+            if let Some(old) = old {
+                let _ = std::fs::rename(old, &to);
+            }
+        }
+        return Err(format!("Couldn't install the update ({e}); Skyleaf is as it was"));
+    }
+    let _ = std::fs::remove_dir_all(dir.join(STAGE));
+    Ok(())
+}
+
+/// At start: the files an update set aside (and a stage left by a stopped download) go.
+pub fn clean_up() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return };
+    let _ = std::fs::remove_dir_all(dir.join(STAGE));
+    if let Ok(list) = files(&dir) {
+        for rel in list {
+            if rel.to_string_lossy().contains(OLD) {
+                let _ = std::fs::remove_file(dir.join(rel));
+            }
+        }
+    }
+}
+
+/// Starts the (new) Skyleaf with these files; it waits for this one to exit first.
+pub fn restart(paths: &[PathBuf]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(format!("--after-update={}", std::process::id()));
+    cmd.args(paths);
+    cmd.env_remove("SKYLEAF_NEW_WINDOW");
+    cmd.spawn().is_ok()
+}
+
+/// Called first thing by a Skyleaf started by `restart`: waits (at most 20 s) for the old one to
+/// be gone, so the files go to this one and the old one's settings are saved.
+pub fn wait_for(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, 20_000);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+// ---- SHA-256 -------------------------------------------------------------------------------
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    let mut out = [0u8; 32];
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
+    if status.0 != 0 {
+        return String::new();
+    }
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---- HTTP (WinHTTP: the system's own, with its proxy settings and certificate checks) ------
+
+struct Response {
+    status: u32,
+    body: Vec<u8>,
+    location: Option<String>,
+}
+
+struct Handle(*mut c_void);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn get(url: &str, max: usize, follow: bool, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Response, String> {
+    let offline = || "Couldn't reach GitHub. Check the connection and try again.".to_string();
+    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://127.0.0.1:") {
+        (false, r)
+    } else {
+        return Err("Not a web address".into());
+    };
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if secure {
+        (host.to_string(), 443u16)
+    } else {
+        ("127.0.0.1".to_string(), host.parse::<u16>().map_err(|_| "Not a web address")?)
+    };
+    unsafe {
+        let agent = HSTRING::from(format!("Skyleaf/{}", current()));
+        let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        if session.0.is_null() {
+            return Err(offline());
+        }
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+        let conn = Handle(WinHttpConnect(session.0, &HSTRING::from(host), port, 0));
+        if conn.0.is_null() {
+            return Err(offline());
+        }
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = Handle(WinHttpOpenRequest(conn.0, &HSTRING::from("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if req.0.is_null() {
+            return Err(offline());
+        }
+        if !follow {
+            let v = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
+            let _ = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&v));
+        }
+        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
+        WinHttpSendRequest(req.0, Some(&headers), None, 0, 0, 0).map_err(|_| offline())?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(|_| offline())?;
+        let status = query_number(req.0, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
+        let total = query_number(req.0, WINHTTP_QUERY_CONTENT_LENGTH).unwrap_or(0) as u64;
+        let location = query_text(req.0, WINHTTP_QUERY_LOCATION);
+        let mut body = Vec::with_capacity((total as usize).min(max));
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut n = 0u32;
+            WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n).map_err(|_| "The connection broke off. Try again.".to_string())?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n as usize]);
+            if body.len() > max {
+                return Err("The download is larger than expected".into());
+            }
+            if !progress(body.len() as u64, total) {
+                return Err(String::new()); // (stopped)
+            }
+        }
+        Ok(Response { status, body, location })
+    }
+}
+
+unsafe fn query_number(req: *mut c_void, what: u32) -> Option<u32> {
+    let mut v = 0u32;
+    let mut len = 4u32;
+    unsafe { WinHttpQueryHeaders(req, what | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut v as *mut u32 as *mut c_void), &mut len, std::ptr::null_mut()) }.ok()?;
+    Some(v)
+}
+
+unsafe fn query_text(req: *mut c_void, what: u32) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    unsafe { WinHttpQueryHeaders(req, what, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut c_void), &mut len, std::ptr::null_mut()) }.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize / 2]))
+}
+
+// ---- a small JSON reader (enough for GitHub's release answer) ------------------------------
+
+pub mod json {
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Value {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Value>),
+        Obj(Vec<(String, Value)>),
+    }
+
+    impl Value {
+        pub fn get(&self, key: &str) -> Option<&Value> {
+            match self {
+                Value::Obj(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        pub fn str(&self) -> Option<&str> {
+            if let Value::Str(s) = self { Some(s) } else { None }
+        }
+        pub fn bool(&self) -> Option<bool> {
+            if let Value::Bool(b) = self { Some(*b) } else { None }
+        }
+        pub fn arr(&self) -> Option<&[Value]> {
+            if let Value::Arr(a) = self { Some(a) } else { None }
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Value> {
+        let mut p = P { b: s.as_bytes(), i: 0, depth: 0 };
+        let v = p.value()?;
+        p.ws();
+        (p.i == p.b.len()).then_some(v)
+    }
+
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: u32,
+    }
+
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn eat(&mut self, c: u8) -> bool {
+            self.ws();
+            if self.b.get(self.i) == Some(&c) {
+                self.i += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn lit(&mut self, word: &str, v: Value) -> Option<Value> {
+            if self.b[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                Some(v)
+            } else {
+                None
+            }
+        }
+        fn value(&mut self) -> Option<Value> {
+            self.ws();
+            self.depth += 1;
+            if self.depth > 64 {
+                return None;
+            }
+            let v = match *self.b.get(self.i)? {
+                b'{' => {
+                    self.i += 1;
+                    let mut m = vec![];
+                    if !self.eat(b'}') {
+                        loop {
+                            self.ws();
+                            let k = self.string()?;
+                            if !self.eat(b':') {
+                                return None;
+                            }
+                            m.push((k, self.value()?));
+                            if self.eat(b'}') {
+                                break;
+                            }
+                            if !self.eat(b',') {
+                                return None;
+                            }
+                        }
+                    }
+                    Value::Obj(m)
+                }
+                b'[' => {
+                    self.i += 1;
+                    let mut a = vec![];
+                    if !self.eat(b']') {
+                        loop {
+                            a.push(self.value()?);
+                            if self.eat(b']') {
+                                break;
+                            }
+                            if !self.eat(b',') {
+                                return None;
+                            }
+                        }
+                    }
+                    Value::Arr(a)
+                }
+                b'"' => Value::Str(self.string()?),
+                b't' => self.lit("true", Value::Bool(true))?,
+                b'f' => self.lit("false", Value::Bool(false))?,
+                b'n' => self.lit("null", Value::Null)?,
+                _ => {
+                    let start = self.i;
+                    while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                        self.i += 1;
+                    }
+                    Value::Num(std::str::from_utf8(&self.b[start..self.i]).ok()?.parse().ok()?)
+                }
+            };
+            self.depth -= 1;
+            Some(v)
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let h = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+            self.i += 4;
+            u32::from_str_radix(h, 16).ok()
+        }
+        fn string(&mut self) -> Option<String> {
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            self.i += 1;
+            let mut out: Vec<u8> = vec![];
+            loop {
+                let c = *self.b.get(self.i)?;
+                self.i += 1;
+                match c {
+                    b'"' => break,
+                    b'\\' => {
+                        let e = *self.b.get(self.i)?;
+                        self.i += 1;
+                        let ch = match e {
+                            b'n' => '\n',
+                            b't' => '\t',
+                            b'r' => '\r',
+                            b'b' => '\u{8}',
+                            b'f' => '\u{c}',
+                            b'u' => {
+                                let hi = self.hex4()?;
+                                let code = if (0xD800..0xDC00).contains(&hi) && self.b.get(self.i..self.i + 2) == Some(b"\\u") {
+                                    self.i += 2;
+                                    let lo = self.hex4()?;
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                                } else {
+                                    hi
+                                };
+                                char::from_u32(code).unwrap_or('\u{FFFD}')
+                            }
+                            other => other as char,
+                        };
+                        let mut tmp = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                    _ => out.push(c),
+                }
+            }
+            String::from_utf8(out).ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert!(is_newer("0.7.1", "0.7.0"));
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(!is_newer("0.7.0", "0.7.0"));
+        assert!(!is_newer("0.6.9", "0.7.0"));
+        assert!(!is_newer("0.8.0-beta", "0.7.0"));
+        assert!(parse_version("1").is_none() && parse_version("").is_none());
+    }
+
+    #[test]
+    fn reads_a_release_answer() {
+        let f = Feed { api: String::new(), page: PAGE.into(), downloads: format!("https://github.com/{REPO}/releases/download/") };
+        let body = r###"{"tag_name":"v99.0.1","draft":false,"prerelease":false,
+            "html_url":"https://github.com/zoranmod/skyleaf/releases/tag/v99.0.1",
+            "body":"## What's new\r\n- **Updates**: Skyleaf checks \u010dnevno \ud83d\ude00\r\n\r\n## Download\r\nUnzip it.",
+            "assets":[{"name":"Skyleaf-99.0.1-win-x64.zip","browser_download_url":"https://github.com/zoranmod/skyleaf/releases/download/v99.0.1/Skyleaf-99.0.1-win-x64.zip","size":1.5e6},
+                      {"name":"Skyleaf-99.0.1-win-x64.zip.sha256","browser_download_url":"https://github.com/zoranmod/skyleaf/releases/download/v99.0.1/Skyleaf-99.0.1-win-x64.zip.sha256"}]}"###;
+        let r = from_api(&f, body.as_bytes()).unwrap();
+        assert_eq!(r.version, "99.0.1");
+        assert_eq!(r.notes, "What's new\n•  Updates: Skyleaf checks čnevno 😀");
+        assert!(r.zip_url.ends_with("/v99.0.1/Skyleaf-99.0.1-win-x64.zip"));
+        // a file from somewhere else is refused
+        let bad = body.replace("download/v99.0.1/Skyleaf-99.0.1-win-x64.zip.sha256", "download/v0.7.0/x.sha256");
+        assert!(from_api(&f, bad.as_bytes()).is_err());
+        assert!(json::parse("{\"a\":[1,2,{}]} x").is_none());
+        assert!(json::parse(&"[".repeat(200)).is_none());
+    }
+
+    #[test]
+    fn notes_lose_their_marks() {
+        assert_eq!(strip_marks("see [the page](https://x) and **this** `code`"), "see the page and this code");
+        assert_eq!(strip_marks("[not a link"), "[not a link");
+    }
+
+    #[test]
+    fn hashes() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn swaps_files_in_and_back() {
+        let root = std::env::temp_dir().join(format!("skyleaf-upd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (app, new) = (root.join("app"), root.join("new"));
+        std::fs::create_dir_all(app.join("licenses")).unwrap();
+        std::fs::create_dir_all(new.join("licenses")).unwrap();
+        std::fs::write(app.join("skyleaf.exe"), "old exe").unwrap();
+        std::fs::write(app.join("licenses").join("a.txt"), "old a").unwrap();
+        std::fs::write(new.join("skyleaf.exe"), "new exe").unwrap();
+        std::fs::write(new.join("licenses").join("a.txt"), "new a").unwrap();
+        std::fs::write(new.join("licenses").join("b.txt"), "new b").unwrap();
+        install(&new, &app).unwrap();
+        assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
+        assert_eq!(std::fs::read_to_string(app.join("licenses").join("b.txt")).unwrap(), "new b");
+        assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe.skyleaf-old")).unwrap(), "old exe");
+        // a swap that fails half way puts everything back
+        std::fs::create_dir_all(new.join("sub")).unwrap();
+        std::fs::write(new.join("skyleaf.exe"), "newer exe").unwrap();
+        std::fs::write(new.join("sub").join("x.txt"), "x").unwrap();
+        std::fs::write(app.join("sub"), "a file where a folder goes").unwrap();
+        std::fs::write(new.join("licenses").join("a.txt"), "newer a").unwrap();
+        assert!(install(&new, &app).is_err());
+        assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
+        assert_eq!(std::fs::read_to_string(app.join("licenses").join("a.txt")).unwrap(), "new a");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

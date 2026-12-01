@@ -41,9 +41,11 @@ actions!(
 mod forms_ui;
 mod menus;
 mod print_dialog;
+mod updates;
 use forms_ui::AskSave;
 use menus::RecentFile;
 use print_dialog::PrintDialog;
+use updates::UpdateCard;
 
 pub fn bind_keys(cx: &mut App) {
     // "Reader": anywhere in the window. "Doc": only while the document has the keyboard, so
@@ -501,6 +503,15 @@ pub struct Reader {
     ask_save: Option<AskSave>,
     close_window_pending: bool,
     close_later: Option<forms_ui::CloseLater>,
+    /// The update card (checking, a new version, downloading), its answers' number, and whether
+    /// the new version starts once the window has closed.
+    update: Option<UpdateCard>,
+    update_seq: u64,
+    restart_after_close: bool,
+    /// An update was installed while this copy runs (it starts with the next start).
+    update_installed: bool,
+    update_focus: FocusHandle,
+    focus_update: bool,
     pending_opens: Vec<PathBuf>,
     save_focus: FocusHandle,
     focus_save: bool,
@@ -581,6 +592,7 @@ impl Reader {
         })
         .detach();
         let this = cx.entity().downgrade();
+        Self::start_update_timer(cx);
         window.on_window_should_close(cx, move |window, cx| match this.upgrade() {
             Some(this) => this.update(cx, |r, cx| r.request_close_window(window, cx)),
             None => true,
@@ -652,6 +664,12 @@ impl Reader {
             ask_save: None,
             close_window_pending: false,
             close_later: None,
+            update: None,
+            update_seq: 0,
+            restart_after_close: false,
+            update_installed: false,
+            update_focus: cx.focus_handle(),
+            focus_update: false,
             pending_opens: vec![],
             save_focus: cx.focus_handle(),
             focus_save: false,
@@ -1580,6 +1598,8 @@ impl Reader {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ask_save.is_some() {
             self.ask_save_answer(2, window, cx);
+        } else if self.update_closable() {
+            self.close_update(cx);
         } else if self.print.is_some() {
             self.print_escape(cx);
         } else if self.more {
@@ -3243,6 +3263,10 @@ impl Render for Reader {
             self.focus_save = false;
             window.focus(&self.save_focus);
         }
+        if self.focus_update {
+            self.focus_update = false;
+            window.focus(&self.update_focus);
+        }
         if self.ask_save.is_none() && !self.pending_opens.is_empty() && !self.close_window_pending {
             for p in std::mem::take(&mut self.pending_opens) {
                 self.open(p, cx);
@@ -3437,6 +3461,7 @@ impl Render for Reader {
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
             .children(self.print_overlay(&t, window, cx))
             .when(self.more, |d| d.child(self.more_menu(&t, cx)))
+            .children(self.update_overlay(&t, cx))
             .children(self.ask_save_overlay(&t, cx))
     }
 }
@@ -3648,6 +3673,18 @@ pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::
         }
     })
     .detach();
+}
+
+/// The rest of the files given at start, in tabs of their own.
+pub fn open_more(window: gpui::WindowHandle<Reader>, paths: Vec<PathBuf>, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    let _ = window.update(cx, |r, _, cx| {
+        for p in paths {
+            r.open(p, cx);
+        }
+    });
 }
 
 pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Option<gpui::WindowHandle<Reader>> {

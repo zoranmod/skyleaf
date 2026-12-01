@@ -18,6 +18,7 @@ mod select;
 mod settings;
 mod theme;
 mod trace;
+mod update;
 
 use std::path::PathBuf;
 
@@ -25,9 +26,20 @@ use gpui::{App, Application};
 
 fn main() {
     trace::mark("main");
-    // the first argument that isn't a switch: the file ("Open with", drag onto the exe, command line)
-    let path = std::env::args_os().skip(1).map(PathBuf::from).find(|p| !p.to_string_lossy().starts_with("--"));
-    let path = path.map(|p| std::path::absolute(&p).unwrap_or(p));
+    // started by an update: the old Skyleaf finishes closing first
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
+        update::wait_for(pid);
+    }
+    std::thread::spawn(update::clean_up);
+    // the arguments that aren't switches: the files ("Open with", drag onto the exe, command line;
+    // after an update, every file that was open)
+    let mut paths: Vec<PathBuf> = args
+        .into_iter()
+        .filter(|p| !p.to_string_lossy().starts_with("--"))
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .collect();
+    let path = (!paths.is_empty()).then(|| paths.remove(0));
     // a Skyleaf already running takes the file, in a new tab
     let inbox = match ipc::start(path.as_deref()) {
         ipc::Start::Forwarded => return,
@@ -55,6 +67,9 @@ fn main() {
         })
         .detach();
         let window = app::new_window(cx, worker, path, settings);
+        if let Some(window) = window {
+            app::open_more(window, paths, cx);
+        }
         if let (Some(window), Some(inbox)) = (window, inbox) {
             app::listen(window, inbox, cx);
         }

@@ -48,11 +48,17 @@ pub struct Settings {
     pub night: bool,
     /// Recent files in the empty window.
     pub recent: bool,
+    /// Look for a new version once a day.
+    pub updates: bool,
+    /// When that was last done (seconds since 1970).
+    pub update_checked: u64,
+    /// A version the user chose to skip (not offered by the daily check).
+    pub update_skip: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, updates: true, update_checked: 0, update_skip: String::new() }
     }
 }
 
@@ -74,6 +80,9 @@ impl Settings {
                 "zoom" => s.zoom = Zoom::from_key(v),
                 "night" => s.night = v == "1",
                 "recent" => s.recent = v != "0",
+                "updates" => s.updates = v != "0",
+                "update_checked" => s.update_checked = v.parse().unwrap_or(0),
+                "update_skip" => s.update_skip = v.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(24).collect(),
                 _ => {}
             }
         }
@@ -85,14 +94,17 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.width,
             self.height,
             self.maximized as u8,
             self.zoom.key(),
             self.night as u8,
-            self.recent as u8
+            self.recent as u8,
+            self.updates as u8,
+            self.update_checked,
+            self.update_skip
         )
     }
 
@@ -127,7 +139,7 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");

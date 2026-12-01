@@ -1,6 +1,6 @@
 [package]
 name = "skyleaf"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Skyleaf: a small, fast PDF reader for Windows"
 license = "Apache-2.0"
@@ -20,6 +20,8 @@ features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Printing",
+  "Win32_Networking_WinHttp",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Xps",
   "Win32_System_DataExchange",

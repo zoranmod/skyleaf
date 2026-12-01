@@ -107,6 +107,15 @@ impl Reader {
                 this.show_toast(text.into(), cx);
             })))
             .child(separator(t))
+            .child(item("mm-update", "Check for updates", "", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.check_updates(false, cx);
+            })))
+            .child(item("mm-update-daily", "Check daily", "", Some(self.settings.updates), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_daily_updates(cx);
+            })))
+            .child(separator(t))
             .child(div().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
     }
 
