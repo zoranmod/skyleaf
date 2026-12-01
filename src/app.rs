@@ -290,7 +290,8 @@ struct Side {
     t: f32,
     target: f32,
     last_step: Option<Instant>,
-    /// The last scroll or approach to the left edge; it hides HIDE_AFTER later.
+    /// The last approach to the left edge (scrolling leaves the panel alone); it hides
+    /// HIDE_AFTER later.
     poked: Instant,
     hovered: bool,
     hide_pending: bool,
@@ -2126,7 +2127,6 @@ impl Reader {
 
     /// Scroll by (dx, dy) device pixels; `smooth` glides there (wheel notches, keys).
     fn scroll_by(&mut self, dx: f64, dy: f64, smooth: bool, cx: &mut Context<Self>) {
-        self.poke_side(cx);
         let from = if smooth { self.t.target.unwrap_or(self.t.scroll) } else { self.t.scroll };
         self.scroll_to((from.0 + dx, from.1 + dy), smooth, cx);
     }
@@ -2405,13 +2405,11 @@ impl Reader {
                 cx.notify();
             }
             Drag::Pan { mouse, scroll } => {
-                self.poke_side(cx);
                 let dx = (f32::from(ev.position.x) - mouse.0) * self.scale;
                 let dy = (f32::from(ev.position.y) - mouse.1) * self.scale;
                 self.scroll_to((scroll.0 - dx as f64, scroll.1 - dy as f64), false, cx);
             }
             Drag::Thumb { grab } => {
-                self.poke_side(cx);
                 let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
                 let (_, vh) = self.view_dev();
                 let max = (l.height as f64 - vh).max(0.0);

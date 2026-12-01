@@ -38,9 +38,9 @@ The exe is not code-signed yet, so Windows SmartScreen or Defender may warn the 
   right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End. Click the page
   number in the bottom bar (or Ctrl+G) to type the page to go to. Each PDF reopens where you left
   it (`%APPDATA%\Skyleaf\positions.txt`).
-- **Side panel:** while you scroll (or move the pointer to the left edge) small pages slide in
-  from the left, the current one marked; click one to go there. If the PDF has an outline, a
-  Contents tab lists its chapters. The panel slides away a moment after you stop.
+- **Side panel:** move the pointer to the left edge and small pages slide in, the current one
+  marked; click one to go there. If the PDF has an outline, a Contents tab lists its chapters.
+  The panel slides away a moment after the pointer leaves it; scrolling never brings it out.
 - **Text:** drag over text to select it (across pages too), double-click a word, triple-click a
   line, Ctrl+A for everything; Ctrl+C or right-click → Copy. Scanned pages have no text to select.
 - **Links:** a table of contents and other links inside the PDF jump to their page; web and e-mail
