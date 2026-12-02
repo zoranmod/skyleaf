@@ -1,13 +1,15 @@
 //! Geometry is expressed in screen device pixels. Windows sizes the outer rectangle, while the
 //! renderer fills the client rectangle. Keep the invisible resize borders out of the paper maths.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::core::{BOOL, s, w};
 
 pub(super) fn width(r: RECT) -> i32 {
     r.right - r.left
@@ -28,6 +30,40 @@ pub(super) fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
     let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     unsafe { GetWindowPlacement(hwnd, &mut p) }.ok()?;
     Some(p)
+}
+
+/// Windows 10 1903 added the shell's authoritative Snap query. Keep 1703 loadable:
+/// its restore rectangle differs in size from the live window after Aero Snap.
+pub(super) fn arranged(hwnd: HWND) -> bool {
+    type Query = unsafe extern "system" fn(HWND) -> BOOL;
+    static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+    if let Some(query) = QUERY.get_or_init(|| unsafe {
+        let user = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user, s!("IsWindowArranged"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, Query>(proc))
+    }) {
+        return unsafe { query(hwnd) }.as_bool();
+    }
+    let mut r = RECT::default();
+    let (Some(wp), Some(work)) = (placement(hwnd), super::work_area(hwnd)) else { return false };
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() || wp.showCmd != SW_SHOWNORMAL.0 as u32 {
+        return false;
+    }
+    // Workspace and screen coordinates can have different origins; their dimensions agree.
+    // A free SetWindowPos changes the normal dimensions as well as the actual dimensions.
+    let c = client_rect(hwnd).unwrap_or(r);
+    legacy_snap_bounds(c, r, wp.rcNormalPosition, work)
+}
+
+fn legacy_snap_bounds(c: RECT, r: RECT, normal: RECT, work: RECT) -> bool {
+    let aligned = [c.left.abs_diff(work.left), c.right.abs_diff(work.right),
+        c.top.abs_diff(work.top), c.bottom.abs_diff(work.bottom)];
+    (width(r).abs_diff(width(normal)) > 2 || height(r).abs_diff(height(normal)) > 2)
+        && aligned.into_iter().filter(|&d| d <= 2).count() >= 2
+}
+
+fn shell_owns(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd) }.as_bool() || arranged(hwnd)
 }
 
 fn frame(hwnd: HWND) -> Option<RECT> {
@@ -130,22 +166,49 @@ impl Paper {
 }
 
 const PLACE: u32 = WM_APP + 0x34c;
+const CHECK_ZONE: u32 = PLACE + 1;
 const SUBCLASS: usize = 0x534b50;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Client(RECT),
+    /// Explicit transition between the regular reader and paper, including leaving maximized.
+    Animation(RECT),
     Restore(WINDOWPLACEMENT),
 }
 
+#[derive(Default)]
 struct NativeState {
     attached: Cell<bool>,
     pending: Cell<Option<Command>>,
     applying: Cell<bool>,
     paper: Cell<Option<Paper>>,
     drag: Cell<Option<RECT>>,
+    drag_from_zone: Cell<bool>,
     interrupted: Cell<bool>,
-    new_work_area: Cell<bool>,
+    recheck_shape: Cell<bool>,
+    shell: Cell<bool>,
+    checking: Cell<bool>,
+}
+
+impl NativeState {
+    fn positioning(&self) -> bool {
+        // SetWindowPlacement can synchronously present a temporary restore rectangle before
+        // maximizing. Its command has already been dequeued during both nested WM_SIZEs.
+        self.applying.get() || self.pending.get().is_some()
+    }
+
+    fn observe_shell(&self, hwnd: HWND) {
+        if unsafe { IsIconic(hwnd) }.as_bool() { return }
+        let docked = shell_owns(hwnd);
+        if self.shell.replace(docked) == docked { return }
+        if docked && !self.applying.get() && self.paper.get().is_some() {
+            self.pending.set(None);
+            self.interrupted.set(true);
+        }
+        // Entering an identically-sized zone may have produced no WM_SIZE to redraw it.
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
 }
 
 /// Only installed for the lifetime of a paper-shaped window. The subclass owns one Rc until
@@ -159,12 +222,8 @@ impl PaperWindow {
     pub(super) fn attach(hwnd: HWND) -> Option<Self> {
         let state = Rc::new(NativeState {
             attached: Cell::new(true),
-            pending: Cell::new(None),
-            applying: Cell::new(false),
-            paper: Cell::new(None),
-            drag: Cell::new(None),
-            interrupted: Cell::new(false),
-            new_work_area: Cell::new(false),
+            shell: Cell::new(shell_owns(hwnd)),
+            ..Default::default()
         });
         let raw = Rc::into_raw(state.clone());
         if !unsafe { SetWindowSubclass(hwnd, Some(paper_proc), SUBCLASS, raw as usize) }.as_bool() {
@@ -177,17 +236,20 @@ impl PaperWindow {
     pub(super) fn moving(&self) -> bool {
         self.state.drag.get().is_some()
     }
+    pub(super) fn shell_owns(&self) -> bool {
+        self.state.shell.get()
+    }
     pub(super) fn interrupted(&self) -> bool {
         self.state.interrupted.replace(false)
     }
-    pub(super) fn pending(&self) -> bool {
-        self.state.pending.get().is_some()
+    pub(super) fn positioning(&self) -> bool {
+        self.state.positioning()
     }
     pub(super) fn paper(&self, p: Option<Paper>) {
         self.state.paper.set(p);
     }
-    pub(super) fn work_area_changed(&self) -> bool {
-        self.state.new_work_area.replace(false)
+    pub(super) fn shape_changed(&self) -> bool {
+        self.state.recheck_shape.replace(false)
     }
     pub(super) fn cancel(&self) {
         self.state.pending.set(None);
@@ -221,11 +283,28 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
     unsafe { Rc::increment_strong_count(raw) };
     let state = unsafe { Rc::from_raw(raw) };
     match msg {
+        CHECK_ZONE => {
+            state.checking.set(false);
+            state.observe_shell(hwnd);
+            return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGED => {
+            // Synchronize the first resize presentation when the flag is already observable.
+            // Some shell paths publish arranged state after WM_WINDOWPOSCHANGED returns.
+            if !state.applying.get() || state.shell.get() { state.observe_shell(hwnd); }
+            if !state.applying.get() && !state.checking.replace(true)
+                && unsafe { PostMessageW(Some(hwnd), CHECK_ZONE, WPARAM(0), LPARAM(0)) }.is_err()
+            {
+                state.checking.set(false);
+            }
+        }
         PLACE => {
-            state.applying.set(true);
+            let was_applying = state.applying.replace(true);
             match state.pending.take() {
-                Some(Command::Client(r)) => unsafe {
-                    if IsZoomed(hwnd).as_bool()
+                Some(Command::Client(_)) if unsafe { IsIconic(hwnd) }.as_bool() || shell_owns(hwnd) => {}
+                Some(cmd @ (Command::Client(r) | Command::Animation(r))) => unsafe {
+                    if matches!(cmd, Command::Client(_)) { state.recheck_shape.set(true); }
+                    if matches!(cmd, Command::Animation(_)) && shell_owns(hwnd)
                         && let Some(mut wp) = placement(hwnd)
                     {
                         // Restore straight into the first animation frame. SW_RESTORE would
@@ -250,20 +329,25 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
                 },
                 None => {}
             }
-            state.applying.set(false);
+            state.applying.set(was_applying);
             return LRESULT(0);
         }
         WM_ENTERSIZEMOVE => {
             state.pending.set(None);
             state.drag.set(client_rect(hwnd));
+            state.drag_from_zone.set(state.shell.get() || shell_owns(hwnd));
             state.interrupted.set(true);
         }
         WM_EXITSIZEMOVE => {
             state.drag.set(None);
-            state.new_work_area.set(true);
+            state.drag_from_zone.set(false);
+            state.recheck_shape.set(true);
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
-        WM_DPICHANGED | WM_DISPLAYCHANGE => state.new_work_area.set(true),
-        WM_SIZING if l.0 != 0 => {
+        WM_DPICHANGED | WM_DISPLAYCHANGE => state.recheck_shape.set(true),
+        // A divider drag may clear the arranged flag before the native gesture ends.
+        // Its starting rectangle is the shell zone and cannot anchor a paper resize.
+        WM_SIZING if l.0 != 0 && !state.drag_from_zone.get() && !shell_owns(hwnd) => {
             if let (Some(p), Some(work), Some(f), Some(start)) =
                 (state.paper.get(), super::work_area(hwnd), frame(hwnd), state.drag.get().or_else(|| client_rect(hwnd)))
             {
@@ -273,22 +357,13 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
             }
         }
         WM_GETMINMAXINFO if l.0 != 0 => {
-            if state.applying.get() || state.paper.get().is_none() {
-                // Intermediate animation frames need not have the final aspect or attain
-                // the normal reader's minimum width yet, particularly when leaving fit-page.
-                let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
-                let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
-                info.ptMinTrackSize = POINT { x: 1, y: 1 };
-                return result;
-            }
-            if let (Some(p), Some(work), Some(f)) = (state.paper.get(), super::work_area(hwnd), frame(hwnd)) {
-                let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
-                let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
-                let (min, max) = p.limits(work);
-                info.ptMinTrackSize = POINT { x: min + f.left + f.right, y: p.height(min, work) + f.top + f.bottom };
-                info.ptMaxTrackSize = POINT { x: max + f.left + f.right, y: p.height(max, work) + f.top + f.bottom };
-                return result;
-            }
+            // The shell asks this *before* marking a window arranged. Applying the paper's
+            // aspect here would exclude valid quarter/custom zones. WM_SIZING limits a free
+            // manual drag separately, while Windows keeps its normal monitor tracking maxima.
+            let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+            let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize = POINT { x: 1, y: 1 };
+            return result;
         }
         WM_NCDESTROY if state.attached.replace(false) => unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(paper_proc), SUBCLASS);
@@ -306,6 +381,21 @@ mod tests {
     const LANDSCAPE: Paper = Paper { ratio: 0.625, min_width: 120, max_width: 4000 };
     const WORK: RECT = RECT { left: -1700, top: 40, right: -100, bottom: 1040 };
     const START: RECT = RECT { left: -1300, top: 200, right: -820, bottom: 500 };
+
+    #[test]
+    fn nested_restore_sizes_keep_the_reading_anchor_until_setwindowplacement_returns() {
+        let state = NativeState::default();
+        state.pending.set(Some(Command::Restore(WINDOWPLACEMENT {
+            showCmd: SW_MAXIMIZE.0 as u32, rcNormalPosition: START, ..Default::default()
+        })));
+        assert!(state.positioning());
+        state.applying.set(true);
+        assert!(matches!(state.pending.take(), Some(Command::Restore(_))));
+        // The restored and maximized WM_SIZEs both run synchronously inside this call.
+        assert!(state.positioning());
+        state.applying.set(false);
+        assert!(!state.positioning());
+    }
 
     #[test]
     fn all_eight_handles_preserve_paper_and_the_opposite_edge() {
@@ -365,5 +455,16 @@ mod tests {
         let r = LANDSCAPE.at(-500, 1000, 1, WORK);
         assert_eq!(width(r), LANDSCAPE.min_width);
         assert!(r.bottom <= WORK.bottom && r.right <= WORK.right);
+    }
+
+    #[test]
+    fn legacy_snap_uses_the_restore_size_and_work_area_edges() {
+        let quarter = RECT { left: -1699, top: 40, right: -970, bottom: 510 };
+        assert!(legacy_snap_bounds(quarter, quarter, START, WORK));
+        assert!(!legacy_snap_bounds(quarter, quarter, quarter, WORK)); // ordinary SetWindowPos
+        let moved = RECT { left: 300, right: 780, top: 0, bottom: 300 };
+        assert!(!legacy_snap_bounds(START, START, moved, WORK)); // only the origin changed
+        let free = RECT { top: 40, bottom: 800, ..START };
+        assert!(!legacy_snap_bounds(free, free, START, WORK)); // one edge touches
     }
 }

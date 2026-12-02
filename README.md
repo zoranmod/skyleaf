@@ -53,16 +53,22 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   Press Esc or Ctrl+Shift+F to return to the previous window. Choose **Start in clean view**
   from ⋯ to open documents this way.
 - **Clean view controls** — Move to the top for the grip. Drag the file name or Alt+drag the
-  page to move the window. The right edge reveals a draggable scroll thumb. The left edge
-  opens thumbnails beside the paper when there is room, or inside it on a crowded monitor.
-  Ctrl+G lets you enter a page number.
+  page to move the window. The right edge reveals a draggable scroll thumb. At the left edge,
+  small sheets appear beside the paper, or over it when there is no room outside. A thin
+  outline marks the page you are reading. Hover a sheet for its number or choose **Contents**
+  to open a document's outline.
+- **Snap a clean window** — Drag it to a screen edge or press Win+Arrow. On Windows 11,
+  hover over the grip's maximize button or press Win+Z to choose a Snap Layout. Each page
+  fits in the chosen zone. Drag the window out of the zone to return to the paper shape.
 - **Pin on top** — Press Ctrl+Shift+T, click the pin on the grip, or choose **Pin on top**
   from ⋯. Turn on **Fade when pinned** to fade the paper when the pointer leaves. It returns
   to full opacity when you point to the paper or thumbnails, move or resize the reader,
   or open a dialog.
 - **Side panel:** move the pointer to the left edge and small pages slide in, the current one
   marked; click one to go there. If the PDF has an outline, a Contents tab lists its chapters.
-  The panel slides away a moment after the pointer leaves it; scrolling never brings it out.
+  The panel slides away a moment after the pointer leaves it. Turn off **Show page thumbnails**
+  in ⋯ to disable the left-edge panel in both views. Ctrl+G and the page number still let you
+  jump to a page.
 - **Text:** drag over text to select it (across pages too), double-click a word, triple-click a
   line, Ctrl+A for everything; Ctrl+C or right-click → Copy. Scanned pages have no text to select.
 - **Links:** a table of contents and other links inside the PDF jump to their page; web and e-mail

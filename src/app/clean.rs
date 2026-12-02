@@ -1,8 +1,8 @@
 //! Clean view and pinning.
 //!
 //! Clean view shows only the pages: no title bar, tabs or size bar. A small grip floats in at the
-//! top when the pointer comes near (it moves the window and holds pin, fade, More, back and
-//! close), the scroll line shows while scrolling or near the right edge, and the small pages fly
+//! top when the pointer comes near (it moves the window and holds pin, fade, More, back,
+//! maximize/Snap and close), the scroll line shows while scrolling or near the right edge, and the small pages fly
 //! out to the left of the window, in a little window of their own, where the screen has room.
 //!
 //! Pinned, the window stays above the others; with "Fade when pinned" it fades to a ghost while
@@ -58,7 +58,9 @@ use paper_window::{Command, Paper, client_rect, height, placement, width};
 pub(super) struct Before {
     client: RECT,
     placement: WINDOWPLACEMENT,
+    arranged: bool,
     normal_size: (f32, f32),
+    scale: f32,
     doc: u64,
     fit: Fit,
     zoom: f32,
@@ -80,6 +82,7 @@ pub(super) struct CleanAnim {
     last_width: i32,
     final_posted: bool,
     restored: bool,
+    keep_placement: bool,
 }
 
 const ANIM: Duration = Duration::from_millis(240);
@@ -153,6 +156,9 @@ impl Reader {
         let Some(native) = self.paper_window.as_ref() else { return false };
         native.cancel();
         let to = sheet.at(paper.0, paper.1, pb.w, work);
+        let arranged = paper_window::arranged(hwnd);
+        self.clean_float_width = width(to) as f32 / self.scale;
+        self.clean_undocking = false;
         self.clean_work_height = height(work);
         let paper_h = (width(to) as f64 * sheet.ratio).round().max(1.0) as i32;
         // If the new window reaches the work-area boundary before it reaches the paper,
@@ -169,21 +175,30 @@ impl Reader {
             let mut outer = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
             let normal = wp.rcNormalPosition;
-            let normal_size = if unsafe { IsZoomed(hwnd) }.as_bool() {
+            let normal_size = if arranged || unsafe { IsZoomed(hwnd) }.as_bool() {
                 ((width(normal) - (width(outer) - width(from))) as f32 / self.scale,
                  (height(normal) - (height(outer) - height(from))) as f32 / self.scale)
             } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
             let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
-            self.before_clean = Some(Before { client: from, placement: wp, normal_size, doc: self.t.doc_id,
+            self.before_clean = Some(Before { client: from, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
                 fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth: (to.top - final_y) as f64 / paper_h as f64 });
         }
         self.split = None;
         self.t.target = None;
         self.clean_shape = None;
         native.paper(Some(sheet));
-        self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
-            paper_from: paper, paper_to: (final_x, final_y), first_width: pb.w, last_width: width(to),
-            final_posted: false, restored: false });
+        if arranged {
+            // Preserve the existing snap group, including its restore bounds and neighbouring windows.
+            self.clean_zone = true;
+            self.clean_padding = (0, 0);
+            self.clean_side_padding = (0, 0);
+            self.clean_anim = None;
+        } else {
+            self.clean_zone = false;
+            self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
+                paper_from: paper, paper_to: (final_x, final_y), first_width: pb.w, last_width: width(to),
+                final_posted: false, restored: false, keep_placement: false });
+        }
         set_border(hwnd, false);
         true
     }
@@ -201,7 +216,8 @@ impl Reader {
         let to = before.client;
         let same_doc = self.t.doc_id == before.doc;
         let target_zoom = if same_doc { before.zoom } else { self.t.zoom };
-        let last_width = self.paper_geometry(page).map_or(pw, |(unit, _)| (unit * target_zoom).round().max(1.0) as i32);
+        let last_width = self.paper_geometry(page).map_or(pw,
+            |(unit, _)| (unit * (before.scale / self.scale) * target_zoom).round().max(1.0) as i32);
         self.split = before.split.and_then(|(mut s, other)| {
             let companion = if self.t.doc_id == other {
                 s.live_left = !s.live_left;
@@ -210,7 +226,9 @@ impl Reader {
             s.other = self.tabs.iter().enumerate().find(|(i,t)| *i != self.cur && t.doc_id == companion)?.0;
             Some(s)
         });
-        let depth = (from.top - paper.1) as f64 / ph.max(1) as f64;
+        let depth = if self.clean_zone {
+            if same_doc && page == before.page { before.entry_depth } else { 0.0 }
+        } else { (from.top - paper.1) as f64 / ph.max(1) as f64 };
         let target_h = ph as f64 * last_width as f64 / pw.max(1) as f64;
         let screen_target = if same_doc && before.page == page {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
@@ -218,21 +236,22 @@ impl Reader {
             let left = self.split.filter(|s| !s.live_left).map_or(0, |s| (width(to) as f32 * s.ratio).round() as i32);
             let pane_w = self.split.map_or(width(to), |s| (width(to) as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);
             (to.left + left + (pane_w - last_width) / 2,
-             to.top + ((TITLE_H + layout::TOP) * self.scale).round() as i32 - (depth * target_h).round() as i32)
+             to.top + ((TITLE_H + layout::TOP) * before.scale).round() as i32 - (depth * target_h).round() as i32)
         };
         native.paper(None);
         self.t.target = None;
+        let keep_placement = from == to && native.shell_owns()
+            && (before.arranged || before.placement.showCmd == SW_MAXIMIZE.0 as u32);
         self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
             paper_from: paper, paper_to: screen_target, first_width: pw, last_width,
-            final_posted: false, restored: false });
+            final_posted: false, restored: keep_placement || before.arranged, keep_placement });
     }
 
     pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
         self.reset_clean_controls();
         self.more = false;
         self.menu = None;
-        self.t.side.target = 0.0;
-        self.t.side.t = 0.0;
+        self.hide_side();
         self.wanted.clear();
         if self.clean {
             self.leave_paper();
@@ -270,7 +289,9 @@ impl Reader {
         }
         if !a.final_posted {
             let done = a.start.elapsed() >= ANIM;
-            native.post(Command::Client(if done { a.to } else { a.rect() }));
+            if !a.keep_placement {
+                native.post(Command::Animation(if done { a.to } else { a.rect() }));
+            }
             a.final_posted = done;
         }
         window.request_animation_frame();
@@ -288,8 +309,23 @@ impl Reader {
         self.clean_padding = (0, 0);
         self.clean_side_padding = (0, 0);
         self.clean_work_height = 0;
+        self.clean_zone = false;
+        self.clean_undocking = false;
+        self.clean_zone_anchor = None;
         self.clean_anim = None;
         set_border(HWND(self.hwnd as *mut _), true);
+    }
+
+    pub(super) fn update_clean_zone(&mut self) {
+        if !self.clean || self.clean_anim.is_some() { return }
+        let Some(native) = &self.paper_window else { return };
+        let docked = native.shell_owns();
+        if docked == self.clean_zone { return }
+        self.clean_zone = docked;
+        self.clean_undocking = !docked;
+        self.clean_shape = None;
+        self.clean_padding = (0, 0);
+        self.clean_side_padding = (0, 0);
     }
 
     /// Run after layout so the last real client rectangle and document anchor have both landed.
@@ -300,7 +336,7 @@ impl Reader {
         }
         let Some(native) = self.paper_window.as_ref() else { return };
         if let Some(a) = &mut self.clean_anim {
-            if !a.final_posted || native.pending() { return }
+            if !a.final_posted || native.positioning() { return }
             if !self.clean {
                 if !a.restored {
                     if let Some(b) = &self.before_clean { native.post(Command::Restore(b.placement)); }
@@ -315,8 +351,8 @@ impl Reader {
             self.clean_anim = None;
             window.request_animation_frame();
         }
-        if !self.clean || native.moving() || native.pending() { return }
-        if native.work_area_changed() { self.clean_shape = None; }
+        if !self.clean || self.clean_zone || native.moving() || native.positioning() { return }
+        if native.shape_changed() { self.clean_shape = None; }
         let Some((_, l)) = &self.t.layout else {
             native.paper(None);
             self.clean_shape = None;
@@ -324,15 +360,18 @@ impl Reader {
         };
         let page = l.page_at(self.t.scroll.1.floor() as i32);
         let key = (self.t.doc_id, self.t.rot, page, self.scale.to_bits());
-        if self.clean_shape == Some(key) { return }
+        if self.clean_shape == Some(key) && !self.clean_undocking { return }
         let Some((_, sheet)) = self.paper_geometry(page) else { return };
         self.clean_shape = Some(key);
         native.paper(Some(sheet));
         let hwnd = HWND(self.hwnd as *mut _);
         if let (Some(c), Some(work)) = (client_rect(hwnd), work_area(hwnd)) {
             self.clean_work_height = height(work);
-            let to = sheet.at(c.left, c.top, width(c), work);
-            if (width(to) != width(c) || height(to) != height(c)) && !unsafe { IsZoomed(hwnd) }.as_bool() {
+            let w = if self.clean_undocking { (self.clean_float_width * self.scale).round() as i32 } else { width(c) };
+            self.clean_undocking = false;
+            self.clean_float_width = w as f32 / self.scale;
+            let to = sheet.at(c.left, c.top, w, work);
+            if width(to) != width(c) || height(to) != height(c) {
                 native.post(Command::Client(to));
             }
         }
@@ -374,7 +413,7 @@ impl Reader {
     pub(super) fn zoom_paper(&self, new_zoom: Option<f32>) -> bool {
         let Some(native) = &self.paper_window else { return false };
         if !self.clean { return false }
-        if self.clean_moving() { return true }
+        if self.clean_zone || native.shell_owns() || self.clean_moving() { return true }
         let hwnd = HWND(self.hwnd as *mut _);
         if let (Some(c), Some(work), Some((unit,sheet))) = (client_rect(hwnd), work_area(hwnd), self.paper_geometry(self.current_page())) {
             let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
@@ -538,14 +577,14 @@ impl Reader {
         }
     }
 
-    /// A narrow sheet keeps a full draggable name row above the five controls.
-    fn grip_button_rows(&self) -> usize {
-        if self.win.0 >= 244.0 {
+    /// A narrow sheet keeps a full draggable name row above the six controls.
+    pub(super) fn grip_button_rows(&self) -> usize {
+        if self.win.0 >= 276.0 {
             return 0;
         }
         // 12 px window inset, 8 px of border and padding, 22 px buttons, 2 px gaps.
-        let columns = ((self.win.0 - 18.0) / 24.0).floor().clamp(1.0, 5.0) as usize;
-        5usize.div_ceil(columns)
+        let columns = ((self.win.0 - 18.0) / 24.0).floor().clamp(1.0, 6.0) as usize;
+        6usize.div_ceil(columns)
     }
 
     pub(super) fn grip_bottom(&self) -> f32 {
@@ -630,6 +669,16 @@ impl Reader {
             .and_then(|d| d.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "Skyleaf".into());
         let compact = self.grip_button_rows() != 0;
+        let maximized = unsafe { IsZoomed(HWND(self.hwnd as *mut _)) }.as_bool();
+        let (hover, pressed) = (t.hover, t.pressed);
+        // Returning HTMAXBUTTON lets Windows offer its own Snap Layouts over this grip.
+        let max_button = div().id("grip-max").flex_none().flex().items_center().justify_center()
+            .w(px(if compact { 22.0 } else { 30.0 })).h(px(if compact { 24.0 } else { 26.0 }))
+            .rounded(px(6.0)).text_color(t.text2)
+            .hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
+            .window_control_area(WindowControlArea::Max)
+            .child(div().font_family(CAPTION_FONT).text_size(px(10.0))
+                .child(if maximized { "\u{E923}" } else { "\u{E922}" }));
         let button = |id: &'static str, icon_name: &'static str, tip_text: &str, on: bool, cx: &mut Context<Self>, f: fn(&mut Reader, &mut Window, &mut Context<Reader>)| {
             let (w, h) = if compact { (22.0, 24.0) } else { (30.0, 26.0) };
             self.ghost(id, t, w, h, true, on, tip_text.into(), |c| icon(icon_name, 15.0, c).into_any_element(), cx, f)
@@ -645,6 +694,7 @@ impl Reader {
                 cx.notify();
             }))
             .child(button("grip-exit", "clean", "Leave clean view (Ctrl+Shift+F, Esc)", false, cx, |r, _, cx| r.toggle_clean(cx)))
+            .child(max_button)
             .child(button("grip-close", "close", "Close", false, cx, |r, w, cx| {
                 if r.request_close_window(w, cx) {
                     w.remove_window();

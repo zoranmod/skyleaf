@@ -151,6 +151,10 @@ impl Reader {
                 close(this);
                 this.toggle_ghost(cx);
             })))
+            .child(item("mm-thumbnails", "Show page thumbnails", "", Some(self.settings.thumbnails), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_thumbnails(cx);
+            })))
             .child(separator(t))
             .child(item("mm-update", "Check for updates", "", None, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);

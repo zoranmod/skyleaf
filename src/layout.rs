@@ -80,6 +80,28 @@ pub fn paper_layout(pts: &[(f32, f32)], rotated: bool, paper_w: i32) -> Layout {
     Layout { pages, width: paper_w, height: y }
 }
 
+/// Windows owns this viewport. Give each sheet one viewport of scroll travel and fit it on
+/// both axes. Navigation to the start of a slot therefore centres the complete sheet.
+pub fn snap_layout(pts: &[(f32, f32)], rotated: bool, view_w: i32, slot_h: i32) -> Layout {
+    let mut top = 0;
+    let pages = pts.iter().map(|&(w, h)| {
+        let (w, h) = if rotated { (h, w) } else { (w, h) };
+        let (w, h) = (f64::from(w).max(0.01), f64::from(h).max(0.01));
+        let fit = (f64::from(view_w) / w).min(f64::from(slot_h) / h);
+        let w = ((w * fit).round() as i32).clamp(1, view_w);
+        let h = ((h * fit).round() as i32).clamp(1, slot_h);
+        let p = PageBox { x: (view_w - w) / 2, y: top + (slot_h - h) / 2, w, h };
+        top += slot_h;
+        p
+    }).collect();
+    Layout { pages, width: view_w, height: top }
+}
+
+pub fn snap_slot_height(pages: usize, view_h: i32) -> i32 {
+    // Preserve the same tile-prefetch headroom as a free paper window for extreme PDFs.
+    view_h.clamp(1, ((1usize << 30) / pages.max(1)).max(1) as i32)
+}
+
 /// The largest zoom at which a document with pages `total_h` points tall in all stays well within
 /// i32 device pixels (a very long document at a deep zoom would otherwise overflow).
 pub fn max_zoom_for(total_h: f32, pages: usize, scale: f32) -> f32 {
@@ -250,6 +272,27 @@ mod tests {
         assert_eq!(l.page_at(third), 2);
         let tall_last = paper_layout(&[(100.0, 60.0), (100.0, 400.0)], false, 430);
         assert_eq!(tall_last.paper_scroll_limit(1376), f64::from(tall_last.height - 1376));
+    }
+
+    #[test]
+    fn shell_zones_centre_whole_mixed_sheets_and_reach_the_last_page() {
+        let pts = [A4, (1191.0, 842.0), (312.0, 2200.0)];
+        for (w, h) in [(1279, 1376), (1280, 689), (791, 1093), (2560, 1376), (1, 11)] {
+            for turned in [false, true] {
+                let l = snap_layout(&pts, turned, w, snap_slot_height(pts.len(), h));
+                assert_eq!(l.max_scroll(w, h), (0.0, (2 * h) as f64));
+                for (i, p) in l.pages.iter().enumerate() {
+                    let y = p.y - i as i32 * h;
+                    assert!((2 * p.x + p.w - w).abs() <= 1 && (2 * y + p.h - h).abs() <= 1);
+                    assert!(p.w <= w && p.h <= h && (p.w == w || p.h == h));
+                    let (a, b) = pts[i];
+                    let ratio = if turned { b / a } else { a / b };
+                    assert!((p.w as f32 - p.h as f32 * ratio).abs() <= ratio.max(1.0));
+                    assert!(l.visible(i as i32 * h, (i as i32 + 1) * h).contains(&i));
+                }
+            }
+        }
+        assert!((snap_slot_height(2_000_000, 32768) as i64) * 2_000_000 <= 1 << 30);
     }
 
     #[test]

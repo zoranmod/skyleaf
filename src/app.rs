@@ -42,6 +42,7 @@ mod forms_ui;
 mod menus;
 mod clean;
 mod flyout;
+mod thumbnail_strip;
 mod print_dialog;
 mod updates;
 use forms_ui::AskSave;
@@ -308,13 +309,14 @@ struct Side {
     /// HIDE_AFTER later.
     poked: Instant,
     hovered: bool,
-    hide_pending: bool,
     contents: bool,
     pages: UniformListScrollHandle,
+    /// Variable-height rows, allocated only when the clean thumbnail strip is first drawn.
+    sheets: Option<thumbnail_strip::SheetList>,
     toc: UniformListScrollHandle,
     followed: Option<(usize, bool)>,
     thumbs: HashMap<u32, Thumb>,
-    wanted: Vec<(u64, u32, i32, i32, u8)>,
+    wanted: Vec<ThumbnailRequest>,
     outline: Option<Arc<Vec<OutlineItem>>>,
     outline_asked: bool,
 }
@@ -327,6 +329,8 @@ struct Thumb {
     used: u64,
 }
 
+type ThumbnailRequest = (u64, u32, i32, i32, u8);
+
 impl Side {
     fn new() -> Side {
         Side {
@@ -335,9 +339,9 @@ impl Side {
             last_step: None,
             poked: Instant::now(),
             hovered: false,
-            hide_pending: false,
             contents: false,
             pages: UniformListScrollHandle::new(),
+            sheets: None,
             toc: UniformListScrollHandle::new(),
             followed: None,
             thumbs: HashMap::new(),
@@ -372,6 +376,8 @@ struct LayoutKey {
     rot: u8,
     /// Clean view's layout: no margins.
     tight: bool,
+    /// Viewport per centred sheet while Windows owns the outer window.
+    slot_h: i32,
 }
 
 struct PaintTile {
@@ -380,6 +386,31 @@ struct PaintTile {
     w: f32,
     h: f32,
     image: Arc<RenderImage>,
+}
+
+/// Map the edges of a cached tile to the resized page. Neighbours share the same rounded edge.
+fn preview_rect(k: &TileKey, p: layout::PageBox) -> [i32; 4] {
+    let (w, h) = (k.page_w as i32, k.page_h as i32);
+    let (x, y, tw, th) = layout::grid(w, h).rect(w, h, k.tx.into(), k.ty.into());
+    let edge = |n: i32, from: i32, to: i32| ((i64::from(n) * i64::from(to) + i64::from(from / 2)) / i64::from(from)) as i32;
+    [edge(x, w, p.w), edge(y, h, p.h), edge(x + tw, w, p.w), edge(y + th, h, p.h)]
+}
+
+/// A closer intermediate zoom may contain only the first tile. Keep the version that covers
+/// the most visible paper until the new sharp tiles arrive.
+fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> Option<(u32, u32)> {
+    let mut coverage = HashMap::new();
+    for k in keys {
+        let size = (k.page_w, k.page_h);
+        if size == (p.w as u32, p.h as u32) { continue }
+        let [x0, y0, x1, y1] = preview_rect(k, p);
+        let w = (x1.min(view[2]) - x0.max(view[0])).max(0);
+        let h = (y1.min(view[3]) - y0.max(view[1])).max(0);
+        *coverage.entry(size).or_insert(0i64) += i64::from(w) * i64::from(h);
+    }
+    coverage.into_iter().filter(|(_, area)| *area > 0)
+        .max_by_key(|&((w, _), area)| (area, std::cmp::Reverse(w.abs_diff(p.w as u32)), w))
+        .map(|(size, _)| size)
 }
 
 struct PaintPage {
@@ -500,6 +531,7 @@ pub struct Reader {
     bar_near: Option<usize>,
     bar_until: Option<(u64, Instant)>,
     bar_timer: Option<gpui::Task<()>>,
+    side_timer: Option<gpui::Task<()>>,
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
     /// watch running.
     pinned: bool,
@@ -513,6 +545,12 @@ pub struct Reader {
     clean_anim: Option<clean::CleanAnim>,
     paper_window: Option<clean::PaperWindow>,
     clean_shape: Option<(u64, u8, usize, u32)>,
+    clean_zone: bool,
+    /// Reading depth of the floating sheet before the shell fitted it into a zone.
+    clean_zone_anchor: Option<(u64, u8, usize, f64)>,
+    clean_float_width: f32,
+    clean_undocking: bool,
+    synchronized_resize: bool,
     /// Extra paper above/below the first/last sheet when entering at a monitor boundary.
     /// It is consumed monotonically as the reader scrolls away from that boundary.
     clean_padding: (i32, i32),
@@ -694,6 +732,11 @@ impl Reader {
             clean_anim: None,
             paper_window: None,
             clean_shape: None,
+            clean_zone: false,
+            clean_zone_anchor: None,
+            clean_float_width: 0.0,
+            clean_undocking: false,
+            synchronized_resize: false,
             clean_padding: (0, 0),
             clean_side_padding: (0, 0),
             clean_work_height: 0,
@@ -703,6 +746,7 @@ impl Reader {
             bar_near: None,
             bar_until: None,
             bar_timer: None,
+            side_timer: None,
             pinned: false,
             alpha: 255,
             owns_layer: false,
@@ -861,7 +905,11 @@ impl Reader {
     /// Notes where the open document is shown (the page at the top of the view, and how far
     /// down it), so it reopens there.
     fn remember_position(&mut self) {
-        let (Some(doc), Some((_, l))) = (&self.t.doc, &self.t.layout) else { return };
+        let (Some(doc), Some((k, l))) = (&self.t.doc, &self.t.layout) else { return };
+        if k.slot_h > 0 {
+            self.positions.set(&doc.path, self.current_page() as u32, 0.0, self.t.rot);
+            return;
+        }
         let (vw, _) = self.view_dev();
         if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (self.margin_top() * self.scale) as f64) {
             self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32, self.t.rot);
@@ -1014,11 +1062,11 @@ impl Reader {
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
         self.focus_pw = self.t.password.is_some();
         self.focus_doc = !self.focus_pw;
-        self.worker.thumbs(vec![]);
+        if self.settings.thumbnails {
+            self.worker.thumbs(vec![]);
+        }
         self.t.side.wanted.clear();
-        self.t.side.target = 0.0;
-        self.t.side.t = 0.0;
-        self.t.side.hide_pending = false;
+        self.hide_side();
         if self.t.side.outline.is_none() {
             self.t.side.outline_asked = false;
         }
@@ -1273,7 +1321,7 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
-            Msg::Thumb { doc, page, w, h, look, image } if doc == self.t.doc_id => {
+            Msg::Thumb { doc, page, w, h, look, image } if self.settings.thumbnails && doc == self.t.doc_id => {
                 if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, look, image, used: self.frame }) {
                     self.to_drop.push(old.image);
                 }
@@ -1415,6 +1463,12 @@ impl Reader {
         }
         let Some((p, i)) = self.t.find.current.filter(|_| self.t.find.reveal) else { return };
         let Some(page) = l.pages.get(p as usize).copied() else { return };
+        if let Some((k, _)) = &self.t.layout && k.slot_h > 0 {
+            self.t.find.reveal = false;
+            self.t.target = Some((0.0, f64::from(p) * f64::from(k.slot_h)));
+            window.request_animation_frame();
+            return;
+        }
         let (vw, vh) = self.view_dev();
         let margin = (48.0 * self.scale) as f64;
         let bottom = (self.margin_bottom() * self.scale) as f64;
@@ -1459,7 +1513,7 @@ impl Reader {
             (format!("{} / {}{}", f.ordinal(), f.total, if f.searching() { "+" } else { "" }), t.text2)
         };
         let has = f.total > 0;
-        let narrow = self.clean && self.view.0 < 244.0;
+        let narrow = self.clean && self.grip_button_rows() > 0;
         let margin = if narrow { 4.0 } else { 24.0 };
         let width = (self.view.0 - 2.0 * margin).clamp(1.0, 360.0);
         let button_w = if narrow { 20.0 } else { 28.0 };
@@ -1576,6 +1630,10 @@ impl Reader {
     fn follow(&mut self, target: Target, cx: &mut Context<Self>) {
         match target {
             Target::Page { page, y } => {
+                if self.clean_zone {
+                    self.go_to_page(page as usize, cx);
+                    return;
+                }
                 let Some((_, l)) = &self.t.layout else { return };
                 let Some(p) = l.pages.get(page as usize).copied() else { return };
                 let top = (self.margin_top() * self.scale) as f64;
@@ -1880,6 +1938,32 @@ impl Reader {
 
     // ---- side panel ------------------------------------------------------------------------
 
+    fn hide_side(&mut self) {
+        self.side_timer = None;
+        let side = &mut self.t.side;
+        side.target = 0.0;
+        side.t = 0.0;
+        side.hovered = false;
+        side.last_step = None;
+    }
+
+    fn toggle_thumbnails(&mut self, cx: &mut Context<Self>) {
+        self.settings.thumbnails = !self.settings.thumbnails;
+        if !self.settings.thumbnails {
+            self.hide_side();
+            self.worker.thumbs(vec![]);
+            for i in 0..self.tabs.len() {
+                self.with_tab(i, |r| {
+                    r.drop_thumbs();
+                    r.t.side.sheets = None;
+                });
+            }
+        }
+        self.settings.zoom = self.zoom_setting();
+        self.settings.save();
+        self.show_toast(if self.settings.thumbnails { "Page thumbnails on" } else { "Page thumbnails off" }.into(), cx);
+    }
+
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
     fn poke_side(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = &self.t.doc else { return };
@@ -1896,36 +1980,36 @@ impl Reader {
             self.t.side.target = 1.0;
             cx.notify();
         }
-        if !self.t.side.hide_pending {
-            self.t.side.hide_pending = true;
-            let doc_id = self.t.doc_id;
-            cx.spawn(async move |this, cx| loop {
-                cx.background_executor().timer(Duration::from_millis(250)).await;
-                let done = this
-                    .update(cx, |r, cx| {
-                        if r.t.doc_id != doc_id {
-                            return true; // (its tab is no longer shown: switching hid the panel)
+        if self.side_timer.is_none() && !self.t.side.hovered {
+            self.side_timer = Some(cx.spawn(async move |this, cx| {
+                let mut wait = HIDE_AFTER;
+                loop {
+                    cx.background_executor().timer(wait).await;
+                    let next = this.update(cx, |r, cx| {
+                        let remaining = HIDE_AFTER.saturating_sub(r.t.side.poked.elapsed());
+                        if !remaining.is_zero() {
+                            return Some(remaining);
                         }
-                        if r.t.side.hovered || r.drag.is_some() || r.t.side.poked.elapsed() < HIDE_AFTER {
-                            return false;
+                        if r.drag.is_some() {
+                            return Some(Duration::from_millis(250));
                         }
                         r.t.side.target = 0.0;
-                        r.t.side.hide_pending = false;
+                        r.side_timer = None;
                         cx.notify();
-                        true
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
+                        None
+                    });
+                    let Ok(Some(next)) = next else { break };
+                    wait = next;
                 }
-            })
-            .detach();
+            }));
         }
     }
 
     fn side_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if !self.settings.thumbnails { return }
         self.t.side.hovered = hovered;
         if hovered {
+            self.side_timer = None;
             self.t.side.target = 1.0;
         } else {
             self.poke_side(cx);
@@ -1944,7 +2028,8 @@ impl Reader {
         let now = Instant::now();
         let dt = s.last_step.map(|l| (now - l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
         s.last_step = Some(now);
-        s.t = if s.target > s.t { (s.t + dt / 0.20).min(s.target) } else { (s.t - dt / 0.26).max(s.target) };
+        let (show, hide) = if self.clean { (0.17, 0.16) } else { (0.20, 0.26) };
+        s.t = if s.target > s.t { (s.t + dt / show).min(s.target) } else { (s.t - dt / hide).max(s.target) };
         window.request_animation_frame();
     }
 
@@ -1954,6 +2039,27 @@ impl Reader {
         let (w, h) = if self.t.rot % 2 == 1 { (h, w) } else { (w, h) };
         let k = (THUMB_BOX.0 / w).min(THUMB_BOX.1 / h);
         ((w * k).round().max(8.0), (h * k).round().max(8.0))
+    }
+
+    fn thumbnail_image(&mut self, page: usize, dimensions: (i32, i32), look: u8, missing: &mut Vec<ThumbnailRequest>) -> Option<Arc<RenderImage>> {
+        let (w, h) = dimensions;
+        match self.t.side.thumbs.get_mut(&(page as u32)) {
+            Some(th) if th.w == w && th.h == h && th.look == look => {
+                th.used = self.frame;
+                Some(th.image.clone())
+            }
+            _ => {
+                missing.push((self.t.doc_id, page as u32, w, h, look));
+                None
+            }
+        }
+    }
+
+    fn request_thumbnails(&mut self, missing: Vec<ThumbnailRequest>) {
+        if missing != self.t.side.wanted {
+            self.t.side.wanted = missing.clone();
+            self.worker.thumbs(missing);
+        }
     }
 
     /// The rows the panel's page list shows: asks for the small pages it lacks.
@@ -1967,16 +2073,7 @@ impl Reader {
             .map(|i| {
                 let (w, h) = self.thumb_size(i);
                 let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-                let image = match self.t.side.thumbs.get_mut(&(i as u32)) {
-                    Some(th) if th.w == dw && th.h == dh && th.look == look => {
-                        th.used = self.frame;
-                        Some(th.image.clone())
-                    }
-                    _ => {
-                        missing.push((self.t.doc_id, i as u32, dw, dh, look));
-                        None
-                    }
-                };
+                let image = self.thumbnail_image(i, (dw, dh), look, &mut missing);
                 let here = i == current;
                 let (hover, accent, stroke) = (t.hover, t.accent_fg, t.stroke2);
                 div()
@@ -2023,10 +2120,7 @@ impl Reader {
                 missing.push((self.t.doc_id, i as u32, dw, dh, look));
             }
         }
-        if missing != self.t.side.wanted {
-            self.t.side.wanted = missing.clone();
-            self.worker.thumbs(missing);
-        }
+        self.request_thumbnails(missing);
         rows
     }
 
@@ -2070,13 +2164,13 @@ impl Reader {
             .collect()
     }
 
-    /// A separate thumbnail window can be on a different monitor from the reader.
-    fn side_panel(&mut self, t: &Theme, popup_scale: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
-        let flown = popup_scale.is_some();
-        let scale = popup_scale.unwrap_or(self.scale);
+    fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.clean {
+            return self.clean_thumbnail_strip(t, self.scale, self.view, false, cx);
+        }
+        let scale = self.scale;
         let e = 1.0 - (1.0 - self.t.side.t).powi(3); // ease-out
-        // (flown out it slides away from the window's edge; inside, in from the left)
-        let x = if flown { 0.0 } else { 12.0 - (1.0 - e) * (SIDE_W + 24.0) };
+        let x = 12.0 - (1.0 - e) * (SIDE_W + 24.0);
         let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
         let has_toc = self.t.side.outline.as_ref().is_some_and(|o| !o.is_empty());
         let contents = self.t.side.contents && has_toc;
@@ -2122,29 +2216,24 @@ impl Reader {
             .occlude()
             .absolute()
             // as far from the bottom as from the top; above the size bar only where they'd meet
-            .top(px(if flown { 0.0 } else { 12.0 }))
-            .bottom(px(if flown { 0.0 } else if self.clean || self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
+            .top(px(12.0))
+            .bottom(px(if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
             .left(px(x))
             .w(px(SIDE_W))
-            .opacity(if flown { 1.0 } else { e })
+            .opacity(e)
             .flex()
             .flex_col()
             .p(px(6.0))
             .gap(px(4.0))
-            // (flown out it fills its own window: Windows draws the edge, corners and shadow)
-            .when(!flown, |d| {
-                d.rounded(px(10.0))
-                    // see-through glass: the page shows through a little (the small pages stay solid)
-                    .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
-                    .border_1()
-                    .border_color(t.stroke2)
-                    .shadow(vec![
-                        BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                        BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-                    ])
-            })
-            .when(flown, |d| d.rounded(px(10.0)).bg(t.pill))
-            .when(!flown, |d| d.on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx))))
+            .rounded(px(10.0))
+            .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
+            .border_1()
+            .border_color(t.stroke2)
+            .shadow(vec![
+                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+            ])
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx)))
             .when(has_toc, |d| {
                 d.child(
                     div()
@@ -2171,6 +2260,7 @@ impl Reader {
                         .into_any_element()
                 }),
             )
+            .into_any_element()
     }
 
     /// Frees small pages beyond MAX_THUMBS, the least recently shown first.
@@ -2255,13 +2345,15 @@ impl Reader {
 
     fn current_page(&self) -> usize {
         match &self.t.layout {
+            Some((k, l)) if k.slot_h > 0 =>
+                ((self.t.scroll.1 / f64::from(k.slot_h)).round().max(0.0) as usize).min(l.pages.len().saturating_sub(1)),
             Some((_, l)) => l.page_at((self.t.scroll.1 + self.view_dev().1 / 2.0) as i32),
             None => 0,
         }
     }
 
     fn scroll_limit(&self, l: &Layout, vh: f64) -> f64 {
-        if self.clean && self.clean_work_height > 0 {
+        if self.clean && !self.clean_zone && self.clean_work_height > 0 {
             l.paper_scroll_limit(self.clean_work_height)
         } else {
             l.max_scroll(0, vh as i32).1
@@ -2338,14 +2430,20 @@ impl Reader {
     }
 
     fn page_step(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if let Some((k, l)) = &self.t.layout && k.slot_h > 0 {
+            let from = self.t.target.unwrap_or(self.t.scroll).1 / f64::from(k.slot_h);
+            let next = (from.round() + f64::from(dir)).clamp(0.0, l.pages.len().saturating_sub(1) as f64);
+            self.go_to_page(next as usize, cx);
+            return;
+        }
         let (_, vh) = self.view_dev();
         self.scroll_by(0.0, dir as f64 * (vh * 0.9).max(1.0), true, cx);
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        let Some((_, l)) = &self.t.layout else { return };
+        let Some((k, l)) = &self.t.layout else { return };
         let Some(p) = l.pages.get(page) else { return };
-        let y = p.y as f64 - (self.margin_top() * self.scale) as f64;
+        let y = if k.slot_h > 0 { page as f64 * f64::from(k.slot_h) } else { p.y as f64 - (self.margin_top() * self.scale) as f64 };
         let x = self.t.target.unwrap_or(self.t.scroll).0;
         self.scroll_to((x, y), true, cx);
     }
@@ -2547,7 +2645,7 @@ impl Reader {
         }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
+            if self.settings.thumbnails && pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
                 self.poke_side(cx);
             }
             return;
@@ -2650,14 +2748,17 @@ impl Reader {
         let (vw_l, vh_l) = self.view;
         let scale = self.scale;
         let (vw, vh) = self.view_dev();
-        let current = self.t.layout.as_ref().map(|(_, l)| l.page_at((self.t.scroll.1 + vh / 2.0) as i32)).unwrap_or(0);
+        let current = self.current_page();
         let turned = self.t.rot % 2 == 1;
         let look = self.look();
         let tight = self.clean && self.paper_window.is_some() && !self.background;
-        let paper_width = if tight { self.clean_width(vw as i32) } else { 0 };
+        let paper_width = if tight { self.clean_width((vw as i32).max(1)) } else { 0 };
+        let slot_h = if tight && self.clean_zone { layout::snap_slot_height(doc.pages.len(), vh as i32) } else { 0 };
         let page = doc.pages[current.min(doc.pages.len() - 1)];
         let page = if turned { (page.1, page.0) } else { page };
-        self.t.zoom = if tight {
+        self.t.zoom = if slot_h > 0 {
+            (paper_width as f32 / page.0).min(slot_h as f32 / page.1) / (layout::PT_TO_PX * scale)
+        } else if tight {
             paper_width as f32 / (page.0 * layout::PT_TO_PX * scale)
         } else if let Some(zoom) = self.exit_zoom() {
             zoom
@@ -2671,9 +2772,11 @@ impl Reader {
         // The window can change width on every animation frame while every sheet remains
         // exactly its original size. The screen anchor supplies that frame's translation.
         let key = LayoutKey { doc: self.t.doc_id, zoom: if tight { paper_width as u32 } else { self.t.zoom.to_bits() },
-            scale: scale.to_bits(), view_w: if tight { paper_width } else { vw as i32 }, rot: self.t.rot, tight };
+            scale: scale.to_bits(), view_w: if tight { paper_width } else { vw as i32 }, rot: self.t.rot, tight, slot_h };
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
-            let new = if tight {
+            let new = if slot_h > 0 {
+                Rc::new(layout::snap_layout(&doc.pages, turned, paper_width, slot_h))
+            } else if tight {
                 Rc::new(layout::paper_layout(&doc.pages, turned, paper_width))
             } else if turned {
                 let turned: Vec<(f32, f32)> = doc.pages.iter().map(|p| (p.1, p.0)).collect();
@@ -2682,14 +2785,35 @@ impl Reader {
                 Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32))
             };
             if let Some((old_key, old)) = &self.t.layout {
-                let anchor = self.t.anchor.take().or_else(|| {
+                if slot_h > 0 || old_key.slot_h > 0 {
+                    // Keep the same sheet when snapping or undocking. Resizing one shell
+                    // zone into another preserves continuous scroll travel between sheets.
+                    self.t.scroll = (0.0, match (old_key.slot_h, slot_h) {
+                        (prev, next) if prev > 0 && next > 0 => self.t.scroll.1 / f64::from(prev) * f64::from(next),
+                        (_, next) if next > 0 => {
+                            let i = if old_key.tight { old.page_at(self.t.scroll.1 as i32) } else { current };
+                            if old_key.tight {
+                                let p = old.pages[i];
+                                let depth = ((self.t.scroll.1 - f64::from(p.y)) / f64::from(p.h)).clamp(0.0, 1.0);
+                                self.clean_zone_anchor = Some((old_key.doc, old_key.rot, i, depth));
+                            }
+                            i as f64 * f64::from(next)
+                        }
+                        _ => {
+                            let p = new.pages[current.min(new.pages.len() - 1)];
+                            let depth = self.clean_zone_anchor.take().filter(|&(doc, rot, page, _)|
+                                doc == key.doc && rot == key.rot && page == current).map_or(0.0, |a| a.3);
+                            f64::from(p.y) + depth * f64::from(p.h)
+                        }
+                    });
+                    self.t.target = None;
+                } else if let Some(a) = self.t.anchor.take().or_else(|| {
                     if old_key.doc != key.doc || self.t.scroll.1 < 1.0 {
                         None
                     } else {
                         Anchor::at(old, self.t.scroll, vw / 2.0, 0.0)
                     }
-                });
-                if let Some(a) = anchor {
+                }) {
                     self.t.scroll = a.scroll_in(&new);
                     self.t.target = None;
                 }
@@ -2697,7 +2821,8 @@ impl Reader {
             if self.t.layout.is_none() {
                 if let Some((page, f)) = self.t.restore.take() {
                     if let Some(p) = new.pages.get(page) {
-                        self.t.scroll.1 = p.y as f64 + f * p.h as f64 - (self.margin_top() * scale) as f64;
+                        self.t.scroll.1 = if slot_h > 0 { page as f64 * f64::from(slot_h) }
+                            else { p.y as f64 + f * p.h as f64 - (self.margin_top() * scale) as f64 };
                         self.t.target = None;
                     }
                 }
@@ -2820,24 +2945,22 @@ impl Reader {
                     m
                 });
                 if let Some(keys) = by_page.get(&(i as u32)) {
-                    let best = keys
-                        .iter()
-                        .filter(|k| k.page_w != p.w as u32 || k.page_h != p.h as u32)
-                        .min_by_key(|k| (k.page_w as i64 - p.w as i64).abs())
-                        .map(|k| (k.page_w, k.page_h));
+                    let best = if tight {
+                        paper_preview_size(keys, p, [sx - p.x, sy - p.y, sx + vwi - p.x, sy + vhi - p.y])
+                    } else {
+                        keys.iter().filter(|k| k.page_w != p.w as u32 || k.page_h != p.h as u32)
+                            .min_by_key(|k| k.page_w.abs_diff(p.w as u32)).map(|k| (k.page_w, k.page_h))
+                    };
                     if let Some((bw, bh)) = best {
-                        let og = layout::grid(bw as i32, bh as i32);
-                        let f = p.w as f32 / bw as f32;
-                        let fy = p.h as f32 / bh as f32;
                         for k in keys.iter().filter(|k| k.page_w == bw && k.page_h == bh) {
-                            let (x, y, w, h) = og.rect(bw as i32, bh as i32, k.tx as i32, k.ty as i32);
+                            let [x0, y0, x1, y1] = preview_rect(k, p);
                             if let Some(t) = self.tiles.get_mut(k) {
                                 t.used = self.frame;
                                 under.push(PaintTile {
-                                    x: (p.x - sx) as f32 + x as f32 * f,
-                                    y: (p.y - sy) as f32 + y as f32 * fy,
-                                    w: w as f32 * f,
-                                    h: h as f32 * fy,
+                                    x: (p.x - sx + x0) as f32,
+                                    y: (p.y - sy + y0) as f32,
+                                    w: (x1 - x0) as f32,
+                                    h: (y1 - y0) as f32,
                                     image: t.image.clone(),
                                 });
                             }
@@ -3527,8 +3650,11 @@ impl Render for Reader {
             }
         }
         if self.clean_anim.is_some() { self.step_clean_window(window); }
+        if self.clean && self.paper_window.is_some() { self.update_clean_zone(); }
         self.step_animation(window, cx);
-        self.step_side(window);
+        if self.settings.thumbnails {
+            self.step_side(window);
+        }
         if self.flyout.is_some() || (self.clean && self.t.side.t > 0.0) {
             self.sync_flyout(window, cx);
         }
@@ -3547,6 +3673,10 @@ impl Render for Reader {
         self.t.bar = bar;
         if self.clean || self.clean_anim.is_some() {
             self.clean_after_layout(window);
+        }
+        if self.synchronized_resize != self.paper_window.is_some() {
+            self.synchronized_resize = self.paper_window.is_some();
+            window.set_synchronized_resize(self.synchronized_resize, cx);
         }
         let live = self.pane(&t, pages, bar, live_side, true, cx);
         let other = split.map(|s| {
@@ -3696,7 +3826,7 @@ impl Render for Reader {
             .children(title)
             .child(panes)
             .when(self.clean && (self.grip || self.more) && !self.clean_controls_blocked()
-                && (!self.t.find.open || self.win.0 >= 244.0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
+                && (!self.t.find.open || self.grip_button_rows() == 0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
             .when(self.more && !self.clean_controls_blocked(), |d| d.child(self.more_menu(&t, cx)))
@@ -3712,8 +3842,8 @@ impl Reader {
     /// the other pane makes it the live one first.
     fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
-        let decorate_paper = !self.clean || self.clean_anim.is_some();
-        let paper_padding = self.clean && (self.clean_anim.is_none() || self.clean_padding != (0, 0));
+        let decorate_paper = !self.clean || self.clean_zone || self.clean_anim.is_some();
+        let paper_padding = self.clean && !self.clean_zone && (self.clean_anim.is_none() || self.clean_padding != (0, 0));
         let side_padding = if self.clean { self.clean_side_padding } else { (0, 0) };
         let show_bar = self.bar_shown(side, live);
         // (night pages on a dark theme: an edge, so a dark page doesn't melt into the window)
@@ -3821,7 +3951,7 @@ impl Reader {
         div()
             .id(("pane", side))
             .relative()
-            .when(self.clean && self.clean_anim.is_none() && has_doc, |d| d.bg(paper))
+            .when(self.clean && !self.clean_zone && self.clean_anim.is_none() && has_doc, |d| d.bg(paper))
             .h_full()
             .when(single, |d| d.flex_1().w_full())
             .when(!single, |d| d.w(px(width)).flex_none())
@@ -3886,7 +4016,7 @@ impl Reader {
                         ),
                 )
             })
-            .when(live && has_doc && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, None, cx)))
+            .when(live && has_doc && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, cx)))
             .when(has_doc && (!self.clean || (live && self.t.page_edit)), |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(
@@ -4035,6 +4165,21 @@ mod tests {
         assert_eq!(rot_point(1, (0.0, 0.0)), (1.0, 0.0));
         assert_eq!(rot_rect(1, [0.1, 0.2, 0.3, 0.4]), [0.6, 0.1, 0.8, 0.3]);
         assert_eq!(rot_rect(2, [0.0, 0.0, 0.5, 0.25]), [0.5, 0.75, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_partial_resize_preview_does_not_erase_the_other_half_of_the_sheet() {
+        let page = layout::PageBox { x: 0, y: 0, w: 1201, h: 900 };
+        let full = TileKey { doc: 1, page: 0, page_w: 960, page_h: 720, tx: 0, ty: 0, look: 0 };
+        let left = TileKey { page_w: 1100, page_h: 825, ..full };
+        let right = TileKey { tx: 1, ..left };
+        let entire = [0, 0, page.w, page.h];
+        assert_eq!(paper_preview_size(&[full, left], page, entire), Some((960, 720)));
+        let split = preview_rect(&left, page)[2];
+        assert_eq!(split, preview_rect(&right, page)[0]);
+        assert_eq!(preview_rect(&right, page)[2], page.w);
+        assert_eq!(paper_preview_size(&[full, left], page, [0, 0, split, page.h]), Some((1100, 825)));
+        assert_eq!(paper_preview_size(&[full, left, right], page, entire), Some((1100, 825)));
     }
 
     #[test]

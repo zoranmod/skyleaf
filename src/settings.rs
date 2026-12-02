@@ -48,6 +48,8 @@ pub struct Settings {
     pub night: bool,
     /// Recent files in the empty window.
     pub recent: bool,
+    /// Open the page thumbnails when the pointer approaches the left edge.
+    pub thumbnails: bool,
     /// The mouse wheel speeds up while it keeps turning.
     pub fast_wheel: bool,
     /// New windows open in clean view (only the pages).
@@ -64,7 +66,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, fast_wheel: true, clean_start: false, ghost: true, updates: true, update_checked: 0, update_skip: String::new() }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, thumbnails: true, fast_wheel: true, clean_start: false, ghost: true, updates: true, update_checked: 0, update_skip: String::new() }
     }
 }
 
@@ -86,6 +88,7 @@ impl Settings {
                 "zoom" => s.zoom = Zoom::from_key(v),
                 "night" => s.night = v == "1",
                 "recent" => s.recent = v != "0",
+                "thumbnails" => s.thumbnails = v != "0",
                 "updates" => s.updates = v != "0",
                 "fast_wheel" => s.fast_wheel = v != "0",
                 "clean_start" => s.clean_start = v == "1",
@@ -103,7 +106,7 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nfast_wheel={}\nclean_start={}\nghost={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nfast_wheel={}\nclean_start={}\nghost={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.width,
             self.height,
@@ -111,6 +114,7 @@ impl Settings {
             self.zoom.key(),
             self.night as u8,
             self.recent as u8,
+            self.thumbnails as u8,
             self.fast_wheel as u8,
             self.clean_start as u8,
             self.ghost as u8,
@@ -151,11 +155,12 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, fast_wheel: false, clean_start: true, ghost: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, thumbnails: false, fast_wheel: false, clean_start: true, ghost: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");
         assert_eq!(t.theme, Choice::System);
+        assert!(t.thumbnails);
         assert_eq!(t.width, 980.0);
         assert_eq!(t.height, 300.0);
         assert_eq!(t.zoom, Zoom::Width);

@@ -40,11 +40,24 @@ features = [
 ]
 
 [patch.crates-io]
-# GPUI 0.2.2 with one start-up fix (see vendor/gpui/SKYLEAF-PATCH.md)
+# Windows patches for GPUI 0.2.2 (see vendor/gpui/SKYLEAF-PATCH.md)
 gpui = { path = "vendor/gpui" }
 
 # Skyleaf's own code for size: its time goes into PDFium (a DLL) and GPUI (built for speed below)
 [profile.release.package.skyleaf]
+opt-level = "s"
+
+# These crates draw the small UI icons. PDF pages are rendered by PDFium.
+[profile.release.package.usvg]
+opt-level = "s"
+
+[profile.release.package.resvg]
+opt-level = "s"
+
+[profile.release.package.svgtypes]
+opt-level = "s"
+
+[profile.release.package.roxmltree]
 opt-level = "s"
 
 [build-dependencies]
