@@ -50,6 +50,10 @@ pub struct Settings {
     pub recent: bool,
     /// The mouse wheel speeds up while it keeps turning.
     pub fast_wheel: bool,
+    /// New windows open in clean view (only the pages).
+    pub clean_start: bool,
+    /// A pinned window fades while the pointer is elsewhere.
+    pub ghost: bool,
     /// Look for a new version once a day.
     pub updates: bool,
     /// When that was last done (seconds since 1970).
@@ -60,7 +64,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, fast_wheel: true, updates: true, update_checked: 0, update_skip: String::new() }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, fast_wheel: true, clean_start: false, ghost: true, updates: true, update_checked: 0, update_skip: String::new() }
     }
 }
 
@@ -84,6 +88,8 @@ impl Settings {
                 "recent" => s.recent = v != "0",
                 "updates" => s.updates = v != "0",
                 "fast_wheel" => s.fast_wheel = v != "0",
+                "clean_start" => s.clean_start = v == "1",
+                "ghost" => s.ghost = v != "0",
                 "update_checked" => s.update_checked = v.parse().unwrap_or(0),
                 "update_skip" => s.update_skip = v.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(24).collect(),
                 _ => {}
@@ -97,7 +103,7 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nfast_wheel={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nfast_wheel={}\nclean_start={}\nghost={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.width,
             self.height,
@@ -106,6 +112,8 @@ impl Settings {
             self.night as u8,
             self.recent as u8,
             self.fast_wheel as u8,
+            self.clean_start as u8,
+            self.ghost as u8,
             self.updates as u8,
             self.update_checked,
             self.update_skip
@@ -143,7 +151,7 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, fast_wheel: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, fast_wheel: false, clean_start: true, ghost: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");

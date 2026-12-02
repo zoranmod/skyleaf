@@ -549,7 +549,7 @@ impl Reader {
                 .id("print-overlay")
                 .occlude()
                 .absolute()
-                .top(px(TITLE_H))
+                .top(px(self.top_h()))
                 .left_0()
                 .right_0()
                 .bottom_0()

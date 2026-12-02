@@ -40,14 +40,15 @@ impl Reader {
         let has_doc = self.t.doc.is_some();
         let forms = self.t.doc.as_ref().is_some_and(|d| d.forms == 1);
         let (ww, _) = self.win;
-        let left = (ww - 189.0 - 248.0).max(4.0);
+        // (in clean view: under the grip, in the middle)
+        let left = if self.clean { ((ww - 248.0) / 2.0).max(4.0) } else { (ww - 189.0 - 248.0).max(4.0) };
         let close = |this: &mut Reader| this.more = false;
         div()
             .id("more-menu")
             .occlude()
             .absolute()
             .left(px(left))
-            .top(px(TITLE_H + 2.0))
+            .top(px(if self.clean { 46.0 } else { TITLE_H + 2.0 }))
             .w(px(248.0))
             .p(px(4.0))
             .flex()
@@ -113,6 +114,23 @@ impl Reader {
                 this.settings.save();
                 let text = if this.settings.fast_wheel { "Faster long scrolls: on" } else { "Faster long scrolls: off" };
                 this.show_toast(text.into(), cx);
+            })))
+            .child(separator(t))
+            .child(item("mm-clean", "Clean view", "Ctrl+Shift+F", Some(self.clean), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_clean(cx);
+            })))
+            .child(item("mm-clean-start", "Start in clean view", "", Some(self.settings.clean_start), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_clean_start(cx);
+            })))
+            .child(item("mm-pin", "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_pin(cx);
+            })))
+            .child(item("mm-ghost", "Fade when pinned", "", Some(self.settings.ghost), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.toggle_ghost(cx);
             })))
             .child(separator(t))
             .child(item("mm-update", "Check for updates", "", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

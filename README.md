@@ -47,6 +47,14 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   it (`%APPDATA%\Skyleaf\positions.txt`).
 - **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
   normal as soon as it pauses or turns the other way; ⋯ → Faster long scrolls turns it off.
+- **Clean view:** Ctrl+Shift+F (or ⋯ → Clean view) shows only the pages: no title bar, tabs or size
+  bar. Bring the pointer to the top and a small grip floats in: hold the name to move the window
+  (or Alt + drag anywhere), and pin, fade, ⋯, back and close are there. The scroll line shows
+  while scrolling or near the right edge; at the left edge the small pages fly out beside the
+  window. Esc or Ctrl+Shift+F goes back; ⋯ → Start in clean view opens every window that way.
+- **Pin on top:** Ctrl+Shift+T (or the pin on the grip, or ⋯ → Pin on top) keeps the window above
+  the others; with ⋯ → Fade when pinned it fades to a see-through ghost while the pointer is
+  elsewhere and comes back as the pointer arrives. Handy for a plan beside the work.
 - **Side panel:** move the pointer to the left edge and small pages slide in, the current one
   marked; click one to go there. If the PDF has an outline, a Contents tab lists its chapters.
   The panel slides away a moment after the pointer leaves it; scrolling never brings it out.

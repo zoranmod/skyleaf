@@ -34,18 +34,21 @@ actions!(
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, AskSaveYes, AskSaveNo, PrintGo, PrintPrev, PrintNext, PrintFirst,
-        PrintLast
+        PrintLast, ToggleClean, TogglePin
     ]
 );
 
 mod forms_ui;
 mod menus;
+mod clean;
 mod print_dialog;
 mod updates;
 use forms_ui::AskSave;
 use menus::RecentFile;
 use print_dialog::PrintDialog;
 use updates::UpdateCard;
+use clean::Flyout;
+use std::cell::Cell;
 
 pub fn bind_keys(cx: &mut App) {
     // "Reader": anywhere in the window. "Doc": only while the document has the keyboard, so
@@ -73,6 +76,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, r),
         KeyBinding::new("ctrl-\\", ToggleSplit, r),
         KeyBinding::new("ctrl-shift-s", ToggleSplit, r),
+        KeyBinding::new("ctrl-shift-f", ToggleClean, r),
+        KeyBinding::new("ctrl-shift-t", TogglePin, r),
         KeyBinding::new("ctrl-shift-l", ToggleSync, r),
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
         KeyBinding::new("ctrl-r", RotateRight, r),
@@ -488,6 +493,24 @@ pub struct Reader {
     scale: f32,
     toast: Option<SharedString>,
     toast_id: u64,
+    /// Clean view (only the pages); its grip (shown near the top, or under the pointer); the
+    /// scroll line near the pointer and the last scroll (the line shows a moment after).
+    clean: bool,
+    grip: bool,
+    grip_hover: bool,
+    bar_near: bool,
+    last_scroll: Option<Instant>,
+    bar_timer: bool,
+    /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
+    /// watch running.
+    pinned: bool,
+    alpha: u8,
+    watching: bool,
+    /// The small pages' own window beside a window in clean view: its place and window.
+    flyout: Option<gpui::WindowHandle<Flyout>>,
+    fly_opening: bool,
+    fly_place: Rc<Cell<(i32, i32, i32, i32)>>,
+    fly_hwnd: Rc<Cell<isize>>,
     /// The last wheel notch: when, which way (down), and how many in this run.
     wheel_run: Option<(Instant, bool, u32)>,
     printing: bool,
@@ -562,6 +585,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Self {
+        let clean_start = settings.clean_start;
         let focus = cx.focus_handle();
         window.focus(&focus);
 
@@ -658,6 +682,19 @@ impl Reader {
             toast: None,
             toast_id: 0,
             wheel_run: None,
+            clean: clean_start,
+            grip: false,
+            grip_hover: false,
+            bar_near: false,
+            last_scroll: None,
+            bar_timer: false,
+            pinned: false,
+            alpha: 255,
+            watching: false,
+            flyout: None,
+            fly_opening: false,
+            fly_place: Rc::new(Cell::new((0, 0, 0, 0))),
+            fly_hwnd: Rc::new(Cell::new(0)),
             printing: false,
             asking: false,
             clicks: None,
@@ -1402,7 +1439,7 @@ impl Reader {
             .id("findbar")
             .occlude()
             .absolute()
-            .top(px(TITLE_H + 8.0))
+            .top(px(self.top_h() + 8.0))
             // (over the live pane, two side by side)
             .right(px(24.0 + (self.win.0 - self.left - self.view.0).max(0.0)))
             .w(px(360.0).min(px((self.view.0 - 48.0).max(200.0))))
@@ -1452,7 +1489,7 @@ impl Reader {
             return None;
         }
         let dx = (x - self.left) as f64 * self.scale as f64 + self.t.scroll.0;
-        let dy = (y - TITLE_H) as f64 * self.scale as f64 + self.t.scroll.1;
+        let dy = (y - self.top_h()) as f64 * self.scale as f64 + self.t.scroll.1;
         let mut i = l.page_at(dy as i32);
         if clamp && i + 1 < l.pages.len() {
             // in the gap below a page: the nearer of the two
@@ -1628,6 +1665,8 @@ impl Reader {
             self.close_find(window, cx);
         } else if self.t.selection.take().is_some() {
             cx.notify();
+        } else if self.clean {
+            self.toggle_clean(cx);
         }
     }
 
@@ -1650,10 +1689,10 @@ impl Reader {
                 .child(label)
                 .child(div().text_size(px(12.0)).text_color(text3).child(keys))
         };
-        let (vw, vh) = (self.win.0, self.win.1 + TITLE_H);
+        let (vw, vh) = (self.win.0, self.win.1 + self.top_h());
         let (w, h) = (220.0, 6.0 * 32.0 + 8.0 + 9.0 + 9.0);
         let x = at.0.min(vw - w - 8.0).max(4.0);
-        let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(TITLE_H) } else { at.1 };
+        let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(self.top_h()) } else { at.1 };
         div()
             .id("menu")
             .occlude()
@@ -1712,7 +1751,7 @@ impl Reader {
         let name = prompt.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         Some(
-            div().absolute().inset_0().flex().items_center().justify_center().pb(px(TITLE_H)).child(
+            div().absolute().inset_0().flex().items_center().justify_center().pb(px(self.top_h())).child(
                 div()
                     .id("password")
                     .occlude()
@@ -1971,9 +2010,11 @@ impl Reader {
             .collect()
     }
 
-    fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The side panel; `flown`: drawn in the flyout beside a window in clean view.
+    pub(super) fn side_panel(&mut self, t: &Theme, flown: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let e = 1.0 - (1.0 - self.t.side.t).powi(3); // ease-out
-        let x = 12.0 - (1.0 - e) * (SIDE_W + 24.0);
+        // (flown out it slides away from the window's edge; inside, in from the left)
+        let x = if flown { 0.0 } else { 12.0 - (1.0 - e) * (SIDE_W + 24.0) };
         let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
         let has_toc = self.t.side.outline.as_ref().is_some_and(|o| !o.is_empty());
         let contents = self.t.side.contents && has_toc;
@@ -2019,24 +2060,28 @@ impl Reader {
             .occlude()
             .absolute()
             // as far from the bottom as from the top; above the size bar only where they'd meet
-            .top(px(12.0))
-            .bottom(px(if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
+            .top(px(if flown { 0.0 } else { 12.0 }))
+            .bottom(px(if flown { 0.0 } else if self.clean || self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
             .left(px(x))
             .w(px(SIDE_W))
-            .opacity(e)
+            .opacity(if flown { 1.0 } else { e })
             .flex()
             .flex_col()
             .p(px(6.0))
             .gap(px(4.0))
-            .rounded(px(10.0))
-            // see-through glass: the page shows through a little (the small pages stay solid)
-            .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
+            // (flown out it fills its own window: Windows draws the edge, corners and shadow)
+            .when(!flown, |d| {
+                d.rounded(px(10.0))
+                    // see-through glass: the page shows through a little (the small pages stay solid)
+                    .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
+                    .border_1()
+                    .border_color(t.stroke2)
+                    .shadow(vec![
+                        BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
+                        BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+                    ])
+            })
+            .when(flown, |d| d.bg(t.pill))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx)))
             .when(has_toc, |d| {
                 d.child(
@@ -2164,6 +2209,9 @@ impl Reader {
 
     fn scroll_to(&mut self, to: (f64, f64), smooth: bool, cx: &mut Context<Self>) {
         let to = self.clamp(to);
+        if to != self.t.scroll {
+            self.last_scroll = Some(Instant::now());
+        }
         if smooth {
             self.t.target = Some(to);
         } else {
@@ -2240,7 +2288,7 @@ impl Reader {
                 let factor = 1.1f32.powf(dy / 100.0);
                 let at = (
                     ((f32::from(ev.position.x) - self.left) * self.scale) as f64,
-                    ((f32::from(ev.position.y) - TITLE_H) * self.scale) as f64,
+                    ((f32::from(ev.position.y) - self.top_h()) * self.scale) as f64,
                 );
                 self.zoom_to(self.t.zoom * factor, Some(at), cx);
             }
@@ -2265,6 +2313,11 @@ impl Reader {
 
     fn on_doc_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        // Alt + drag anywhere moves the window (the way to move one in clean view without the grip)
+        if ev.modifiers.alt {
+            self.start_window_move();
+            return;
+        }
         self.menu = None;
         if self.t.doc.is_none() {
             return;
@@ -2363,7 +2416,7 @@ impl Reader {
     fn hover_at(&self, x: f32, y: f32) -> Hover {
         let mut hover = Hover::None;
         let inside = x >= self.left && x < self.left + self.view.0;
-        if inside && self.t.doc.is_some() && y > TITLE_H && self.menu.is_none() && self.t.password.is_none() {
+        if inside && self.t.doc.is_some() && y > self.top_h() && self.menu.is_none() && self.t.password.is_none() {
             if let Some((p, fx, fy)) = self.page_point(x, y, false) {
                 if let Some(layer) = self.t.layers.get(&(p as u32)) {
                     let fillable = self.t.doc.as_ref().is_some_and(|d| d.forms == 1 && d.can_fill);
@@ -2387,7 +2440,7 @@ impl Reader {
         // (the press is the bar's: the page under it would take it for a pan and drop the thumb)
         cx.stop_propagation();
         let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
-        let y = f32::from(ev.position.y) - TITLE_H;
+        let y = f32::from(ev.position.y) - self.top_h();
         if y >= bar.top && y <= bar.top + bar.len {
             self.drag = Some(Drag::Thumb { grab: y - bar.top });
         } else {
@@ -2409,7 +2462,8 @@ impl Reader {
         }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > TITLE_H {
+            self.clean_pointer(pos.0, pos.1, cx);
+            if pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
                 self.poke_side(cx);
             }
             return;
@@ -2437,9 +2491,9 @@ impl Reader {
             Drag::Select => {
                 // past the top or bottom edge: scroll along
                 let edge = 28.0;
-                let bottom = TITLE_H + self.view.1;
-                if pos.1 < TITLE_H + edge {
-                    self.scroll_by(0.0, -((TITLE_H + edge - pos.1) * self.scale) as f64, false, cx);
+                let bottom = self.top_h() + self.view.1;
+                if pos.1 < self.top_h() + edge {
+                    self.scroll_by(0.0, -((self.top_h() + edge - pos.1) * self.scale) as f64, false, cx);
                 } else if pos.1 > bottom - edge {
                     self.scroll_by(0.0, ((pos.1 - (bottom - edge)) * self.scale) as f64, false, cx);
                 }
@@ -2459,7 +2513,7 @@ impl Reader {
                 let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
                 let (_, vh) = self.view_dev();
                 let max = (l.height as f64 - vh).max(0.0);
-                let y = f32::from(ev.position.y) - TITLE_H - grab - BAR_PAD;
+                let y = f32::from(ev.position.y) - self.top_h() - grab - BAR_PAD;
                 let f = (y / (bar.track - bar.len).max(1.0)).clamp(0.0, 1.0) as f64;
                 let x = self.t.scroll.0;
                 self.scroll_to((x, f * max), false, cx);
@@ -3196,7 +3250,7 @@ impl Reader {
             .flex_col()
             .items_center()
             .justify_center()
-            .pb(px(TITLE_H))
+            .pb(px(self.top_h()))
             .child(icon("mark-large", 64.0, t.accent_fg))
             .child(div().mt(px(12.0)).font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
             .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("A small, fast PDF reader."))
@@ -3223,7 +3277,7 @@ impl Reader {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let glyph = if *err == OpenError::Password { "lock" } else { "error" };
         Some(
-            div().absolute().inset_0().flex().items_center().justify_center().pb(px(TITLE_H)).child(
+            div().absolute().inset_0().flex().items_center().justify_center().pb(px(self.top_h())).child(
                 div()
                     .id("error")
                     .occlude()
@@ -3318,7 +3372,7 @@ impl Render for Reader {
         }
         let vp = window.viewport_size();
         self.scale = window.scale_factor();
-        let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - TITLE_H).max(1.0));
+        let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - self.top_h()).max(1.0));
         self.win = (ww, wh);
         if self.split.is_some_and(|s| s.other >= self.tabs.len() || s.other == self.cur) {
             self.split = None;
@@ -3342,6 +3396,10 @@ impl Render for Reader {
         }
         self.step_animation(window);
         self.step_side(window);
+        self.sync_flyout(window, cx);
+        if (self.clean || self.pinned) && !self.watching {
+            self.watch_pointer(cx);
+        }
         let mut want = vec![];
         let (pages, bar) = self.prepare(window, &mut want);
         self.evict_thumbs(window);
@@ -3396,6 +3454,7 @@ impl Render for Reader {
             _ => panes = panes.child(live),
         }
 
+        let title = (!self.clean).then(|| self.title_bar(&t, window, cx).into_any_element());
         div()
             .id("root")
             .key_context("Reader")
@@ -3460,6 +3519,8 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
             .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
             .on_action(cx.listener(|this, _: &ToggleNight, _, cx| this.toggle_night(cx)))
+            .on_action(cx.listener(|this, _: &ToggleClean, _, cx| this.toggle_clean(cx)))
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
@@ -3481,11 +3542,12 @@ impl Render for Reader {
                     window.activate_window();
                 }
             }))
-            .child(self.title_bar(&t, window, cx))
+            .children(title)
             .child(panes)
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
             .children(self.print_overlay(&t, window, cx))
+            .when(self.clean && (self.grip || self.grip_hover || self.more), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.more, |d| d.child(self.more_menu(&t, cx)))
             .children(self.update_overlay(&t, cx))
             .children(self.ask_save_overlay(&t, cx))
@@ -3498,6 +3560,7 @@ impl Reader {
     /// the other pane makes it the live one first.
     fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
+        let show_bar = self.bar_shown(cx);
         // (night pages on a dark theme: an edge, so a dark page doesn't melt into the window)
         let page_edge = if self.settings.night && t.kind != theme::Kind::Light { t.stroke2 } else { t.page_edge };
         let scale = self.scale;
@@ -3587,7 +3650,7 @@ impl Reader {
                 _ => d,
             })
             .child(doc_view)
-            .when_some(bar.filter(|_| has_doc), |d, bar| {
+            .when_some(bar.filter(|_| has_doc && show_bar), |d, bar| {
                 d.child(
                     div()
                         .id("scrollbar")
@@ -3616,8 +3679,8 @@ impl Reader {
                         ),
                 )
             })
-            .when(live && has_doc && self.t.side.t > 0.0, |d| d.child(self.side_panel(t, cx)))
-            .when(has_doc, |d| {
+            .when(live && has_doc && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, false, cx)))
+            .when(has_doc && !self.clean, |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(
                     div()
