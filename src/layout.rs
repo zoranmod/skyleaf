@@ -46,9 +46,22 @@ fn dev(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
 }
 
+/// Between pages in clean view (no margins there: the window is the paper).
+pub const TIGHT_GAP: f32 = 8.0;
+
 /// Pages one under another, each centred; `view_w` is the viewport's width in device pixels.
+#[cfg(test)]
 pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout {
-    let (gap, side, top, bottom) = (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale));
+    layout_with(pts, zoom, scale, view_w, false)
+}
+
+/// As `layout`; `tight`: clean view, the pages edge to edge with the window and a small gap.
+pub fn layout_with(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32, tight: bool) -> Layout {
+    let (gap, side, top, bottom) = if tight {
+        (dev(TIGHT_GAP, scale), 0, 0, 0)
+    } else {
+        (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale))
+    };
     let sizes: Vec<(i32, i32)> = pts.iter().map(|&p| page_px(p, zoom, scale)).collect();
     let widest = sizes.iter().map(|s| s.0).max().unwrap_or(0);
     let width = (widest + 2 * side).max(view_w);
@@ -70,9 +83,16 @@ pub fn max_zoom_for(total_h: f32, pages: usize, scale: f32) -> f32 {
 }
 
 /// The zoom at which the widest page fills the viewport's width (logical pixels).
+#[cfg(test)]
 pub fn fit_width(pts: &[(f32, f32)], view_w: f32) -> f32 {
+    fit_width_with(pts, view_w, false)
+}
+
+/// As `fit_width`; `tight`: clean view, no margin beside the page.
+pub fn fit_width_with(pts: &[(f32, f32)], view_w: f32, tight: bool) -> f32 {
     let widest = pts.iter().map(|p| p.0).fold(1.0, f32::max);
-    ((view_w - 2.0 * SIDE) / (widest * PT_TO_PX)).clamp(MIN_ZOOM, MAX_ZOOM)
+    let side = if tight { 0.0 } else { 2.0 * SIDE };
+    ((view_w - side) / (widest * PT_TO_PX)).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
 /// The zoom at which one whole page fits in the viewport.

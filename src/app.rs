@@ -371,6 +371,8 @@ struct LayoutKey {
     scale: u32,
     view_w: i32,
     rot: u8,
+    /// Clean view's layout: no margins.
+    tight: bool,
 }
 
 struct PaintTile {
@@ -511,6 +513,13 @@ pub struct Reader {
     fly_opening: bool,
     fly_place: Rc<Cell<(i32, i32, i32, i32)>>,
     fly_hwnd: Rc<Cell<isize>>,
+    /// Clean view's way in and out: the window wrapping round the paper (or letting go), the
+    /// page held in place meanwhile, and how far the pages are drawn off their place for it.
+    clean_anim: Option<clean::CleanAnim>,
+    place_after: Option<(usize, f64)>,
+    paint_shift: (f32, f32),
+    /// Where the window was before clean view, and how the document was fitted.
+    before_clean: Option<clean::Before>,
     /// The last wheel notch: when, which way (down), and how many in this run.
     wheel_run: Option<(Instant, bool, u32)>,
     printing: bool,
@@ -682,6 +691,10 @@ impl Reader {
             toast: None,
             toast_id: 0,
             wheel_run: None,
+            clean_anim: None,
+            place_after: None,
+            paint_shift: (0.0, 0.0),
+            before_clean: None,
             clean: clean_start,
             grip: false,
             grip_hover: false,
@@ -843,7 +856,7 @@ impl Reader {
     fn remember_position(&mut self) {
         let (Some(doc), Some((_, l))) = (&self.t.doc, &self.t.layout) else { return };
         let (vw, _) = self.view_dev();
-        if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (layout::TOP * self.scale) as f64) {
+        if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (self.margin_top() * self.scale) as f64) {
             self.positions.set(&doc.path, a.page as u32, a.fy.clamp(0.0, 1.0) as f32, self.t.rot);
         }
     }
@@ -1393,7 +1406,7 @@ impl Reader {
         let Some(page) = l.pages.get(p as usize).copied() else { return };
         let (vw, vh) = self.view_dev();
         let margin = (48.0 * self.scale) as f64;
-        let bottom = (layout::BOTTOM * self.scale) as f64;
+        let bottom = (self.margin_bottom() * self.scale) as f64;
         let base = self.t.target.unwrap_or(self.t.scroll);
         let to = match self.t.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
             Some(rs) => {
@@ -1418,7 +1431,7 @@ impl Reader {
                 if top + page.h as f64 > base.1 && top < base.1 + vh {
                     return;
                 }
-                (base.0, top - (layout::TOP * self.scale) as f64)
+                (base.0, top - (self.margin_top() * self.scale) as f64)
             }
         };
         self.t.target = Some(self.clamp(to));
@@ -1538,7 +1551,7 @@ impl Reader {
             Target::Page { page, y } => {
                 let Some((_, l)) = &self.t.layout else { return };
                 let Some(p) = l.pages.get(page as usize).copied() else { return };
-                let top = (layout::TOP * self.scale) as f64;
+                let top = (self.margin_top() * self.scale) as f64;
                 // (turned a quarter, "how far down" no longer is: the page's top)
                 let y = match (y, self.t.rot) {
                     (Some(f), 0) => p.y as f64 + f as f64 * p.h as f64 - top,
@@ -2243,7 +2256,7 @@ impl Reader {
                 fx: 0.5,
                 fy: 0.0,
                 view_x: vw / 2.0,
-                view_y: (layout::TOP * self.scale) as f64,
+                view_y: (self.margin_top() * self.scale) as f64,
             });
             let _ = l;
         }
@@ -2260,7 +2273,7 @@ impl Reader {
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let Some((_, l)) = &self.t.layout else { return };
         let Some(p) = l.pages.get(page) else { return };
-        let y = p.y as f64 - (layout::TOP * self.scale) as f64;
+        let y = p.y as f64 - (self.margin_top() * self.scale) as f64;
         let x = self.t.target.unwrap_or(self.t.scroll).0;
         self.scroll_to((x, y), true, cx);
     }
@@ -2567,7 +2580,7 @@ impl Reader {
         let turned = self.t.rot % 2 == 1;
         let look = self.look();
         self.t.zoom = match self.t.fit {
-            Fit::Width => layout::fit_width(&[(if turned { doc.tallest } else { doc.widest }, 1.0)], vw_l),
+            Fit::Width => layout::fit_width_with(&[(if turned { doc.tallest } else { doc.widest }, 1.0)], vw_l, self.clean),
             Fit::Page => {
                 let p = doc.pages[current.min(doc.pages.len() - 1)];
                 layout::fit_page(if turned { (p.1, p.0) } else { p }, vw_l, vh_l)
@@ -2575,13 +2588,14 @@ impl Reader {
             Fit::Free => self.t.zoom,
         }
         .min(layout::max_zoom_for(if turned { doc.wide_sum } else { doc.tall }, doc.pages.len(), scale));
-        let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32, rot: self.t.rot };
+        let tight = self.clean;
+        let key = LayoutKey { doc: self.t.doc_id, zoom: self.t.zoom.to_bits(), scale: scale.to_bits(), view_w: vw as i32, rot: self.t.rot, tight };
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
             let new = if self.t.rot % 2 == 1 {
                 let turned: Vec<(f32, f32)> = doc.pages.iter().map(|p| (p.1, p.0)).collect();
-                Rc::new(layout::layout(&turned, self.t.zoom, scale, vw as i32))
+                Rc::new(layout::layout_with(&turned, self.t.zoom, scale, vw as i32, tight))
             } else {
-                Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32))
+                Rc::new(layout::layout_with(&doc.pages, self.t.zoom, scale, vw as i32, tight))
             };
             if let Some((old_key, old)) = &self.t.layout {
                 let anchor = self.t.anchor.take().or_else(|| {
@@ -2599,7 +2613,7 @@ impl Reader {
             if self.t.layout.is_none() {
                 if let Some((page, f)) = self.t.restore.take() {
                     if let Some(p) = new.pages.get(page) {
-                        self.t.scroll.1 = p.y as f64 + f * p.h as f64 - (layout::TOP * scale) as f64;
+                        self.t.scroll.1 = p.y as f64 + f * p.h as f64 - (self.margin_top() * scale) as f64;
                         self.t.target = None;
                     }
                 }
@@ -2607,6 +2621,14 @@ impl Reader {
             self.t.layout = Some((key, new));
         }
         self.t.anchor = None;
+        // (while the window wraps itself round the paper, or lets go of it: this page held at this
+        // depth whatever the layout does)
+        if let Some((page, off)) = self.place_after {
+            if let Some(p) = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page).copied()) {
+                self.t.scroll = (0.0, p.y as f64 + off);
+                self.t.target = None;
+            }
+        }
         self.t.scroll = self.clamp(self.t.scroll);
         if let Some(t) = self.t.target {
             self.t.target = Some(self.clamp(t));
@@ -3397,6 +3419,7 @@ impl Render for Reader {
         self.step_animation(window);
         self.step_side(window);
         self.sync_flyout(window, cx);
+        // (the shift for this frame is worked out from where the pages land in it)
         if (self.clean || self.pinned) && !self.watching {
             self.watch_pointer(cx);
         }
@@ -3409,6 +3432,7 @@ impl Render for Reader {
             self.hover = self.hover_at(m.x.into(), m.y.into());
         }
         self.t.bar = bar;
+        self.paint_shift = self.clean_shift(window);
         let live = self.pane(&t, pages, bar, live_side, true, cx);
         let other = split.map(|s| {
             self.sync_scroll(s);
@@ -3561,6 +3585,7 @@ impl Reader {
     fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
         let show_bar = self.bar_shown(cx);
+        let shift = if live { self.paint_shift } else { (0.0, 0.0) };
         // (night pages on a dark theme: an edge, so a dark page doesn't melt into the window)
         let page_edge = if self.settings.night && t.kind != theme::Kind::Light { t.stroke2 } else { t.page_edge };
         let scale = self.scale;
@@ -3573,7 +3598,8 @@ impl Reader {
                 if let Some((focus, entity)) = &input {
                     window.handle_input(focus, gpui::ElementInputHandler::new(bounds, entity.clone()), app);
                 }
-                let o = bounds.origin;
+                // (the paper held still on the screen while the window moves round it)
+                let o = bounds.origin + point(px(shift.0), px(shift.1));
                 let r = |x: f32, y: f32, w: f32, h: f32| {
                     Bounds::new(point(o.x + px(x / scale), o.y + px(y / scale)), size(px(w / scale), px(h / scale)))
                 };

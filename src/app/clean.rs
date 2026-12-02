@@ -13,14 +13,15 @@ use std::cell::Cell;
 use gpui::WeakEntity;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, PostMessageW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    WM_NCLBUTTONDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, LWA_ALPHA,
+    PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use super::*;
@@ -54,6 +55,92 @@ fn inside(r: &RECT, p: POINT) -> bool {
     p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
 }
 
+/// How the window was before clean view (it goes back there).
+pub(super) struct Before {
+    rect: RECT,
+    maximized: bool,
+    fit: Fit,
+    zoom: f32,
+}
+
+/// The window on its way round the paper (in) or back (out).
+pub(super) struct CleanAnim {
+    start: Instant,
+    from: RECT,
+    to: RECT,
+    /// The page held in place, where it was, and where it ends (None: where the layout puts it).
+    page: usize,
+    paper_from: (f32, f32),
+    paper_to: Option<(f32, f32)>,
+}
+
+const ANIM: Duration = Duration::from_millis(260);
+
+impl CleanAnim {
+    fn progress(&self) -> f32 {
+        (self.start.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0)
+    }
+}
+
+fn ease(a: f32) -> f32 {
+    1.0 - (1.0 - a).powi(3)
+}
+
+fn lerp_rect(a: RECT, b: RECT, e: f32) -> RECT {
+    let l = |x: i32, y: i32| (x as f32 + (y - x) as f32 * e).round() as i32;
+    RECT { left: l(a.left, b.left), top: l(a.top, b.top), right: l(a.right, b.right), bottom: l(a.bottom, b.bottom) }
+}
+
+/// Puts the window's visible part at `v` (the window itself is a little larger: its invisible
+/// resize border).
+fn place_window(hwnd: HWND, v: RECT) {
+    let (Some(now), mut w) = (visible_rect(hwnd), RECT::default()) else { return };
+    unsafe {
+        if GetWindowRect(hwnd, &mut w).is_err() {
+            return;
+        }
+        let (dl, dt, dr, db) = (now.left - w.left, now.top - w.top, w.right - now.right, w.bottom - now.bottom);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            v.left - dl,
+            v.top - dt,
+            (v.right - v.left) + dl + dr,
+            (v.bottom - v.top) + dt + db,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Moves the window from another thread: done here, inside GPUI's own handling, the window's
+/// new size would not reach GPUI (it lays out for the old one).
+fn place_later(hwnd: HWND, v: RECT) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || place_window(HWND(h as *mut _), v));
+}
+
+/// The window's way from `from` to `to`, a step every few milliseconds, on a thread of its own
+/// (see place_later); the paper's shift follows the same clock (CleanAnim::progress).
+fn animate_window(hwnd: HWND, from: RECT, to: RECT, start: Instant) {
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || loop {
+        let a = (start.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
+        place_window(HWND(h as *mut _), lerp_rect(from, to, ease(a)));
+        if a >= 1.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(7));
+    });
+}
+
+/// Windows' thin line round the window: none in clean view (only the paper shows).
+fn set_border(hwnd: HWND, on: bool) {
+    let color: u32 = if on { DWMWA_COLOR_DEFAULT } else { DWMWA_COLOR_NONE };
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color as *const u32 as *const _, 4);
+    }
+}
+
 /// The small pages' own window, beside a window in clean view: it draws the side panel of the
 /// Reader it belongs to, and never takes the keyboard.
 pub(super) struct Flyout {
@@ -82,9 +169,11 @@ impl Render for Flyout {
         let place = self.place.get();
         if place != self.placed && place.2 > 0 && self.hwnd.get() != 0 {
             self.placed = place;
-            unsafe {
-                let _ = SetWindowPos(HWND(self.hwnd.get() as *mut _), Some(HWND_TOPMOST), place.0, place.1, place.2, place.3, SWP_NOACTIVATE);
-            }
+            // (from another thread: see place_later)
+            let h = self.hwnd.get();
+            std::thread::spawn(move || unsafe {
+                let _ = SetWindowPos(HWND(h as *mut _), Some(HWND_TOPMOST), place.0, place.1, place.2, place.3, SWP_NOACTIVATE);
+            });
         }
         let panel = self.reader.upgrade().map(|r| {
             r.update(cx, |r, cx| {
@@ -102,18 +191,182 @@ impl Reader {
         if self.clean { 0.0 } else { TITLE_H }
     }
 
+    /// The pages' margins in this view (none in clean view: the window is the paper).
+    pub(super) fn margin_top(&self) -> f32 {
+        if self.clean { 0.0 } else { layout::TOP }
+    }
+
+    pub(super) fn margin_bottom(&self) -> f32 {
+        if self.clean { 0.0 } else { layout::BOTTOM }
+    }
+
+    /// Where page `page` sits on the screen now (physical px, its top left corner).
+    fn paper_on_screen(&self, page: usize) -> Option<(f32, f32)> {
+        let (_, l) = self.t.layout.as_ref()?;
+        let p = l.pages.get(page)?;
+        let mut o = POINT::default();
+        unsafe { ClientToScreen(HWND(self.hwnd as *mut _), &mut o) }.ok().ok()?;
+        let s = self.scale;
+        Some((
+            o.x as f32 + self.left * s + p.x as f32 - self.t.scroll.0 as f32,
+            o.y as f32 + self.top_h() * s + p.y as f32 - self.t.scroll.1 as f32,
+        ))
+    }
+
+    /// Clean view on or off. On, the window draws in round the paper (the page in view keeps its
+    /// place on the screen) until only the paper is left; off, it lets go back to where it was.
     pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
-        self.clean = !self.clean;
+        if self.clean_anim.is_some() {
+            return;
+        }
         self.grip = false;
         self.more = false;
         self.menu = None;
         self.t.side.target = 0.0;
         self.t.side.t = 0.0;
-        if self.clean {
-            self.watch_pointer(cx);
-        }
         self.wanted.clear();
+        let hwnd = HWND(self.hwnd as *mut _);
+        let has_paper = self.t.doc.is_some() && self.t.layout.is_some() && self.hwnd != 0;
+        if !self.clean {
+            self.split = None;
+            let page = self.current_page();
+            let (Some(v0), Some(work), Some(paper), true) = (visible_rect(hwnd), work_area(hwnd), self.paper_on_screen(page), has_paper) else {
+                self.clean = true;
+                self.watch_pointer(cx);
+                cx.notify();
+                return;
+            };
+            let l = self.t.layout.as_ref().unwrap().1.clone();
+            let pb = l.pages[page];
+            let widest = l.pages.iter().map(|p| p.w).max().unwrap_or(pb.w);
+            let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+            let w = widest.min(ww);
+            let h = pb.h.min(wh);
+            let x = ((paper.0.round() as i32) - (widest - pb.w) / 2).clamp(work.left, work.right - w);
+            let (y, off) = if pb.h <= wh {
+                ((paper.1.round() as i32).clamp(work.top, work.bottom - h), 0)
+            } else {
+                // a page taller than the screen: the window takes the screen's height, and the
+                // part of the page in view stays in view
+                (work.top, (work.top - paper.1.round() as i32).clamp(0, pb.h - h))
+            };
+            let to = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            let paper_to = ((x + (w - pb.w) / 2) as f32, (y - off) as f32);
+            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            self.before_clean = Some(Before { rect: v0, maximized, fit: self.t.fit, zoom: self.t.zoom });
+            if maximized {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                place_later(hwnd, v0);
+            }
+            self.t.fit = Fit::Free;
+            self.clean = true;
+            self.place_after = Some((page, off as f64));
+            self.clean_anim = Some(CleanAnim { start: Instant::now(), from: v0, to, page, paper_from: paper, paper_to: Some(paper_to) });
+            set_border(hwnd, false);
+        } else {
+            let page = self.current_page();
+            let before = self.before_clean.take();
+            let (Some(v0), Some(paper), true) = (visible_rect(hwnd), self.paper_on_screen(page), has_paper) else {
+                self.clean = false;
+                if let Some(b) = before {
+                    self.t.fit = b.fit;
+                }
+                set_border(hwnd, true);
+                cx.notify();
+                return;
+            };
+            let off = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page)).map_or(0.0, |p| self.t.scroll.1 - p.y as f64);
+            let to = before.as_ref().map_or(v0, |b| b.rect);
+            self.clean = false;
+            self.place_after = Some((page, off - (layout::TOP * self.scale) as f64));
+            self.clean_anim = Some(CleanAnim { start: Instant::now(), from: v0, to, page, paper_from: paper, paper_to: None });
+            self.before_clean = before;
+            set_border(hwnd, true);
+        }
+        self.run_clean_anim(cx);
         cx.notify();
+    }
+
+    /// Moves the window (about a quarter of a second, easing out) and redraws meanwhile.
+    fn run_clean_anim(&mut self, cx: &mut Context<Self>) {
+        self.watch_pointer(cx);
+        if let Some(a) = &self.clean_anim {
+            animate_window(HWND(self.hwnd as *mut _), a.from, a.to, a.start);
+        }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(8)).await;
+            let go_on = this
+                .update(cx, |r, cx| {
+                    let Some(a) = &r.clean_anim else { return false };
+                    cx.notify();
+                    // (a moment past the end, for the last move to arrive)
+                    if a.start.elapsed() < ANIM + Duration::from_millis(40) {
+                        return true;
+                    }
+                    // arrived: the document fits the paper from now on (or as it was, back out)
+                    let entering = r.clean;
+                    r.clean_anim = None;
+                    r.place_after = None;
+                    r.paint_shift = (0.0, 0.0);
+                    if entering {
+                        r.t.fit = Fit::Width;
+                    } else if let Some(b) = r.before_clean.take() {
+                        r.t.fit = b.fit;
+                        if b.fit == Fit::Free {
+                            r.t.zoom = b.zoom;
+                        }
+                        if b.maximized {
+                            unsafe {
+                                let _ = ShowWindow(HWND(r.hwnd as *mut _), SW_MAXIMIZE);
+                            }
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if !go_on {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// How far the pages are drawn off their place this frame (logical px), so the paper keeps
+    /// its spot on the screen while the window moves round it.
+    pub(super) fn clean_shift(&self, _window: &Window) -> (f32, f32) {
+        let Some(a) = &self.clean_anim else { return (0.0, 0.0) };
+        let Some(now) = self.paper_on_screen(a.page) else { return (0.0, 0.0) };
+        let e = ease(a.progress());
+        let to = a.paper_to.unwrap_or(now);
+        let want = (a.paper_from.0 + (to.0 - a.paper_from.0) * e, a.paper_from.1 + (to.1 - a.paper_from.1) * e);
+        ((want.0 - now.0) / self.scale, (want.1 - now.1) / self.scale)
+    }
+
+    /// After the window was sized by hand in clean view: it takes the paper's height again
+    /// (the paper follows the width; a page taller than the screen keeps the screen's height).
+    fn snap_to_paper(&mut self) {
+        if !self.clean || self.clean_anim.is_some() || self.t.doc.is_none() {
+            return;
+        }
+        let hwnd = HWND(self.hwnd as *mut _);
+        if unsafe { IsZoomed(hwnd) }.as_bool() {
+            return;
+        }
+        let (Some(v), Some(work), Some((_, l))) = (visible_rect(hwnd), work_area(hwnd), self.t.layout.as_ref()) else { return };
+        let page = self.current_page();
+        let Some(pb) = l.pages.get(page) else { return };
+        // (only once the layout has caught up with the window's width)
+        if (l.width - (v.right - v.left)).abs() > 2 {
+            return;
+        }
+        let h = pb.h.min(work.bottom - work.top);
+        if ((v.bottom - v.top) - h).abs() <= 2 {
+            return;
+        }
+        let top = v.top.min(work.bottom - h).max(work.top);
+        place_later(hwnd, RECT { left: v.left, top, right: v.right, bottom: top + h });
     }
 
     pub(super) fn toggle_pin(&mut self, cx: &mut Context<Self>) {
@@ -204,6 +457,9 @@ impl Reader {
                         r.grip = false;
                         cx.notify();
                     }
+                    if !held {
+                        r.snap_to_paper();
+                    }
                     true
                 })
                 .unwrap_or(false);
@@ -260,14 +516,12 @@ impl Reader {
         recent || self.bar_near || matches!(self.drag, Some(Drag::Thumb { .. }))
     }
 
-    /// Alt + drag anywhere moves the window (Windows' own move, once this press is over).
+    /// Alt + drag anywhere moves the window: Windows' own move, as from a title bar.
     pub(super) fn start_window_move(&self) {
-        let mut p = POINT::default();
         unsafe {
-            let _ = GetCursorPos(&mut p);
             let _ = ReleaseCapture();
-            let l = ((p.y as u32 & 0xFFFF) << 16) | (p.x as u32 & 0xFFFF);
-            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(l as isize));
+            // (SC_MOVE | HTCAPTION: "move with the mouse", which follows the held button)
+            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SYSCOMMAND, WPARAM(0xF012), LPARAM(0));
         }
     }
 

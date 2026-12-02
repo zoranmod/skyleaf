@@ -47,8 +47,10 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   it (`%APPDATA%\Skyleaf\positions.txt`).
 - **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
   normal as soon as it pauses or turns the other way; ⋯ → Faster long scrolls turns it off.
-- **Clean view:** Ctrl+Shift+F (or ⋯ → Clean view) shows only the pages: no title bar, tabs or size
-  bar. Bring the pointer to the top and a small grip floats in: hold the name to move the window
+- **Clean view:** Ctrl+Shift+F (or ⋯ → Clean view): the window draws in round the paper until only
+  the paper is left, with round corners and no frame (a page taller than the screen keeps the
+  screen's height and scrolls inside). Dragging an edge sizes the paper; the window then fits it
+  again. Bring the pointer to the top and a small grip floats in: hold the name to move the window
   (or Alt + drag anywhere), and pin, fade, ⋯, back and close are there. The scroll line shows
   while scrolling or near the right edge; at the left edge the small pages fly out beside the
   window. Esc or Ctrl+Shift+F goes back; ⋯ → Start in clean view opens every window that way.
