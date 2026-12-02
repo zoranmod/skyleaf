@@ -1,5 +1,4 @@
 use std::{
-    mem::ManuallyDrop,
     sync::{Arc, OnceLock},
 };
 
@@ -13,6 +12,7 @@ use windows::{
             Direct3D11::*,
             DirectComposition::*,
             DirectWrite::*,
+            Dwm::DwmFlush,
             Dxgi::{Common::*, *},
         },
     },
@@ -39,11 +39,14 @@ pub(crate) struct FontInfo {
 pub(crate) struct DirectXRenderer {
     hwnd: HWND,
     atlas: Arc<DirectXAtlas>,
-    devices: ManuallyDrop<DirectXRendererDevices>,
-    resources: ManuallyDrop<DirectXResources>,
+    devices: DirectXRendererDevices,
+    resources: DirectXResources,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    // Skyleaf patch: keep the previous composition visual until the new buffer has pixels.
+    attach_after_present: bool,
+    synchronized_size: Option<(u32, u32)>,
     font_info: &'static FontInfo,
 }
 
@@ -59,8 +62,8 @@ pub(crate) struct DirectXRendererDevices {
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
-    render_target: ManuallyDrop<ID3D11Texture2D>,
+    swap_chain: Option<IDXGISwapChain1>,
+    render_target: Option<ID3D11Texture2D>,
     render_target_view: [Option<ID3D11RenderTargetView>; 1],
 
     // Path intermediate textures (with MSAA)
@@ -94,13 +97,22 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    // Skyleaf patch: only allocated for the duration of an actual clean paper resize.
+    paper_chain: Option<HwndPaperChain>,
+    paper_unavailable: bool,
+}
+
+struct HwndPaperChain {
+    swap_chain: IDXGISwapChain1,
+    client: (u32, u32),
+    visible: bool,
 }
 
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
-    ) -> Result<ManuallyDrop<Self>> {
+    ) -> Result<Self> {
         let DirectXDevices {
             adapter,
             dxgi_factory,
@@ -113,13 +125,13 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
 
-        Ok(ManuallyDrop::new(Self {
+        Ok(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
             dxgi_device,
-        }))
+        })
     }
 }
 
@@ -150,7 +162,7 @@ impl DirectXRenderer {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
-                .set_swap_chain(&resources.swap_chain)
+                .set_swap_chain(resources.chain()?)
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
@@ -163,6 +175,8 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            attach_after_present: false,
+            synchronized_size: None,
             font_info: Self::get_font_info(),
         })
     }
@@ -171,7 +185,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self) -> Result<()> {
+    fn pre_draw(&self, view: &ID3D11RenderTargetView) -> Result<()> {
         update_buffer(
             &self.devices.device_context,
             self.globals.global_params_buffer[0].as_ref().unwrap(),
@@ -187,7 +201,7 @@ impl DirectXRenderer {
         )?;
         unsafe {
             self.devices.device_context.ClearRenderTargetView(
-                self.resources.render_target_view[0].as_ref().unwrap(),
+                view,
                 &[0.0; 4],
             );
             self.devices
@@ -201,15 +215,69 @@ impl DirectXRenderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
-        let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
-        result.ok().context("Presenting swap chain failed")
+    fn present(&mut self, sizing_paper: bool) -> Result<()> {
+        if sizing_paper
+            && let (Some(composition), Some(client)) = (&mut self.direct_composition, self.synchronized_size)
+            && !composition.paper_unavailable
+        {
+            if composition
+                .present_hwnd_paper(self.hwnd, &self.devices, &self.resources, client)
+                .log_err()
+                .is_some()
+            {
+                self.attach_after_present = true;
+                return Ok(());
+            }
+            // Keep the restored composition visual for the rest of the gesture if the
+            // driver rejects the HWND chain, whether it was being attached or resized.
+            composition.paper_unavailable = true;
+            self.attach_after_present = true;
+        }
+
+        unsafe { self.resources.chain()?.Present(0, DXGI_PRESENT(0)) }
+            .ok()
+            .context("Presenting swap chain failed")?;
+        if self.attach_after_present {
+            if let Some(composition) = &mut self.direct_composition {
+                composition.set_swap_chain(self.resources.chain()?)?;
+                if composition.paper_chain.as_ref().is_some_and(|paper| paper.visible) {
+                    // Skyleaf patch: keep the native front until DWM displays the
+                    // restored composition visual. Only the handoff waits.
+                    let _ = unsafe { composition.comp_device.WaitForCommitCompletion() };
+                    let _ = unsafe { DwmFlush() };
+                }
+                composition.paper_chain = None;
+            }
+            self.attach_after_present = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) {
+        // Skyleaf patch: release the old HWND flip chain and DComp target exactly once.
+        // The other COM objects stay owned until an entire replacement is ready.
+        let disable_direct_composition = self.devices.dxgi_device.is_none();
+        let (width, height) = self.synchronized_size.take().unwrap_or((self.resources.width, self.resources.height));
+        self.resources.width = width;
+        self.resources.height = height;
+        self.attach_after_present = false;
+        unsafe {
+            self.devices.device_context.OMSetRenderTargets(None, None);
+            self.devices.device_context.ClearState();
+        }
+        self.direct_composition = None;
+        self.resources.render_target_view[0] = None;
+        self.resources.render_target = None;
+        self.resources.swap_chain = None;
+        // D3D11 can defer the final release. DXGI permits one flip chain per HWND.
+        unsafe { self.devices.device_context.Flush() };
+
         try_to_recover_from_device_lost(
             || {
-                self.handle_device_lost_impl(directx_devices)
+                self.handle_device_lost_impl(directx_devices, width, height, disable_direct_composition)
+                    // DXGI permits a single flip chain per HWND. Retire an unsuccessful
+                    // candidate's deferred releases before the next attempt uses that HWND.
+                    .inspect_err(|_| unsafe { directx_devices.device_context.Flush() })
                     .context("DirectXRenderer handling device lost")
             },
             |_| {},
@@ -223,35 +291,15 @@ impl DirectXRenderer {
         );
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
-
-        unsafe {
-            #[cfg(debug_assertions)]
-            report_live_objects(&self.devices.device)
-                .context("Failed to report live objects after device lost")
-                .log_err();
-
-            ManuallyDrop::drop(&mut self.resources);
-            self.devices.device_context.OMSetRenderTargets(None, None);
-            self.devices.device_context.ClearState();
-            self.devices.device_context.Flush();
-
-            #[cfg(debug_assertions)]
-            report_live_objects(&self.devices.device)
-                .context("Failed to report live objects after device lost")
-                .log_err();
-
-            drop(self.direct_composition.take());
-            ManuallyDrop::drop(&mut self.devices);
-        }
-
+    fn handle_device_lost_impl(
+        &mut self, directx_devices: &DirectXDevices, width: u32, height: u32, disable_direct_composition: bool,
+    ) -> Result<()> {
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Recreating DirectX devices")?;
         let resources = DirectXResources::new(
             &devices,
-            self.resources.width,
-            self.resources.height,
+            width,
+            height,
             self.hwnd,
             disable_direct_composition,
         )?;
@@ -263,7 +311,7 @@ impl DirectXRenderer {
         } else {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_swap_chain(resources.chain()?)?;
             Some(composition)
         };
 
@@ -283,8 +331,10 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
-        self.pre_draw()?;
+    pub(crate) fn draw(&mut self, scene: &Scene, sizing_paper: bool) -> Result<()> {
+        // A failed buffer resize or exhausted recovery leaves no drawable back buffer.
+        let Some(view) = self.resources.render_target_view[0].as_ref() else { return Ok(()) };
+        self.pre_draw(view)?;
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(shadows),
@@ -312,30 +362,35 @@ impl DirectXRenderer {
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),))?;
         }
-        self.present()
+        self.present(sizing_paper)
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
+        // Skyleaf patch: leaving a synchronized resize also retires its reserved capacity.
+        if self.synchronized_size.is_some() && self.direct_composition.is_some() {
+            return self.resize_for_presentation(new_size, false);
+        }
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.resources.width == width && self.resources.height == height {
+        if self.resources.width == width && self.resources.height == height && self.resources.render_target_view[0].is_some() {
             return Ok(());
         }
         self.resources.width = width;
         self.resources.height = height;
+        // Remember bounds while offline. The next device recovery uses the latest size.
+        let Some(chain) = self.resources.swap_chain.as_ref() else { return Ok(()) };
 
         // Clear the render target before resizing
         unsafe { self.devices.device_context.OMSetRenderTargets(None, None) };
-        unsafe { ManuallyDrop::drop(&mut self.resources.render_target) };
-        drop(self.resources.render_target_view[0].take().unwrap());
+        self.resources.render_target_view[0] = None;
+        self.resources.render_target = None;
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
         unsafe {
-            self.resources
-                .swap_chain
+            chain
                 .ResizeBuffers(
                     BUFFER_COUNT as u32,
                     width,
@@ -355,6 +410,52 @@ impl DirectXRenderer {
         }
 
         Ok(())
+    }
+
+    /// Skyleaf patch: retain a small amount of GPU capacity during continuous sizing.
+    /// Draw the client-sized scene into an untransformed visual at one device pixel per pixel.
+    /// The HWND naturally clips excess capacity. DXGI SetSourceSize would stretch that source
+    /// back to the full allocation, stretching text and losing the bottom and right page edges.
+    pub(crate) fn resize_for_presentation(&mut self, size: Size<DevicePixels>, reserve: bool) -> Result<()> {
+        if self.direct_composition.is_none() {
+            return self.resize(size);
+        }
+        let target = (size.width.0.max(1) as u32, size.height.0.max(1) as u32);
+        let capacity = |target: u32, current: u32| {
+            if !reserve {
+                target
+            } else if target <= current && current - target <= 192 {
+                current
+            } else {
+                (target.div_ceil(96) * 96).min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).max(target)
+            }
+        };
+        let width = capacity(target.0, self.resources.width);
+        let height = capacity(target.1, self.resources.height);
+        if (width, height) != (self.resources.width, self.resources.height) {
+            // The compositor itself retains the current visual's chain. Stage its replacement
+            // separately and switch the visual after its first successful Present.
+            let buffers = DirectXResources::new(&self.devices, width, height, self.hwnd, false)?;
+            self.resources = buffers;
+            self.attach_after_present = true;
+        }
+        self.synchronized_size = reserve.then_some(target);
+        Ok(())
+    }
+
+    // Skyleaf patch: only a native clean-paper size/move loop enables HWND presentation.
+    pub(crate) fn begin_paper_resize(&mut self) -> bool {
+        if let Some(composition) = &mut self.direct_composition {
+            composition.paper_unavailable = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn has_resize_capacity(&self) -> bool {
+        self.synchronized_size.is_some_and(|area| area != (self.resources.width, self.resources.height))
+            || self.direct_composition.as_ref().is_some_and(|c| c.paper_chain.is_some())
     }
 
     fn draw_shadows(&mut self, shadows: &[Shadow]) -> Result<()> {
@@ -653,15 +754,19 @@ impl DirectXRenderer {
 }
 
 impl DirectXResources {
+    fn chain(&self) -> Result<&IDXGISwapChain1> {
+        self.swap_chain.as_ref().context("DirectX swap chain is unavailable")
+    }
+
     pub fn new(
         devices: &DirectXRendererDevices,
         width: u32,
         height: u32,
         hwnd: HWND,
         disable_direct_composition: bool,
-    ) -> Result<ManuallyDrop<Self>> {
+    ) -> Result<Self> {
         let swap_chain = if disable_direct_composition {
-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
+            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height, DXGI_SCALING_NONE)?
         } else {
             create_swap_chain_for_composition(
                 &devices.dxgi_factory,
@@ -682,9 +787,9 @@ impl DirectXResources {
         ) = create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
-        Ok(ManuallyDrop::new(Self {
-            swap_chain,
-            render_target,
+        Ok(Self {
+            swap_chain: Some(swap_chain),
+            render_target: Some(render_target),
             render_target_view,
             path_intermediate_texture,
             path_intermediate_msaa_texture,
@@ -693,7 +798,7 @@ impl DirectXResources {
             viewport,
             width,
             height,
-        }))
+        })
     }
 
     #[inline]
@@ -711,8 +816,8 @@ impl DirectXResources {
             path_intermediate_msaa_texture,
             path_intermediate_msaa_view,
             viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
-        self.render_target = render_target;
+        ) = create_resources(devices, self.chain()?, width, height)?;
+        self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.path_intermediate_texture = path_intermediate_texture;
         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
@@ -797,6 +902,8 @@ impl DirectComposition {
             comp_device,
             comp_target,
             comp_visual,
+            paper_chain: None,
+            paper_unavailable: false,
         })
     }
 
@@ -808,6 +915,47 @@ impl DirectComposition {
         }
         Ok(())
     }
+
+    // Skyleaf patch: the HWND's output scales a complete page with its native bounds.
+    fn present_hwnd_paper(
+        &mut self,
+        hwnd: HWND,
+        devices: &DirectXRendererDevices,
+        buffers: &DirectXResources,
+        client: (u32, u32),
+    ) -> Result<()> {
+        if self.paper_chain.is_none() {
+            let chain = create_swap_chain(
+                &devices.dxgi_factory, &devices.device, hwnd, client.0, client.1, DXGI_SCALING_STRETCH,
+            )?;
+            self.paper_chain = Some(HwndPaperChain { swap_chain: chain, client, visible: false });
+        }
+        let paper = self.paper_chain.as_mut().unwrap();
+        if paper.client != client {
+            unsafe {
+                paper.swap_chain.ResizeBuffers(
+                    BUFFER_COUNT as u32, client.0, client.1, RENDER_TARGET_FORMAT, DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            }?;
+            paper.client = client;
+        }
+        let back: ID3D11Texture2D = unsafe { paper.swap_chain.GetBuffer(0) }?;
+        let area = D3D11_BOX { left: 0, top: 0, front: 0, right: client.0, bottom: client.1, back: 1 };
+        unsafe {
+            devices.device_context.OMSetRenderTargets(None, None);
+            devices.device_context.CopySubresourceRegion(&back, 0, 0, 0, 0, buffers.render_target.as_ref().context("Missing clean-paper back buffer")?, 0, Some(&area));
+            paper.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+            if !paper.visible {
+                // The previous DComp front covers the first flip until DWM has latched it.
+                let _ = DwmFlush();
+                self.comp_visual.SetContent(None::<&windows::core::IUnknown>)?;
+                self.comp_device.Commit()?;
+                paper.visible = true;
+            }
+        }
+        Ok(())
+    }
+
 }
 
 impl DirectXGlobalElements {
@@ -996,22 +1144,10 @@ struct PathSprite {
     bounds: Bounds<ScaledPixels>,
 }
 
+#[cfg(debug_assertions)]
 impl Drop for DirectXRenderer {
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
         report_live_objects(&self.devices.device).ok();
-        unsafe {
-            ManuallyDrop::drop(&mut self.devices);
-            ManuallyDrop::drop(&mut self.resources);
-        }
-    }
-}
-
-impl Drop for DirectXResources {
-    fn drop(&mut self) {
-        unsafe {
-            ManuallyDrop::drop(&mut self.render_target);
-        }
     }
 }
 
@@ -1052,6 +1188,7 @@ fn create_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
+    scaling: DXGI_SCALING,
 ) -> Result<IDXGISwapChain1> {
     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
 
@@ -1066,7 +1203,7 @@ fn create_swap_chain(
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: BUFFER_COUNT as u32,
-        Scaling: DXGI_SCALING_NONE,
+        Scaling: scaling,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         Flags: 0,
@@ -1084,7 +1221,7 @@ fn create_resources(
     width: u32,
     height: u32,
 ) -> Result<(
-    ManuallyDrop<ID3D11Texture2D>,
+    ID3D11Texture2D,
     [Option<ID3D11RenderTargetView>; 1],
     ID3D11Texture2D,
     [Option<ID3D11ShaderResourceView>; 1],
@@ -1115,14 +1252,14 @@ fn create_render_target_and_its_view(
     swap_chain: &IDXGISwapChain1,
     device: &ID3D11Device,
 ) -> Result<(
-    ManuallyDrop<ID3D11Texture2D>,
+    ID3D11Texture2D,
     [Option<ID3D11RenderTargetView>; 1],
 )> {
     let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
     let mut render_target_view = None;
     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
     Ok((
-        ManuallyDrop::new(render_target),
+        render_target,
         [Some(render_target_view.unwrap())],
     ))
 }

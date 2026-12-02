@@ -1698,6 +1698,27 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Skyleaf patch: present a freshly laid-out Windows frame as part of a native resize.
+    /// Leave disabled for ordinary windows, which repaint on their normal frame clock.
+    #[cfg(target_os = "windows")]
+    pub fn set_synchronized_resize(&mut self, enabled: bool, cx: &App) {
+        let callback = enabled.then(|| {
+            let handle = self.handle;
+            let app = cx.to_async();
+            Rc::new(move || {
+                // A nested native message can arrive during an entity update. When the app
+                // is borrowed the Windows backend retains the size and retries on WM_PAINT.
+                let _ = handle.update(&mut app.clone(), |_, window, cx| {
+                    window.bounds_changed(cx);
+                    let arena = window.draw(cx);
+                    window.present();
+                    arena.clear();
+                });
+            }) as Rc<dyn Fn()>
+        });
+        self.platform_window.on_synchronized_resize(callback);
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()

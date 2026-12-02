@@ -49,6 +49,13 @@ pub struct WindowsWindowState {
     pub hovered: bool,
 
     pub renderer: DirectXRenderer,
+    // Skyleaf patch: a resize from inside an app callback is retained until it can be painted.
+    pub(super) synchronized_resize: Option<Rc<dyn Fn()>>,
+    pub(super) pending_resize: Option<(Size<DevicePixels>, f32)>,
+    pub(super) painting_resize: Option<(Size<DevicePixels>, f32)>,
+    pub(super) trim_resize: bool,
+    pub(super) sizing_paper: bool,
+    pub(super) prepared_client: Option<(Size<DevicePixels>, f32)>,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
@@ -145,6 +152,12 @@ impl WindowsWindowState {
             system_key_handled,
             hovered,
             renderer,
+            synchronized_resize: None,
+            pending_resize: None,
+            painting_resize: None,
+            trim_resize: false,
+            sizing_paper: false,
+            prepared_client: None,
             click_state,
             current_cursor,
             nc_button_pressed,
@@ -877,6 +890,20 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().callbacks.moved = Some(callback);
     }
 
+    // Skyleaf patch: the normal path acquires no callback, GPU allocation or timer.
+    fn on_synchronized_resize(&self, callback: Option<Rc<dyn Fn()>>) {
+        let mut state = self.0.state.borrow_mut();
+        state.trim_resize = callback.is_none() && state.synchronized_resize.is_some();
+        state.synchronized_resize = callback;
+        if state.synchronized_resize.is_none() {
+            state.sizing_paper = false;
+            state.prepared_client = None;
+            if state.painting_resize.is_none() {
+                state.pending_resize = None;
+            }
+        }
+    }
+
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.state.borrow_mut().callbacks.should_close = Some(callback);
     }
@@ -894,7 +921,27 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        let mut state = self.0.state.borrow_mut();
+        let sizing_paper = state.sizing_paper;
+        // Skyleaf patch: never present a scene laid out for an older native size.
+        if let Some(target) = state.pending_resize {
+            if state.painting_resize != Some(target) {
+                return;
+            }
+            let reserve = state.synchronized_resize.is_some() && !state.trim_resize;
+            if state.renderer.resize_for_presentation(target.0, reserve).log_err().is_none()
+                || state.renderer.draw(scene, sizing_paper).log_err().is_none() {
+                return;
+            }
+            state.pending_resize = None;
+            state.trim_resize = false;
+            return;
+        }
+        if std::mem::take(&mut state.trim_resize) {
+            let size = state.logical_size.to_device_pixels(state.scale_factor);
+            state.renderer.resize_for_presentation(size, false).log_err();
+        }
+        state.renderer.draw(scene, sizing_paper).log_err();
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

@@ -49,14 +49,17 @@ impl WindowsWindowInner {
             WM_MOVE => self.handle_move_msg(handle, lparam),
             WM_SIZE => self.handle_size_msg(wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
-            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
-            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle, msg == WM_ENTERSIZEMOVE),
+            WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle, msg == WM_EXITSIZEMOVE),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, msg, wparam, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
+            // Skyleaf patch: the composition visual supplies the previous frame until the
+            // replacement is ready. DefWindowProc's black class brush is never a paper frame.
+            WM_ERASEBKGND if self.state.try_borrow().is_ok_and(|s| s.synchronized_resize.is_some()) => Some(1),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
@@ -187,6 +190,12 @@ impl WindowsWindowInner {
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = lock.scale_factor;
+        // Skyleaf patch: WM_NCCALCSIZE already drew this exact physical client.
+        if lock.sizing_paper && lock.prepared_client.take() == Some((new_size, scale_factor))
+            && lock.pending_resize.is_none()
+        {
+            return Some(0);
+        }
         let mut should_resize_renderer = false;
         if lock.restore_from_minimized.is_some() {
             lock.callbacks.request_frame = lock.restore_from_minimized.take();
@@ -208,6 +217,14 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
         let mut lock = self.state.borrow_mut();
         lock.logical_size = new_logical_size;
+        // Skyleaf patch: deliver bounds and pixels together during the native modal loop.
+        // A nested WM_SIZE replaces the pending target; it never resizes the visible chain.
+        if lock.synchronized_resize.is_some() {
+            lock.pending_resize = Some((device_size, scale_factor));
+            drop(lock);
+            self.paint_pending_resize();
+            return;
+        }
         if should_resize_renderer {
             lock.renderer.resize(device_size).log_err();
         }
@@ -218,7 +235,11 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+    fn handle_size_move_loop(&self, handle: HWND, moving: bool) -> Option<isize> {
+        if moving {
+            let mut state = self.state.borrow_mut();
+            state.sizing_paper = state.synchronized_resize.is_some() && state.renderer.begin_paper_resize();
+        }
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -236,9 +257,29 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+    fn handle_size_move_loop_exit(&self, handle: HWND, finished_move: bool) -> Option<isize> {
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
+        }
+        // Skyleaf patch: retire drag-only GPU capacity once the native loop ends.
+        if finished_move {
+            let mut state = self.state.borrow_mut();
+            state.sizing_paper = false;
+            if state.prepared_client.take().is_some() {
+                // Windows may cancel a proposed resize before delivering WM_SIZE.
+                let mut actual = RECT::default();
+                if unsafe { GetClientRect(handle, &mut actual) }.is_ok() {
+                    state.logical_size = size(DevicePixels(actual.right), DevicePixels(actual.bottom))
+                        .to_pixels(state.scale_factor);
+                }
+            }
+            if state.synchronized_resize.is_some() && state.renderer.has_resize_capacity() {
+                let scale = state.scale_factor;
+                state.pending_resize = Some((state.logical_size.to_device_pixels(scale), scale));
+                state.trim_resize = true;
+                drop(state);
+                self.paint_pending_resize();
+            }
         }
         None
     }
@@ -256,6 +297,22 @@ impl WindowsWindowInner {
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
         self.draw_window(handle, false)
+    }
+
+    // Skyleaf patch: drawing is allowed only after the app update acquires the window.
+    // Reentrant callbacks retry on the existing paint clock, with the most recent bounds.
+    fn paint_pending_resize(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.painting_resize.is_some() {
+            return;
+        }
+        let (Some(target), Some(paint)) = (state.pending_resize, state.synchronized_resize.clone()) else {
+            return;
+        };
+        state.painting_resize = Some(target);
+        drop(state);
+        paint();
+        self.state.borrow_mut().painting_resize = None;
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
@@ -712,7 +769,10 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let is_maximized = self.state.borrow().is_maximized();
+        let (is_maximized, sizing_paper) = {
+            let state = self.state.borrow();
+            (state.is_maximized(), state.sizing_paper)
+        };
         let insets = get_client_area_insets(handle, is_maximized, self.windows_version);
         // wparam is TRUE so lparam points to an NCCALCSIZE_PARAMS structure
         let mut params = lparam.0 as *mut NCCALCSIZE_PARAMS;
@@ -749,6 +809,22 @@ impl WindowsWindowInner {
             }
         }
 
+        // Skyleaf patch: prepare the new pixels while Windows is still calculating
+        // the client, before it exposes the new native frame. WM_SIZE confirms the
+        // final size and retries a reentrant draw if the GPUI app was busy.
+        if sizing_paper {
+            let mut state = self.state.borrow_mut();
+            let rect = requested_client_rect[0];
+            let target = size(DevicePixels(rect.right - rect.left), DevicePixels(rect.bottom - rect.top));
+            let scale = state.scale_factor;
+            if target.width.0 > 0 && target.height.0 > 0
+                && target != state.logical_size.to_device_pixels(scale)
+            {
+                state.prepared_client = Some((target, scale));
+                drop(state);
+                self.handle_size_change(target, scale, true);
+            }
+        }
         Some(0)
     }
 
@@ -1200,7 +1276,15 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        let mut state = self.state.borrow_mut();
+        if state.pending_resize.is_some() {
+            drop(state);
+            self.paint_pending_resize();
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            return Some(0);
+        }
+        let mut request_frame = state.callbacks.request_frame.take()?;
+        drop(state);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,

@@ -22,3 +22,24 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - The same Windows backend revokes its registered OLE drop target while the HWND is still valid,
   including when Windows destroys an owned popup first. A deferred GPUI close then skips the
   retired handle. Failed window initialization gets the same cleanup.
+- `src/window.rs`, `src/platform.rs` and `src/platform/windows/{window,events,directx_renderer}.rs`
+  add opt-in synchronized sizing for the clean paper window. A native size change lays out and
+  presents the new scene together. If the app is already updating, the next paint uses the latest
+  client size and DPI. Ordinary windows keep their normal frame clock.
+- During synchronized sizing, DirectComposition keeps displaying the last populated swap chain
+  until a larger or smaller allocation has its first populated frame. The scene occupies the
+  top-left of a reusable, untransformed visual at exactly one device pixel per pixel. Windows
+  clips the visual to the client. This preserves whole-pixel PDF tiles, text and paths. Capacity
+  grows in 96-pixel steps, is bounded to 192 unused pixels per axis and returns to the exact
+  client size when the drag ends or the reader leaves clean view.
+- During a native paper resize, `WM_NCCALCSIZE` supplies the future physical client and
+  `WM_SIZE` confirms it. GPUI paints the current scene at that resolution and copies the
+  client pixels on the GPU into a temporary HWND flip swap chain. Windows fits its last
+  complete frame to the changing HWND until the next exact-resolution frame arrives. This
+  keeps the paper edges together when an ordinary DirectComposition visual and the window
+  border would otherwise reach the desktop in different refreshes. The original visual covers
+  the first populated flip and returns at drag end. Only those handoffs wait for DWM.
+  An unsupported flip chain falls back to DirectComposition for the rest of that gesture.
+- A device-recovery attempt releases the old window swap chain and back buffer once. Failed
+  replacement attempts clean up their own graphics resources. The renderer keeps the latest
+  client size and resumes drawing when a complete replacement is available.
