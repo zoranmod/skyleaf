@@ -1,7 +1,7 @@
 # Skyleaf
 
-A small, fast PDF reader for Windows 11 — for reading and printing, nothing else. Rust + GPUI
-(Zed's GPU UI framework) for the window, PDFium (Chrome's PDF engine) for the pages. Same design
+A small, fast PDF reader and photo viewer for Windows. Rust + GPUI
+(Zed's GPU UI framework) for the window, PDFium for documents and Windows Imaging Component for photos. Same design
 family as Skyfold: Light, Dark and OLED themes, Windows' acrylic material, thin line icons.
 
 ![Skyleaf, Dark theme](docs/screenshot-dark.png)
@@ -14,7 +14,7 @@ and unzip it to a folder that stays put, for example
 `pdfium.dll` are the whole app, no installer, nothing in the registry. It needs Windows 10 1703 or
 later (the see-through material on Windows 11 22H2 and later).
 
-**Open PDFs with Skyleaf by default:** right-click any PDF → **Open with** → **Choose another app**
+**Open files with Skyleaf by default:** right-click a PDF or photo → **Open with** → **Choose another app**
 → **Choose an app on your PC** → pick `skyleaf.exe` → **Always**. (Windows only lets you, not an
 app, choose the default.)
 
@@ -29,6 +29,19 @@ off. Only GitHub is asked, and only "Skyleaf/<version>" is sent. Installing need
 or later; in a folder Skyleaf can't write to, the download page opens instead.
 
 ## Use
+
+### Photos
+
+Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
+
+- Use **Left / Right** or the arrows at the sides to browse the folder in Explorer name order. **Home / End** jump to the first or last photo. The size bar shows the current photo’s place in the folder.
+- Turn the wheel to zoom around the pointer and drag to pan. **Ctrl+0** fits the photo. **Ctrl+1** displays one photo pixel per screen pixel. Double-click switches between the two.
+- **Ctrl+R / Ctrl+Shift+R** rotate the view. **Ctrl+C** copies the displayed orientation, and **Ctrl+P** opens the print preview. Right-click for **Show in folder**. **Delete** asks before moving the photo to the Recycle Bin.
+- **Ctrl+Shift+F** wraps the clean window around the photo. Pin and fade work here too. **Show page thumbnails** also controls the folder thumbnail strip.
+
+To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/register.ps1 -Exe <path-to-skyleaf.exe>`. Use `-Remove` to undo the per-user registration.
+
+### PDFs
 
 - **Open:** the folder button or Ctrl+O, drop PDFs on the window, or "Open with → Skyleaf"
   (any PDF path on the command line: `skyleaf.exe file.pdf`). With Skyleaf already open, a PDF
