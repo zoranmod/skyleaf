@@ -39,6 +39,11 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
+            // Skyleaf patch: hover activation and clicks must also leave keyboard focus on
+            // the owner when Windows is configured to activate the window under the cursor.
+            WM_MOUSEACTIVATE if !self.is_movable && unsafe {
+                GetWindowLongW(handle, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0
+            } => Some(MA_NOACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
@@ -261,6 +266,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        self.native_destroyed(); // Skyleaf patch: release OLE while the HWND is still valid.
         let callback = {
             let mut lock = self.state.borrow_mut();
             lock.callbacks.close.take()

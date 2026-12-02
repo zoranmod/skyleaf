@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -60,8 +60,17 @@ pub struct WindowsWindowState {
     hwnd: HWND,
 }
 
+// Skyleaf patch: an owner can destroy its native popup before GPUI drops its Window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeLifetime {
+    Created,
+    DropTargetRegistered,
+    Destroyed,
+}
+
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
+    lifetime: Cell<NativeLifetime>, // Skyleaf patch
     pub(super) this: Weak<Self>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: RefCell<WindowsWindowState>,
@@ -220,6 +229,7 @@ impl WindowsWindowInner {
 
         Ok(Rc::new_cyclic(|this| Self {
             hwnd,
+            lifetime: Cell::new(NativeLifetime::Created), // Skyleaf patch
             this: this.clone(),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
@@ -233,6 +243,17 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
         }))
+    }
+
+    // Skyleaf patch: change state before calling OLE or any GPUI close callback.
+    fn release_drop_target(&self, next: NativeLifetime) {
+        if self.lifetime.replace(next) == NativeLifetime::DropTargetRegistered {
+            unsafe { RevokeDragDrop(self.hwnd).log_err(); }
+        }
+    }
+
+    pub(super) fn native_destroyed(&self) {
+        self.release_drop_target(NativeLifetime::Destroyed);
     }
 
     fn toggle_fullscreen(&self) {
@@ -377,7 +398,9 @@ impl WindowsWindow {
             directx_devices,
         } = creation_info;
         register_window_class(icon);
-        let hide_title_bar = params
+        // Skyleaf patch: an owned WS_POPUP has no nonclient frame to extend or inset.
+        let popup = params.windows_owned_popup;
+        let hide_title_bar = popup.is_none() && params
             .titlebar
             .as_ref()
             .map(|titlebar| titlebar.appears_transparent)
@@ -391,7 +414,10 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
+        // Skyleaf patch: install the real owner and nonactivation before the first show.
+        let (mut dwexstyle, dwstyle) = if popup.is_some() {
+            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP)
+        } else if params.kind == WindowKind::PopUp {
             (WS_EX_TOOLWINDOW, WINDOW_STYLE(0x0))
         } else {
             let mut dwstyle = WS_SYSMENU;
@@ -411,7 +437,11 @@ impl WindowsWindow {
         }
 
         let hinstance = get_module_handle();
-        let display = if let Some(display_id) = params.display_id {
+        let display = if let Some(popup) = popup { // Skyleaf patch: initial popup DPI.
+            let center = popup.bounds.center();
+            let monitor = unsafe { MonitorFromPoint(POINT { x: center.x.0, y: center.y.0 }, MONITOR_DEFAULTTONEAREST) };
+            WindowsDisplay::new_with_handle(monitor)
+        } else if let Some(display_id) = params.display_id {
             // if we obtain a display_id, then this ID must be valid.
             WindowsDisplay::new(display_id).unwrap()
         } else {
@@ -436,17 +466,21 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
         };
+        // Skyleaf patch: use the final physical bounds at creation, including negative monitor origins.
+        let (x, y, width, height) = popup.map_or((CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT), |p| {
+            (p.bounds.origin.x.0, p.bounds.origin.y.0, p.bounds.size.width.0, p.bounds.size.height.0)
+        });
         let creation_result = unsafe {
             CreateWindowExW(
                 dwexstyle,
                 WINDOW_CLASS_NAME,
                 &window_name,
                 dwstyle,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                None,
+                x,
+                y,
+                width,
+                height,
+                popup.map(|p| HWND(p.owner.get() as *mut _)), // Skyleaf patch
                 None,
                 Some(hinstance.into()),
                 Some(&context as *const _ as *const _),
@@ -457,10 +491,25 @@ impl WindowsWindow {
         // so check the inner result first.
         let this = context.inner.take().unwrap()?;
         let hwnd = creation_result?;
+        // Skyleaf patch: subsequent fallible setup also owns a proper cleanup path.
+        let window = Self(this);
+        let this = &window.0;
 
-        register_drag_drop(&this)?;
+        register_drag_drop(this)?;
+        if this.lifetime.get() == NativeLifetime::Destroyed { // Skyleaf patch: OLE may reenter.
+            anyhow::bail!("window closed during drop target registration");
+        }
+        this.lifetime.set(NativeLifetime::DropTargetRegistered); // Skyleaf patch
         configure_dwm_dark_mode(hwnd, appearance);
         this.state.borrow_mut().border_offset.update(hwnd)?;
+        // Skyleaf patch: the popup is already at its requested bounds. SetWindowPlacement
+        // with a normal show command would steal keyboard focus from the reader.
+        if popup.is_some() {
+            if params.show {
+                unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+            }
+            return Ok(window);
+        }
         let placement = retrieve_window_placement(
             hwnd,
             display,
@@ -477,7 +526,7 @@ impl WindowsWindow {
             });
         }
 
-        Ok(Self(this))
+        Ok(window)
     }
 }
 
@@ -505,10 +554,13 @@ impl Drop for WindowsWindow {
         self.0
             .executor
             .spawn(async move {
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
+                // Skyleaf patch: keep the normal revoke-then-destroy ordering. Windows may
+                // already have destroyed this HWND, including during a reentrant OLE release.
+                if this.lifetime.get() != NativeLifetime::Destroyed {
+                    this.release_drop_target(NativeLifetime::Created);
+                    if this.lifetime.get() != NativeLifetime::Destroyed {
+                        unsafe { DestroyWindow(this.hwnd).log_err(); }
+                    }
                 }
             })
             .detach();

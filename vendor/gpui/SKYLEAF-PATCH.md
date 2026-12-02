@@ -14,3 +14,11 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - `src/platform/windows/directx_renderer.rs`: the sprite sampler clamps instead of wrapping, so a
   picture's edge never blends with its opposite edge. Together these remove light lines across
   page tiles while scrolling.
+- `src/platform.rs`, `src/window.rs` and `src/platform/windows/{window,events}.rs` add a Windows
+  owned-popup option. The window is created as a borderless `WS_POPUP` at its physical monitor
+  coordinates, with its native owner and `WS_EX_NOACTIVATE` already set. Its first show and mouse
+  activation preserve the reader's keyboard focus. This lets Windows maintain z-order, hide the
+  thumbnails when the reader minimizes, and destroy them when the reader closes.
+- The same Windows backend revokes its registered OLE drop target while the HWND is still valid,
+  including when Windows destroys an owned popup first. A deferred GPUI close then skips the
+  retired handle. Failed window initialization gets the same cleanup.

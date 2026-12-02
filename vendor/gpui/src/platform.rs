@@ -1084,6 +1084,17 @@ pub trait InputHandler: 'static {
     }
 }
 
+/// A borderless Windows tool popup. Its client bounds are physical screen coordinates, so
+/// the first frame can be placed on a monitor with a different DPI from its owner.
+#[cfg(target_os = "windows")] // Skyleaf patch
+#[derive(Clone, Copy, Debug)]
+pub struct WindowsOwnedPopup {
+    /// The native HWND of the owning top-level window.
+    pub owner: std::num::NonZeroIsize,
+    /// The initial client rectangle in device pixels.
+    pub bounds: Bounds<DevicePixels>,
+}
+
 /// The variables that can be configured when creating a new window
 #[derive(Debug)]
 pub struct WindowOptions {
@@ -1103,6 +1114,10 @@ pub struct WindowOptions {
 
     /// The kind of window to create
     pub kind: WindowKind,
+
+    /// Create a nonactivating Windows tool popup owned by an existing window.
+    #[cfg(target_os = "windows")] // Skyleaf patch
+    pub windows_owned_popup: Option<WindowsOwnedPopup>,
 
     /// Whether the window should be movable by the user
     pub is_movable: bool,
@@ -1153,6 +1168,9 @@ pub(crate) struct WindowParams {
     /// The kind of window to create
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub kind: WindowKind,
+
+    #[cfg(target_os = "windows")] // Skyleaf patch
+    pub windows_owned_popup: Option<WindowsOwnedPopup>,
 
     /// Whether the window should be movable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
@@ -1230,6 +1248,8 @@ impl Default for WindowOptions {
             focus: true,
             show: true,
             kind: WindowKind::Normal,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_owned_popup: None,
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,

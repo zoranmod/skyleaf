@@ -938,6 +938,8 @@ impl Window {
             focus,
             show,
             kind,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_owned_popup,
             is_movable,
             is_resizable,
             is_minimizable,
@@ -959,6 +961,8 @@ impl Window {
                 bounds,
                 titlebar,
                 kind,
+                #[cfg(target_os = "windows")] // Skyleaf patch
+                windows_owned_popup,
                 is_movable,
                 is_resizable,
                 is_minimizable,
