@@ -58,8 +58,9 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   outline marks the page you are reading. Hover a sheet for its number or choose **Contents**
   to open a document's outline.
 - **Snap a clean window** — Drag it to a screen edge or press Win+Arrow. On Windows 11,
-  hover over the grip's maximize button or press Win+Z to choose a Snap Layout. Each page
-  fits in the chosen zone. Drag the window out of the zone to return to the paper shape.
+  hover over the grip's maximize button or press Win+Z to choose a Snap Layout. In a zone
+  or a maximized window, every page fills the width. Scroll through the pages in one
+  continuous column. Drag out of the zone or restore the window to return to the paper shape.
 - **Pin on top** — Press Ctrl+Shift+T, click the pin on the grip, or choose **Pin on top**
   from ⋯. Turn on **Fade when pinned** to fade the paper when the pointer leaves. It returns
   to full opacity when you point to the paper or thumbnails, move or resize the reader,

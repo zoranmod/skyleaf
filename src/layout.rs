@@ -12,6 +12,8 @@ pub const GAP: f32 = 12.0;
 pub const SIDE: f32 = 24.0;
 pub const TOP: f32 = 12.0;
 pub const BOTTOM: f32 = 72.0;
+/// Space between consecutive sheets in clean view, in logical pixels.
+pub const TIGHT_GAP: f32 = 8.0;
 /// Largest tile side in device pixels.
 pub const TILE: i32 = 1024;
 
@@ -62,44 +64,23 @@ pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout 
     Layout { pages, width, height }
 }
 
-/// Every sheet fits the same physical paper window, including documents with mixed sizes.
-/// Adjacent sheets meet on a whole pixel; each tile is rendered at that sheet's actual size.
-pub fn paper_layout(pts: &[(f32, f32)], rotated: bool, paper_w: i32) -> Layout {
+/// A continuous column at the client width. Only the gap between sheets depends on DPI.
+pub fn paper_layout(pts: &[(f32, f32)], rotated: bool, paper_w: i32, scale: f32) -> Layout {
     let paper_w = paper_w.max(1);
+    let max_height = 1_i64 << 30;
+    let gap = i64::from(dev(TIGHT_GAP, scale)).min((max_height / pts.len().max(1) as i64 - 1).max(0)) as i32;
     let mut y = 0i32;
     let pages = pts.iter().enumerate().map(|(i, &(w, h))| {
+        if i > 0 { y += gap; }
         let (w, h) = if rotated { (h, w) } else { (w, h) };
-        // Preserve a distinct position for every page of an extreme document and reserve
-        // headroom for the tile renderer's viewport and prefetch arithmetic.
-        let room = (1i64 << 30) - y as i64 - (pts.len() - i - 1) as i64;
+        // Leave a gap and at least one row for every remaining sheet of an extreme document.
+        let room = max_height - i64::from(y) - (pts.len() - i - 1) as i64 * (i64::from(gap) + 1);
         let h = ((paper_w as f64 * h as f64 / w.max(0.01) as f64).round() as i32).clamp(1, room.max(1) as i32);
         let page = PageBox { x: 0, y, w: paper_w, h };
         y = y.saturating_add(h);
         page
     }).collect();
     Layout { pages, width: paper_w, height: y }
-}
-
-/// Windows owns this viewport. Give each sheet one viewport of scroll travel and fit it on
-/// both axes. Navigation to the start of a slot therefore centres the complete sheet.
-pub fn snap_layout(pts: &[(f32, f32)], rotated: bool, view_w: i32, slot_h: i32) -> Layout {
-    let mut top = 0;
-    let pages = pts.iter().map(|&(w, h)| {
-        let (w, h) = if rotated { (h, w) } else { (w, h) };
-        let (w, h) = (f64::from(w).max(0.01), f64::from(h).max(0.01));
-        let fit = (f64::from(view_w) / w).min(f64::from(slot_h) / h);
-        let w = ((w * fit).round() as i32).clamp(1, view_w);
-        let h = ((h * fit).round() as i32).clamp(1, slot_h);
-        let p = PageBox { x: (view_w - w) / 2, y: top + (slot_h - h) / 2, w, h };
-        top += slot_h;
-        p
-    }).collect();
-    Layout { pages, width: view_w, height: top }
-}
-
-pub fn snap_slot_height(pages: usize, view_h: i32) -> i32 {
-    // Preserve the same tile-prefetch headroom as a free paper window for extreme PDFs.
-    view_h.clamp(1, ((1usize << 30) / pages.max(1)).max(1) as i32)
 }
 
 /// The largest zoom at which a document with pages `total_h` points tall in all stays well within
@@ -252,47 +233,53 @@ mod tests {
     fn mixed_paper_fills_the_client_at_each_rotation() {
         let pts = [(595.0, 842.0), (1191.0, 842.0), (595.0, 2400.0)];
         for rotated in [false, true] {
-            let l = paper_layout(&pts, rotated, 617);
+            let l = paper_layout(&pts, rotated, 617, 1.25);
             for (i, p) in l.pages.iter().enumerate() {
                 assert_eq!((p.x, p.w), (0, 617));
                 let (w, h) = pts[i];
                 let ratio = if rotated { w / h } else { h / w };
                 assert!((p.h as f32 - p.w as f32 * ratio).abs() <= 0.5);
-                if i > 0 { assert_eq!(p.y, l.pages[i - 1].y + l.pages[i - 1].h); }
+                if i > 0 { assert_eq!(p.y, l.pages[i - 1].y + l.pages[i - 1].h + 10); }
             }
         }
     }
 
     #[test]
     fn tall_viewport_can_scroll_to_short_final_sheets() {
-        let l = paper_layout(&[(100.0, 400.0), (100.0, 140.0), (100.0, 70.0)], false, 430);
+        let l = paper_layout(&[(100.0, 400.0), (100.0, 140.0), (100.0, 70.0)], false, 430, 1.0);
         let third = l.pages[2].y;
         assert!(l.max_scroll(430, 1376).1 < f64::from(l.pages[1].y));
         assert_eq!(l.paper_scroll_limit(1376), f64::from(third));
         assert_eq!(l.page_at(third), 2);
-        let tall_last = paper_layout(&[(100.0, 60.0), (100.0, 400.0)], false, 430);
+        let tall_last = paper_layout(&[(100.0, 60.0), (100.0, 400.0)], false, 430, 1.0);
         assert_eq!(tall_last.paper_scroll_limit(1376), f64::from(tall_last.height - 1376));
     }
 
     #[test]
-    fn shell_zones_centre_whole_mixed_sheets_and_reach_the_last_page() {
-        let pts = [A4, (1191.0, 842.0), (312.0, 2200.0)];
-        for (w, h) in [(1279, 1376), (1280, 689), (791, 1093), (2560, 1376), (1, 11)] {
-            for turned in [false, true] {
-                let l = snap_layout(&pts, turned, w, snap_slot_height(pts.len(), h));
-                assert_eq!(l.max_scroll(w, h), (0.0, (2 * h) as f64));
-                for (i, p) in l.pages.iter().enumerate() {
-                    let y = p.y - i as i32 * h;
-                    assert!((2 * p.x + p.w - w).abs() <= 1 && (2 * y + p.h - h).abs() <= 1);
-                    assert!(p.w <= w && p.h <= h && (p.w == w || p.h == h));
-                    let (a, b) = pts[i];
-                    let ratio = if turned { b / a } else { a / b };
-                    assert!((p.w as f32 - p.h as f32 * ratio).abs() <= ratio.max(1.0));
-                    assert!(l.visible(i as i32 * h, (i as i32 + 1) * h).contains(&i));
+    fn a_zone_scrolls_through_full_width_sheets_and_only_the_gap() {
+        for pt in [A4, (1191.0, 842.0)] {
+            for (w, h, scale) in [(1280, 1376, 1.0), (791, 689, 1.25), (2560, 1376, 1.5)] {
+                let l = paper_layout(&[pt; 4], false, w, scale);
+                let ph = (w as f64 * f64::from(pt.1) / f64::from(pt.0)).round() as i32;
+                let gap = dev(TIGHT_GAP, scale);
+                for (i, &p) in l.pages.iter().enumerate() {
+                    assert_eq!(p, PageBox { x: 0, y: i as i32 * (ph + gap), w, h: ph });
                 }
+                assert_eq!(l.visible(ph - 1, ph + gap + 1), 0..2);
+                assert_eq!(l.visible(ph, ph + gap), 1..1);
+                assert_eq!(l.height, 4 * ph + 3 * gap);
+                assert_eq!(l.max_scroll(w, h), (0.0, f64::from(l.height - h)));
+                if w == 2560 { assert!(ph > h); }
             }
         }
-        assert!((snap_slot_height(2_000_000, 32768) as i64) * 2_000_000 <= 1 << 30);
+    }
+
+    #[test]
+    fn long_paper_keeps_room_for_later_sheets_and_gaps() {
+        let l = paper_layout(&[(1.0, f32::MAX), A4, A4], false, 1024, 1.25);
+        assert_eq!(l.height, 1 << 30);
+        assert_eq!((l.pages[1].h, l.pages[2].h), (1, 1));
+        assert_eq!(l.pages[2].y, l.pages[1].y + 1 + 10);
     }
 
     #[test]

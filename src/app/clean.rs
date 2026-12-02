@@ -145,7 +145,11 @@ impl Reader {
 
     fn enter_paper(&mut self) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
-        let page = self.current_page();
+        let arranged = paper_window::arranged(hwnd);
+        let docked = arranged || unsafe { IsZoomed(hwnd) }.as_bool();
+        let reading_y = self.t.scroll.1 + f64::from((self.margin_top() * self.scale).round());
+        let page = if docked { self.t.layout.as_ref().map_or(0, |(_, l)| l.page_at(reading_y.floor() as i32)) }
+            else { self.current_page() };
         let (Some(from), Some(work), Some(wp), Some((_, sheet))) =
             (client_rect(hwnd), work_area(hwnd), placement(hwnd), self.paper_geometry(page)) else { return false };
         let (Some(paper), Some(pb)) = (self.paper_position(page, from),
@@ -156,7 +160,6 @@ impl Reader {
         let Some(native) = self.paper_window.as_ref() else { return false };
         native.cancel();
         let to = sheet.at(paper.0, paper.1, pb.w, work);
-        let arranged = paper_window::arranged(hwnd);
         self.clean_float_width = width(to) as f32 / self.scale;
         self.clean_undocking = false;
         self.clean_work_height = height(work);
@@ -164,39 +167,41 @@ impl Reader {
         // If the new window reaches the work-area boundary before it reaches the paper,
         // extend the paper colour up/down to that boundary. Its ink stays exactly still.
         let final_y = paper.1;
-        let final_x = if pb.w == width(to) { paper.0 } else { to.left };
-        self.clean_side_padding = ((final_x - to.left).clamp(0, width(to)), (to.left - final_x).clamp(0, width(to)));
         let last = self.t.doc.as_ref().is_some_and(|d| page + 1 == d.pages.len());
         self.clean_padding = (
             if page == 0 { (paper.1 - to.top).clamp(0, height(to)) } else { 0 },
             if last { (to.bottom.saturating_sub(paper.1.saturating_add(paper_h))).clamp(0, height(to)) } else { 0 },
         );
+        let entry_depth = if docked {
+            ((reading_y - f64::from(pb.y)) / f64::from(pb.h)).clamp(0.0, 1.0)
+        } else { (to.top - final_y) as f64 / paper_h as f64 };
         if self.before_clean.is_none() {
             let mut outer = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
             let normal = wp.rcNormalPosition;
-            let normal_size = if arranged || unsafe { IsZoomed(hwnd) }.as_bool() {
+            let normal_size = if docked {
                 ((width(normal) - (width(outer) - width(from))) as f32 / self.scale,
                  (height(normal) - (height(outer) - height(from))) as f32 / self.scale)
             } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
             let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
             self.before_clean = Some(Before { client: from, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
-                fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth: (to.top - final_y) as f64 / paper_h as f64 });
+                fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth });
         }
         self.split = None;
         self.t.target = None;
         self.clean_shape = None;
         native.paper(Some(sheet));
-        if arranged {
-            // Preserve the existing snap group, including its restore bounds and neighbouring windows.
+        if docked {
+            // Windows keeps the zone and its restore bounds. Carry the reading position
+            // from the regular pane to the top of the width-fitted column.
             self.clean_zone = true;
             self.clean_padding = (0, 0);
-            self.clean_side_padding = (0, 0);
             self.clean_anim = None;
+            self.t.anchor = Some(Anchor { page, fx: 0.0, fy: entry_depth, view_x: 0.0, view_y: 0.0 });
         } else {
             self.clean_zone = false;
             self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
-                paper_from: paper, paper_to: (final_x, final_y), first_width: pb.w, last_width: width(to),
+                paper_from: paper, paper_to: (to.left, final_y), first_width: pb.w, last_width: width(to),
                 final_posted: false, restored: false, keep_placement: false });
         }
         set_border(hwnd, false);
@@ -208,7 +213,8 @@ impl Reader {
         let Some(before) = self.before_clean.as_ref() else { return };
         let Some(native) = self.paper_window.as_ref() else { return };
         native.cancel();
-        let page = self.current_page();
+        let page = if self.clean_zone { self.t.layout.as_ref().map_or(0, |(_, l)| l.page_at(self.t.scroll.1.floor() as i32)) }
+            else { self.current_page() };
         let from = client_rect(hwnd).unwrap_or(before.client);
         let paper = self.paper_position(page, from).unwrap_or((from.left, from.top));
         let (pw, ph) = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page))
@@ -226,9 +232,7 @@ impl Reader {
             s.other = self.tabs.iter().enumerate().find(|(i,t)| *i != self.cur && t.doc_id == companion)?.0;
             Some(s)
         });
-        let depth = if self.clean_zone {
-            if same_doc && page == before.page { before.entry_depth } else { 0.0 }
-        } else { (from.top - paper.1) as f64 / ph.max(1) as f64 };
+        let depth = (from.top - paper.1) as f64 / ph.max(1) as f64;
         let target_h = ph as f64 * last_width as f64 / pw.max(1) as f64;
         let screen_target = if same_doc && before.page == page {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
@@ -307,11 +311,9 @@ impl Reader {
         self.clean_shape = None;
         self.paper_window = None;
         self.clean_padding = (0, 0);
-        self.clean_side_padding = (0, 0);
         self.clean_work_height = 0;
         self.clean_zone = false;
         self.clean_undocking = false;
-        self.clean_zone_anchor = None;
         self.clean_anim = None;
         set_border(HWND(self.hwnd as *mut _), true);
     }
@@ -325,7 +327,6 @@ impl Reader {
         self.clean_undocking = !docked;
         self.clean_shape = None;
         self.clean_padding = (0, 0);
-        self.clean_side_padding = (0, 0);
     }
 
     /// Run after layout so the last real client rectangle and document anchor have both landed.
