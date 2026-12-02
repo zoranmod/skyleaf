@@ -45,6 +45,8 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   right, Page Up / Page Down / Space, arrow keys (← → jump a page), Home / End. Click the page
   number in the bottom bar (or Ctrl+G) to type the page to go to. Each PDF reopens where you left
   it (`%APPDATA%\Skyleaf\positions.txt`).
+- **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
+  normal as soon as it pauses or turns the other way; ⋯ → Faster long scrolls turns it off.
 - **Side panel:** move the pointer to the left edge and small pages slide in, the current one
   marked; click one to go there. If the PDF has an outline, a Contents tab lists its chapters.
   The panel slides away a moment after the pointer leaves it; scrolling never brings it out.

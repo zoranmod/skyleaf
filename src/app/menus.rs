@@ -106,6 +106,14 @@ impl Reader {
                 let text = if this.settings.recent { "Recent files: on" } else { "Recent files: off" };
                 this.show_toast(text.into(), cx);
             })))
+            .child(item("mm-fast-wheel", "Faster long scrolls", "", Some(self.settings.fast_wheel), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                close(this);
+                this.settings.fast_wheel = !this.settings.fast_wheel;
+                this.settings.zoom = this.zoom_setting();
+                this.settings.save();
+                let text = if this.settings.fast_wheel { "Faster long scrolls: on" } else { "Faster long scrolls: off" };
+                this.show_toast(text.into(), cx);
+            })))
             .child(separator(t))
             .child(item("mm-update", "Check for updates", "", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);

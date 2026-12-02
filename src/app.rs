@@ -179,6 +179,14 @@ impl Finder {
 pub const TITLE_H: f32 = 36.0;
 /// A mouse wheel's "line" (Windows sends three per notch: about 100 px a notch, as in Edge).
 const LINE: f32 = 33.0;
+/// Wheel notches closer together than this make one run (it speeds up while it lasts).
+const WHEEL_RUN: Duration = Duration::from_millis(220);
+
+/// How much one wheel notch scrolls, `n` notches into a run: as usual for the first three, then
+/// a little more with each, up to six times as much.
+fn wheel_boost(n: u32) -> f32 {
+    if n <= 3 { 1.0 } else { (1.0 + (n - 3) as f32 * 0.3).min(6.0) }
+}
 /// Rendered tiles kept (CPU copy; the GPU holds the same again): about three screens' worth,
 /// within these bounds. Tiles on screen are never dropped.
 const TILE_BUDGET_MIN: usize = 24 << 20;
@@ -480,6 +488,8 @@ pub struct Reader {
     scale: f32,
     toast: Option<SharedString>,
     toast_id: u64,
+    /// The last wheel notch: when, which way (down), and how many in this run.
+    wheel_run: Option<(Instant, bool, u32)>,
     printing: bool,
     asking: bool,
     /// The last press on the page: when, where and how many in a row (double, triple click).
@@ -647,6 +657,7 @@ impl Reader {
             scale: 1.0,
             toast: None,
             toast_id: 0,
+            wheel_run: None,
             printing: false,
             asking: false,
             clicks: None,
@@ -2236,6 +2247,19 @@ impl Reader {
             return;
         }
         let smooth = matches!(ev.delta, ScrollDelta::Lines(_));
+        // a mouse wheel kept turning goes faster (a touchpad's own pixels are left as they are)
+        let mut dy = dy;
+        if smooth && dy != 0.0 {
+            let now = Instant::now();
+            let n = match self.wheel_run {
+                Some((at, down, n)) if now - at <= WHEEL_RUN && down == (dy < 0.0) => n + 1,
+                _ => 1,
+            };
+            self.wheel_run = Some((now, dy < 0.0, n));
+            if self.settings.fast_wheel {
+                dy *= wheel_boost(n);
+            }
+        }
         self.scroll_by(-(dx * self.scale) as f64, -(dy * self.scale) as f64, smooth, cx);
     }
 
@@ -3710,6 +3734,13 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_speeds_up_gently() {
+        assert_eq!((wheel_boost(1), wheel_boost(3)), (1.0, 1.0));
+        assert!(wheel_boost(4) > 1.0 && wheel_boost(10) > wheel_boost(5));
+        assert_eq!(wheel_boost(100), 6.0);
+    }
 
     #[test]
     fn turning_points_and_rects() {
