@@ -83,6 +83,7 @@ pub(super) struct PrintDialog {
 /// Where things are, in the overlay's coordinates (the document area below the title bar).
 struct Geo {
     wide: bool,
+    compact: bool,
     card: (f32, f32, f32, f32),
     well: (f32, f32),
     picker: (f32, f32, f32, f32),
@@ -422,6 +423,7 @@ impl Reader {
         let d = self.print.as_ref()?;
         let (ww, wh) = self.win;
         let wide = ww >= 640.0 && wh >= 384.0;
+        let compact = self.clean && (ww < 312.0 || wh < 182.0);
         let color_row = d.caps().is_some_and(|c| c.color_device);
         let custom = d.mode == PagesMode::Custom;
         let error = custom && (matches!(d.range, Range::Format | Range::Beyond) || d.empty_error);
@@ -443,7 +445,7 @@ impl Reader {
         let well = (cw - COL_W - 48.0, ch - 32.0);
         let col_x = if wide { cx_ + 16.0 + well.0 + 16.0 } else { cx_ + 16.0 };
         let picker = (col_x + LABEL_W, cy_ + 16.0 + 24.0 + 14.0, (if wide { COL_W } else { cw - 32.0 }) - LABEL_W, 32.0);
-        Some(Geo { wide, card: (cx_, cy_, cw, ch), well, picker })
+        Some(Geo { wide, compact, card: (cx_, cy_, cw, ch), well, picker })
     }
 
     /// The sheet and the page on it, in the well (logical px, snapped to device pixels), and
@@ -524,7 +526,7 @@ impl Reader {
             .w(px(geo.card.2))
             .h(px(geo.card.3))
             .opacity(e)
-            .p(px(16.0))
+            .p(px(if geo.compact { 6.0 } else { 16.0 }))
             .flex()
             .gap(px(16.0))
             .rounded(px(8.0))
@@ -686,15 +688,19 @@ impl Reader {
 
     fn print_settings(&self, t: &Theme, geo: &Geo, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.print.as_ref().unwrap();
-        let label = |s: &'static str| div().w(px(LABEL_W)).flex_none().text_size(px(12.0)).text_color(t.text2).child(s);
-        let row = || div().h(px(32.0)).flex().items_center();
+        let stacked = geo.compact && geo.card.2 < 292.0;
+        let tiny = stacked && geo.card.2 < 158.0;
+        let label = |s: &'static str| div().flex_none().when(!stacked, |d| d.w(px(LABEL_W))).text_size(px(12.0)).text_color(t.text2).child(s);
+        let row = || div().flex().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
         let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: Rc<dyn Fn(&mut Reader, usize, &mut Window, &mut Context<Reader>)>| {
             let (hover, pressed, chosen, shadow1) = (t.hover, t.pressed, t.chosen, t.shadow1);
             div()
-                .flex_1()
-                .h(px(32.0))
+                .when(stacked, |s| s.w_full().flex_none())
+                .when(!stacked, |s| s.flex_1())
+                .when(!tiny, |s| s.h(px(32.0)))
                 .p(px(2.0))
                 .flex()
+                .when(tiny, |s| s.flex_col())
                 .gap(px(2.0))
                 .rounded(px(8.0))
                 .bg(t.hover)
@@ -703,7 +709,8 @@ impl Reader {
                     let f = on.clone();
                     div()
                         .id((id, i))
-                        .flex_1()
+                        .when(!tiny, |s| s.flex_1())
+                        .when(tiny, |s| s.w_full().flex_none())
                         .h(px(28.0))
                         .flex()
                         .items_center()
@@ -731,20 +738,18 @@ impl Reader {
         let (hover, pressed) = (with_alpha(t.text, 0.08), with_alpha(t.text, 0.04));
         let picker = div()
             .id("print-picker")
-            .flex_1()
+            .when(stacked, |p| p.w_full().flex_none().px(px(4.0)).gap(px(3.0)))
+            .when(!stacked, |p| p.flex_1().pl(px(10.0)).pr(px(8.0)).gap(px(8.0)))
             .min_w_0()
             .h(px(32.0))
-            .pl(px(10.0))
-            .pr(px(8.0))
             .flex()
             .items_center()
-            .gap(px(8.0))
             .rounded(px(6.0))
             .bg(with_alpha(t.text, 0.05))
             .border_1()
             .border_color(if d.list_open { t.accent_fg } else { t.stroke2 })
             .when(pickable, move |p| p.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-            .when(!matches!(d.printers, Printers::Loading), |p| p.child(icon("print", 16.0, t.text3)))
+            .when(!tiny && !matches!(d.printers, Printers::Loading), |p| p.child(icon("print", 16.0, t.text3)))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(picker_color).child(picker_text.clone()))
             .when(pickable, |p| p.child(icon("down", 14.0, t.text3)).tooltip(tip(picker_text, t)))
             .when(pickable, |p| {
@@ -772,7 +777,7 @@ impl Reader {
             div()
                 .id(id)
                 .flex_none()
-                .ml(px(8.0))
+                .when(!stacked, |l| l.ml(px(8.0)))
                 .text_size(px(12.0))
                 .text_color(if enabled { accent } else { with_alpha(t.text, 0.3) })
                 .when(enabled, move |l| l.cursor(CursorStyle::PointingHand).hover(move |s| s.underline()).active(|s| s.opacity(0.75)))
@@ -780,13 +785,12 @@ impl Reader {
                 .tooltip(tip(tooltip, t))
         };
         let summary_row = div()
-            .h(px(20.0))
+            .when(stacked, |r| r.flex_col().items_start())
+            .when(!stacked, |r| r.h(px(20.0)).pl(px(LABEL_W)).items_center())
             .mt(px(4.0))
-            .pl(px(LABEL_W))
             .flex()
-            .items_center()
             .justify_between()
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(summary_color).child(summary))
+            .child(div().when(stacked, |s| s.w_full()).when(!stacked, |s| s.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(summary_color).child(summary))
             .when(none, |r| {
                 r.child(link("print-add", "Add a printer…", "Opens Windows Settings", true).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.open_url("ms-settings:printers");
@@ -821,7 +825,7 @@ impl Reader {
         let field = (mode == PagesMode::Custom).then(|| {
             div()
                 .mt(px(6.0))
-                .pl(px(LABEL_W))
+                .when(!stacked, |f| f.pl(px(LABEL_W)))
                 .flex()
                 .flex_col()
                 .child(
@@ -841,7 +845,7 @@ impl Reader {
                         .child(div().flex_1().min_w_0().child(self.range_input.clone()))
                         .child(div().flex_none().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text3).child(format!("of {}", d.count))),
                 )
-                .children(error.clone().map(|e| div().mt(px(2.0)).h(px(16.0)).text_size(px(12.0)).text_color(t.err).child(e)))
+                .children(error.clone().map(|e| div().mt(px(2.0)).when(!stacked, |d| d.h(px(16.0))).text_size(px(12.0)).text_color(t.err).child(e)))
         });
 
         // copies
@@ -849,6 +853,7 @@ impl Reader {
         let stepper = div()
             .id("print-copies")
             .w(px(104.0))
+            .max_w_full()
             .h(px(32.0))
             .p(px(2.0))
             .flex()
@@ -907,6 +912,7 @@ impl Reader {
             .h(px(32.0))
             .min_w(px(88.0))
             .px(px(20.0))
+            .when(stacked, |b| b.min_w_0().px(px(4.0)))
             .flex()
             .items_center()
             .justify_center()
@@ -927,26 +933,28 @@ impl Reader {
             .when(!enabled, |b| b.bg(with_alpha(t.text, 0.08)).text_color(with_alpha(t.text, 0.35)))
             .child("Print");
         let footer = div()
-            .h(px(32.0))
             .flex()
-            .items_center()
+            .when(!stacked, |r| r.h(px(32.0)).items_center())
+            .when(stacked, |r| r.flex_col())
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(t.text3).child(count))
+            .child(div().when(stacked, |d| d.w_full()).when(!stacked, |d| d.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(t.text3).child(count))
             .child(self.ghost("print-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
-                |this, _, cx| this.close_print(cx)))
+                |this, _, cx| this.close_print(cx)).when(stacked, |b| b.min_w_0()))
             .child(print_btn);
 
         div()
             .id("print-settings")
             .when(geo.wide, |c| c.w(px(COL_W)).flex_none())
             .when(!geo.wide, |c| c.flex_1().min_w_0())
+            .when(geo.compact, |c| c.overflow_y_scroll())
             .h_full()
             .flex()
             .flex_col()
             .child(
                 div()
                     .h(px(24.0))
+                    .when(geo.compact, |h| h.flex_none())
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -956,10 +964,9 @@ impl Reader {
             .child(
                 div()
                     .id("print-body")
-                    .flex_1()
-                    .min_h_0()
+                    .when(geo.compact, |b| b.flex_none())
+                    .when(!geo.compact, |b| b.flex_1().min_h_0().overflow_y_scroll())
                     .mt(px(14.0))
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .child(row().child(label("Printer")).child(picker))
@@ -969,7 +976,7 @@ impl Reader {
                     .child(copies_row)
                     .children(color_row),
             )
-            .child(div().mt(px(16.0)).child(footer))
+            .child(div().mt(px(16.0)).when(geo.compact, |r| r.flex_none()).child(footer))
     }
 
     /// The installed printers, under the picker (or above it if there's no room below).
@@ -979,11 +986,12 @@ impl Reader {
             Printers::Ready(l) => l.clone(),
             _ => vec![],
         };
-        let h = (list.len().min(6) as f32) * 32.0 + 8.0 + 2.0;
+        let h = ((list.len().min(6) as f32) * 32.0 + 8.0 + 2.0).min((self.win.1 - 16.0).max(1.0));
         let (px_, py_, pw, ph) = geo.picker;
-        let x = (px_ + pw - 280.0).max(8.0);
+        let width = (self.win.0 - 16.0).clamp(1.0, 280.0);
+        let x = if geo.compact { (self.win.0 - width) / 2.0 } else { (px_ + pw - width).max(8.0) };
         let below = py_ + ph + 4.0;
-        let y = if below + h <= self.win.1 - 8.0 { below } else { (py_ - 4.0 - h).max(8.0) };
+        let y = if geo.compact { (self.win.1 - h) / 2.0 } else if below + h <= self.win.1 - 8.0 { below } else { (py_ - 4.0 - h).max(8.0) };
         let (hover, pressed) = (t.hover, t.pressed);
         div()
             .id("print-list")
@@ -991,7 +999,7 @@ impl Reader {
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(280.0))
+            .w(px(width))
             .max_h(px(h))
             .overflow_y_scroll()
             .p(px(4.0))
@@ -1022,9 +1030,9 @@ impl Reader {
                     .rounded(px(4.0))
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
-                    .child(icon("print", 16.0, if selected { t.accent_fg } else { t.text3 }))
+                    .when(width >= 180.0, |r| r.child(icon("print", 16.0, if selected { t.accent_fg } else { t.text3 })))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(t.text).child(p.name.clone()))
-                    .when(p.default, |r| r.child(div().flex_none().text_size(px(11.0)).text_color(t.text3).child("Default")))
+                    .when(p.default && width >= 180.0, |r| r.child(div().flex_none().text_size(px(11.0)).text_color(t.text3).child("Default")))
                     .child(div().w(px(16.0)).flex_none().when(selected, |c| c.child(icon("check", 16.0, t.accent_fg))))
                     .tooltip(tip(p.name.clone(), t))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_printer(i, cx)))

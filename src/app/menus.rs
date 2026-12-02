@@ -12,44 +12,55 @@ pub(super) struct RecentFile {
 }
 
 /// The menus' items: a check slot, the label, the keys.
-fn item(id: &'static str, label: &'static str, keys: &'static str, checked: Option<bool>, enabled: bool, t: &Theme) -> Stateful<Div> {
+fn menu_item(id: &'static str, label: &'static str, keys: &'static str, checked: Option<bool>, enabled: bool, narrow: bool, t: &Theme) -> Stateful<Div> {
     let (hover, pressed, text, text3, accent) = (t.hover, t.pressed, t.text, t.text3, t.accent_fg);
     div()
         .id(id)
         .h(px(32.0))
+        .flex_none()
         .pl(px(8.0))
         .pr(px(12.0))
         .flex()
         .items_center()
         .gap(px(8.0))
+        .when(narrow, |d| d.h_auto().min_h(px(32.0)).px(px(3.0)).py(px(3.0)).gap(px(4.0)))
         .rounded(px(4.0))
         .text_size(px(13.0))
         .text_color(if enabled { text } else { with_alpha(text, 0.35) })
         .when(enabled, move |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-        .child(div().w(px(16.0)).flex_none().when(checked == Some(true), |d| d.child(icon("check", 14.0, accent))))
-        .child(div().flex_1().child(label))
-        .child(div().text_size(px(12.0)).text_color(if enabled { text3 } else { with_alpha(text, 0.25) }).child(keys))
+        .child(div().w(px(if narrow { 12.0 } else { 16.0 })).flex_none().when(checked == Some(true), |d| d.child(icon("check", 14.0, accent))))
+        .child(div().flex_1().min_w_0().child(label))
+        .when(!narrow && !keys.is_empty(), |d| d.child(div().text_size(px(12.0)).text_color(if enabled { text3 } else { with_alpha(text, 0.25) }).child(keys)))
 }
 
 fn separator(t: &Theme) -> Div {
-    div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2)
+    div().h(px(1.0)).flex_none().mx(px(8.0)).my(px(4.0)).bg(t.stroke2)
 }
 
 impl Reader {
     pub(super) fn more_menu(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let has_doc = self.t.doc.is_some();
         let forms = self.t.doc.as_ref().is_some_and(|d| d.forms == 1);
-        let (ww, _) = self.win;
-        // (in clean view: under the grip, in the middle)
-        let left = if self.clean { ((ww - 248.0) / 2.0).max(4.0) } else { (ww - 189.0 - 248.0).max(4.0) };
+        let (ww, wh) = self.win;
+        let width = 248.0_f32.min((ww - 8.0).max(1.0));
+        let top = if self.clean {
+            let below_grip = self.grip_bottom() + 4.0;
+            if wh - below_grip < 96.0 { 4.0 } else { below_grip }
+        } else {
+            self.top_h() + 2.0
+        };
+        let left = if self.clean { (ww - width) / 2.0 } else { ww - 189.0 - width };
+        let item = |id, label, keys, checked, enabled| menu_item(id, label, keys, checked, enabled, width < 218.0, t);
         let close = |this: &mut Reader| this.more = false;
         div()
             .id("more-menu")
             .occlude()
             .absolute()
-            .left(px(left))
-            .top(px(if self.clean { 46.0 } else { TITLE_H + 2.0 }))
-            .w(px(248.0))
+            .left(px(left.max(4.0)))
+            .top(px(top))
+            .w(px(width))
+            .max_h(px((wh + self.top_h() - top - 6.0).max(1.0)))
+            .overflow_y_scroll()
             .p(px(4.0))
             .flex()
             .flex_col()
@@ -69,36 +80,44 @@ impl Reader {
             // saving first (what a filled-in form needs most), when the document has a form
             .when(forms, |m| {
                 let dirty = self.t.dirty;
-                m.child(item("mm-save", "Save", "Ctrl+S", None, dirty, t).when(dirty, |d| {
+                m.child(item("mm-save", "Save", "Ctrl+S", None, dirty).when(dirty, |d| {
                     d.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                         close(this);
                         this.save(false, w, cx);
                     }))
                 }))
-                .child(item("mm-save-as", "Save as…", "F12", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                .child(item("mm-save-as", "Save as…", "F12", None, true).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                     close(this);
                     this.save(true, w, cx);
                 })))
                 .child(separator(t))
             })
-            .child(item("mm-rot-r", "Rotate right", "Ctrl+R", None, has_doc, t).when(has_doc, |d| {
+            .when(self.clean && has_doc, |m| {
+                m.child(item("mm-print", "Print…", "Ctrl+P", None, !self.printing).when(!self.printing, |d| {
+                    d.on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                        this.more = false;
+                        this.ask_print(w, cx);
+                    }))
+                })).child(separator(t))
+            })
+            .child(item("mm-rot-r", "Rotate right", "Ctrl+R", None, has_doc).when(has_doc, |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     close(this);
                     this.rotate(1, cx);
                 }))
             }))
-            .child(item("mm-rot-l", "Rotate left", "Ctrl+Shift+R", None, has_doc, t).when(has_doc, |d| {
+            .child(item("mm-rot-l", "Rotate left", "Ctrl+Shift+R", None, has_doc).when(has_doc, |d| {
                 d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     close(this);
                     this.rotate(-1, cx);
                 }))
             }))
             .child(separator(t))
-            .child(item("mm-night", "Night pages", "Ctrl+I", Some(self.settings.night), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-night", "Night pages", "Ctrl+I", Some(self.settings.night), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_night(cx);
             })))
-            .child(item("mm-recent", "Show recent files", "", Some(self.settings.recent), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-recent", "Show recent files", "", Some(self.settings.recent), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.settings.recent = !this.settings.recent;
                 this.settings.zoom = this.zoom_setting();
@@ -107,7 +126,7 @@ impl Reader {
                 let text = if this.settings.recent { "Recent files: on" } else { "Recent files: off" };
                 this.show_toast(text.into(), cx);
             })))
-            .child(item("mm-fast-wheel", "Faster long scrolls", "", Some(self.settings.fast_wheel), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-fast-wheel", "Faster long scrolls", "", Some(self.settings.fast_wheel), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.settings.fast_wheel = !this.settings.fast_wheel;
                 this.settings.zoom = this.zoom_setting();
@@ -116,33 +135,33 @@ impl Reader {
                 this.show_toast(text.into(), cx);
             })))
             .child(separator(t))
-            .child(item("mm-clean", "Clean view", "Ctrl+Shift+F", Some(self.clean), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-clean", "Clean view", "Ctrl+Shift+F", Some(self.clean), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_clean(cx);
             })))
-            .child(item("mm-clean-start", "Start in clean view", "", Some(self.settings.clean_start), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-clean-start", "Start in clean view", "", Some(self.settings.clean_start), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_clean_start(cx);
             })))
-            .child(item("mm-pin", "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-pin", "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_pin(cx);
             })))
-            .child(item("mm-ghost", "Fade when pinned", "", Some(self.settings.ghost), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-ghost", "Fade when pinned", "", Some(self.settings.ghost), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_ghost(cx);
             })))
             .child(separator(t))
-            .child(item("mm-update", "Check for updates", "", None, true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-update", "Check for updates", "", None, true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.check_updates(false, cx);
             })))
-            .child(item("mm-update-daily", "Check daily", "", Some(self.settings.updates), true, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(item("mm-update-daily", "Check daily", "", Some(self.settings.updates), true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 close(this);
                 this.toggle_daily_updates(cx);
             })))
             .child(separator(t))
-            .child(div().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
+            .child(div().flex_none().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
     }
 
     /// Reads the recent list again (which files still exist, their names as on disk), off the UI

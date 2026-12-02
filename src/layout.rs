@@ -46,22 +46,9 @@ fn dev(v: f32, scale: f32) -> i32 {
     (v * scale).round() as i32
 }
 
-/// Between pages in clean view (no margins there: the window is the paper).
-pub const TIGHT_GAP: f32 = 8.0;
-
 /// Pages one under another, each centred; `view_w` is the viewport's width in device pixels.
-#[cfg(test)]
 pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout {
-    layout_with(pts, zoom, scale, view_w, false)
-}
-
-/// As `layout`; `tight`: clean view, the pages edge to edge with the window and a small gap.
-pub fn layout_with(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32, tight: bool) -> Layout {
-    let (gap, side, top, bottom) = if tight {
-        (dev(TIGHT_GAP, scale), 0, 0, 0)
-    } else {
-        (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale))
-    };
+    let (gap, side, top, bottom) = (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale));
     let sizes: Vec<(i32, i32)> = pts.iter().map(|&p| page_px(p, zoom, scale)).collect();
     let widest = sizes.iter().map(|s| s.0).max().unwrap_or(0);
     let width = (widest + 2 * side).max(view_w);
@@ -75,6 +62,24 @@ pub fn layout_with(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32, tight
     Layout { pages, width, height }
 }
 
+/// Every sheet fits the same physical paper window, including documents with mixed sizes.
+/// Adjacent sheets meet on a whole pixel; each tile is rendered at that sheet's actual size.
+pub fn paper_layout(pts: &[(f32, f32)], rotated: bool, paper_w: i32) -> Layout {
+    let paper_w = paper_w.max(1);
+    let mut y = 0i32;
+    let pages = pts.iter().enumerate().map(|(i, &(w, h))| {
+        let (w, h) = if rotated { (h, w) } else { (w, h) };
+        // Preserve a distinct position for every page of an extreme document and reserve
+        // headroom for the tile renderer's viewport and prefetch arithmetic.
+        let room = (1i64 << 30) - y as i64 - (pts.len() - i - 1) as i64;
+        let h = ((paper_w as f64 * h as f64 / w.max(0.01) as f64).round() as i32).clamp(1, room.max(1) as i32);
+        let page = PageBox { x: 0, y, w: paper_w, h };
+        y = y.saturating_add(h);
+        page
+    }).collect();
+    Layout { pages, width: paper_w, height: y }
+}
+
 /// The largest zoom at which a document with pages `total_h` points tall in all stays well within
 /// i32 device pixels (a very long document at a deep zoom would otherwise overflow).
 pub fn max_zoom_for(total_h: f32, pages: usize, scale: f32) -> f32 {
@@ -83,16 +88,9 @@ pub fn max_zoom_for(total_h: f32, pages: usize, scale: f32) -> f32 {
 }
 
 /// The zoom at which the widest page fills the viewport's width (logical pixels).
-#[cfg(test)]
 pub fn fit_width(pts: &[(f32, f32)], view_w: f32) -> f32 {
-    fit_width_with(pts, view_w, false)
-}
-
-/// As `fit_width`; `tight`: clean view, no margin beside the page.
-pub fn fit_width_with(pts: &[(f32, f32)], view_w: f32, tight: bool) -> f32 {
     let widest = pts.iter().map(|p| p.0).fold(1.0, f32::max);
-    let side = if tight { 0.0 } else { 2.0 * SIDE };
-    ((view_w - side) / (widest * PT_TO_PX)).clamp(MIN_ZOOM, MAX_ZOOM)
+    ((view_w - 2.0 * SIDE) / (widest * PT_TO_PX)).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
 /// The zoom at which one whole page fits in the viewport.
@@ -113,6 +111,12 @@ pub fn step(zoom: f32, dir: i32) -> f32 {
 }
 
 impl Layout {
+    /// At the end of a clean document the viewport has the *last* page's height. A taller
+    /// preceding viewport must not make the final sheets unreachable during a continuous scroll.
+    pub fn paper_scroll_limit(&self, work_height: i32) -> f64 {
+        self.pages.last().map_or(0.0, |last| f64::from(last.y) + f64::from((last.h - work_height.max(1)).max(0)))
+    }
+
     /// The page at height `y` (or the one just above it, in a gap).
     pub fn page_at(&self, y: i32) -> usize {
         match self.pages.binary_search_by(|p| p.y.cmp(&y)) {
@@ -220,6 +224,32 @@ mod tests {
         let l = layout(&[A4], 0.5, 1.0, 2000);
         assert_eq!(l.width, 2000);
         assert_eq!(l.pages[0].x, (2000 - 397) / 2);
+    }
+
+    #[test]
+    fn mixed_paper_fills_the_client_at_each_rotation() {
+        let pts = [(595.0, 842.0), (1191.0, 842.0), (595.0, 2400.0)];
+        for rotated in [false, true] {
+            let l = paper_layout(&pts, rotated, 617);
+            for (i, p) in l.pages.iter().enumerate() {
+                assert_eq!((p.x, p.w), (0, 617));
+                let (w, h) = pts[i];
+                let ratio = if rotated { w / h } else { h / w };
+                assert!((p.h as f32 - p.w as f32 * ratio).abs() <= 0.5);
+                if i > 0 { assert_eq!(p.y, l.pages[i - 1].y + l.pages[i - 1].h); }
+            }
+        }
+    }
+
+    #[test]
+    fn tall_viewport_can_scroll_to_short_final_sheets() {
+        let l = paper_layout(&[(100.0, 400.0), (100.0, 140.0), (100.0, 70.0)], false, 430);
+        let third = l.pages[2].y;
+        assert!(l.max_scroll(430, 1376).1 < f64::from(l.pages[1].y));
+        assert_eq!(l.paper_scroll_limit(1376), f64::from(third));
+        assert_eq!(l.page_at(third), 2);
+        let tall_last = paper_layout(&[(100.0, 60.0), (100.0, 400.0)], false, 430);
+        assert_eq!(tall_last.paper_scroll_limit(1376), f64::from(tall_last.height - 1376));
     }
 
     #[test]

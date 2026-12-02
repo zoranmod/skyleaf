@@ -391,12 +391,14 @@ impl Reader {
         };
         let (btn, btn_hover, btn_pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         let saving = self.t.saving;
+        let narrow = self.clean && self.win.0 < 338.0;
         let on_save = cx.listener(|this, _: &ClickEvent, w, cx| this.ask_save_answer(0, w, cx));
         let save_btn = div()
             .id("ask-save")
             .h(px(32.0))
             .min_w(px(88.0))
             .px(px(20.0))
+            .when(narrow, |b| b.min_w_0().px(px(4.0)))
             .flex()
             .items_center()
             .justify_center()
@@ -439,7 +441,7 @@ impl Reader {
                     .items_center()
                     .gap(px(8.0))
                     .child(icon("mark", 20.0, t.accent_fg))
-                    .child(div().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Save your changes?")),
+                    .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Save your changes?")),
             )
             .child(
                 div()
@@ -454,16 +456,18 @@ impl Reader {
                     .mt(px(12.0))
                     .flex()
                     .justify_between()
+                    .when(narrow, |r| r.flex_col().gap(px(4.0)))
                     .child(self.ghost("ask-discard", t, 96.0, 32.0, !saving, false, "N".into(),
                         |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Don't save").into_any_element(), cx,
-                        |this, w, cx| this.ask_save_answer(1, w, cx)))
+                        |this, w, cx| this.ask_save_answer(1, w, cx)).when(narrow, |b| b.min_w_0()))
                     .child(
                         div()
                             .flex()
                             .gap(px(8.0))
+                            .when(narrow, |r| r.flex_col().gap(px(4.0)))
                             .child(self.ghost("ask-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
-                                |this, w, cx| this.ask_save_answer(2, w, cx)))
+                                |this, w, cx| this.ask_save_answer(2, w, cx)).when(narrow, |b| b.min_w_0()))
                             .child(save_btn),
                     ),
             );
@@ -480,7 +484,7 @@ impl Reader {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(card)
+                .child(self.fit_clean_card("save-scroll", self.win.0, card))
                 .into_any_element(),
         )
     }

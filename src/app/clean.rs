@@ -8,20 +8,16 @@
 //! Pinned, the window stays above the others; with "Fade when pinned" it fades to a ghost while
 //! the pointer is elsewhere and comes back as the pointer arrives. Both cost nothing while off.
 
-use std::cell::Cell;
+use gpui::AnimationExt as _;
 
-use gpui::WeakEntity;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed, LWA_ALPHA,
-    PostMessageW, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    PostMessageW, SW_MAXIMIZE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, WINDOWPLACEMENT, WM_SYSCOMMAND, WS_EX_LAYERED,
 };
 
 use super::*;
@@ -32,17 +28,6 @@ const GHOST: u8 = 96;
 const GRIP_ZONE: f32 = 56.0;
 /// The scroll line shows this long after a scroll, in clean view.
 const BAR_SHOWS: Duration = Duration::from_millis(1200);
-/// Between the window and the small pages flown out (logical px).
-const FLY_GAP: f32 = 8.0;
-/// The flyout window: just the panel (Windows gives it its edge, round corners and shadow).
-const FLY_W: f32 = SIDE_W;
-
-fn visible_rect(hwnd: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) }.ok()?;
-    Some(r)
-}
-
 fn work_area(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -51,86 +36,68 @@ fn work_area(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-fn inside(r: &RECT, p: POINT) -> bool {
-    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+fn native_drag(main: HWND) -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        if GetCapture() == main {
+            return true;
+        }
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(GetCurrentThreadId(), &mut info).is_ok() && info.hwndMoveSize == main
+    }
 }
 
-/// How the window was before clean view (it goes back there).
+#[path = "paper_window.rs"]
+mod paper_window;
+pub(super) use paper_window::PaperWindow;
+use paper_window::{Command, Paper, client_rect, height, placement, width};
+
+/// The regular window's exact restore bounds and normal/maximized placement, kept across
+/// the entire clean session even when a different tab is opened or the paper is resized.
 pub(super) struct Before {
-    rect: RECT,
-    maximized: bool,
+    client: RECT,
+    placement: WINDOWPLACEMENT,
+    normal_size: (f32, f32),
+    doc: u64,
     fit: Fit,
     zoom: f32,
+    split: Option<(Split, u64)>,
+    paper: (i32, i32),
+    page: usize,
+    entry_depth: f64,
 }
 
-/// The window on its way round the paper (in) or back (out).
 pub(super) struct CleanAnim {
     start: Instant,
+    doc: u64,
     from: RECT,
     to: RECT,
-    /// The page held in place, where it was, and where it ends (None: where the layout puts it).
     page: usize,
-    paper_from: (f32, f32),
-    paper_to: Option<(f32, f32)>,
+    paper_from: (i32, i32),
+    paper_to: (i32, i32),
+    first_width: i32,
+    last_width: i32,
+    final_posted: bool,
+    restored: bool,
 }
 
-const ANIM: Duration = Duration::from_millis(260);
+const ANIM: Duration = Duration::from_millis(240);
 
 impl CleanAnim {
     fn progress(&self) -> f32 {
-        (self.start.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0)
+        let t = (self.start.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
+        1.0 - (1.0 - t).powi(3)
     }
-}
 
-fn ease(a: f32) -> f32 {
-    1.0 - (1.0 - a).powi(3)
-}
-
-fn lerp_rect(a: RECT, b: RECT, e: f32) -> RECT {
-    let l = |x: i32, y: i32| (x as f32 + (y - x) as f32 * e).round() as i32;
-    RECT { left: l(a.left, b.left), top: l(a.top, b.top), right: l(a.right, b.right), bottom: l(a.bottom, b.bottom) }
-}
-
-/// Puts the window's visible part at `v` (the window itself is a little larger: its invisible
-/// resize border).
-fn place_window(hwnd: HWND, v: RECT) {
-    let (Some(now), mut w) = (visible_rect(hwnd), RECT::default()) else { return };
-    unsafe {
-        if GetWindowRect(hwnd, &mut w).is_err() {
-            return;
-        }
-        let (dl, dt, dr, db) = (now.left - w.left, now.top - w.top, w.right - now.right, w.bottom - now.bottom);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            v.left - dl,
-            v.top - dt,
-            (v.right - v.left) + dl + dr,
-            (v.bottom - v.top) + dt + db,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    fn lerp(&self, a: i32, b: i32) -> i32 {
+        a + ((b - a) as f32 * self.progress()).round() as i32
     }
-}
 
-/// Moves the window from another thread: done here, inside GPUI's own handling, the window's
-/// new size would not reach GPUI (it lays out for the old one).
-fn place_later(hwnd: HWND, v: RECT) {
-    let h = hwnd.0 as isize;
-    std::thread::spawn(move || place_window(HWND(h as *mut _), v));
-}
-
-/// The window's way from `from` to `to`, a step every few milliseconds, on a thread of its own
-/// (see place_later); the paper's shift follows the same clock (CleanAnim::progress).
-fn animate_window(hwnd: HWND, from: RECT, to: RECT, start: Instant) {
-    let h = hwnd.0 as isize;
-    std::thread::spawn(move || loop {
-        let a = (start.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
-        place_window(HWND(h as *mut _), lerp_rect(from, to, ease(a)));
-        if a >= 1.0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(7));
-    });
+    fn rect(&self) -> RECT {
+        RECT { left: self.lerp(self.from.left, self.to.left), top: self.lerp(self.from.top, self.to.top),
+            right: self.lerp(self.from.right, self.to.right), bottom: self.lerp(self.from.bottom, self.to.bottom) }
+    }
 }
 
 /// Windows' thin line round the window: none in clean view (only the paper shows).
@@ -141,250 +108,308 @@ fn set_border(hwnd: HWND, on: bool) {
     }
 }
 
-/// The small pages' own window, beside a window in clean view: it draws the side panel of the
-/// Reader it belongs to, and never takes the keyboard.
-pub(super) struct Flyout {
-    reader: WeakEntity<Reader>,
-    /// Where it should be (physical px: x, y, w, h), set by the Reader every frame.
-    place: Rc<Cell<(i32, i32, i32, i32)>>,
-    placed: (i32, i32, i32, i32),
-    /// Its window (0 until the first frame), shared with the Reader for the pointer check.
-    hwnd: Rc<Cell<isize>>,
-}
-
-impl Render for Flyout {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.hwnd.get() == 0 {
-            if let Some(h) = backdrop::hwnd(window) {
-                self.hwnd.set(h.0 as isize);
-                unsafe {
-                    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize);
-                    // round corners, as the cards in the window
-                    let round = DWMWCP_ROUND;
-                    let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, std::mem::size_of_val(&round) as u32);
-                }
-            }
-        }
-        let place = self.place.get();
-        if place != self.placed && place.2 > 0 && self.hwnd.get() != 0 {
-            self.placed = place;
-            // (from another thread: see place_later)
-            let h = self.hwnd.get();
-            std::thread::spawn(move || unsafe {
-                let _ = SetWindowPos(HWND(h as *mut _), Some(HWND_TOPMOST), place.0, place.1, place.2, place.3, SWP_NOACTIVATE);
-            });
-        }
-        let panel = self.reader.upgrade().map(|r| {
-            r.update(cx, |r, cx| {
-                let t = r.theme();
-                r.side_panel(&t, true, cx).into_any_element()
-            })
-        });
-        div().id("flyout").relative().size_full().children(panel)
-    }
-}
-
 impl Reader {
     /// How tall the title bar is: none in clean view.
     pub(super) fn top_h(&self) -> f32 {
-        if self.clean { 0.0 } else { TITLE_H }
+        if self.clean && (self.paper_window.is_some() || self.t.doc.is_none()) { 0.0 } else { TITLE_H }
     }
 
     /// The pages' margins in this view (none in clean view: the window is the paper).
     pub(super) fn margin_top(&self) -> f32 {
-        if self.clean { 0.0 } else { layout::TOP }
+        if self.clean && self.paper_window.is_some() { 0.0 } else { layout::TOP }
     }
 
     pub(super) fn margin_bottom(&self) -> f32 {
-        if self.clean { 0.0 } else { layout::BOTTOM }
+        if self.clean && self.paper_window.is_some() { 0.0 } else { layout::BOTTOM }
     }
 
-    /// Where page `page` sits on the screen now (physical px, its top left corner).
-    fn paper_on_screen(&self, page: usize) -> Option<(f32, f32)> {
-        let (_, l) = self.t.layout.as_ref()?;
-        let p = l.pages.get(page)?;
-        let mut o = POINT::default();
-        unsafe { ClientToScreen(HWND(self.hwnd as *mut _), &mut o) }.ok().ok()?;
-        let s = self.scale;
-        Some((
-            o.x as f32 + self.left * s + p.x as f32 - self.t.scroll.0 as f32,
-            o.y as f32 + self.top_h() * s + p.y as f32 - self.t.scroll.1 as f32,
-        ))
+    fn paper_geometry(&self, page: usize) -> Option<(f32, Paper)> {
+        let &(w, h) = self.t.doc.as_ref()?.pages.get(page)?;
+        let (w, h) = if self.t.rot % 2 == 0 { (w, h) } else { (h, w) };
+        let unit = w * layout::PT_TO_PX * self.scale;
+        Some((unit, Paper {
+            ratio: h as f64 / w as f64,
+            min_width: (unit * layout::MIN_ZOOM).round().max(1.0) as i32,
+            max_width: (unit * layout::MAX_ZOOM).round().max(1.0) as i32,
+        }))
     }
 
-    /// Clean view on or off. On, the window draws in round the paper (the page in view keeps its
-    /// place on the screen) until only the paper is left; off, it lets go back to where it was.
-    pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
-        if self.clean_anim.is_some() {
-            return;
+    fn paper_position(&self, page: usize, client: RECT) -> Option<(i32, i32)> {
+        let p = self.t.layout.as_ref()?.1.pages.get(page)?;
+        Some((client.left + (self.left * self.scale).round() as i32 + p.x - self.t.scroll.0.floor() as i32,
+            client.top + (self.top_h() * self.scale).round() as i32 + p.y - self.t.scroll.1.floor() as i32))
+    }
+
+    fn enter_paper(&mut self) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let page = self.current_page();
+        let (Some(from), Some(work), Some(wp), Some((_, sheet))) =
+            (client_rect(hwnd), work_area(hwnd), placement(hwnd), self.paper_geometry(page)) else { return false };
+        let (Some(paper), Some(pb)) = (self.paper_position(page, from),
+            self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page).copied())) else { return false };
+        if self.paper_window.is_none() {
+            self.paper_window = PaperWindow::attach(hwnd);
         }
-        self.grip = false;
+        let Some(native) = self.paper_window.as_ref() else { return false };
+        native.cancel();
+        let to = sheet.at(paper.0, paper.1, pb.w, work);
+        self.clean_work_height = height(work);
+        let paper_h = (width(to) as f64 * sheet.ratio).round().max(1.0) as i32;
+        // If the new window reaches the work-area boundary before it reaches the paper,
+        // extend the paper colour up/down to that boundary. Its ink stays exactly still.
+        let final_y = paper.1;
+        let final_x = if pb.w == width(to) { paper.0 } else { to.left };
+        self.clean_side_padding = ((final_x - to.left).clamp(0, width(to)), (to.left - final_x).clamp(0, width(to)));
+        let last = self.t.doc.as_ref().is_some_and(|d| page + 1 == d.pages.len());
+        self.clean_padding = (
+            if page == 0 { (paper.1 - to.top).clamp(0, height(to)) } else { 0 },
+            if last { (to.bottom.saturating_sub(paper.1.saturating_add(paper_h))).clamp(0, height(to)) } else { 0 },
+        );
+        if self.before_clean.is_none() {
+            let mut outer = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
+            let normal = wp.rcNormalPosition;
+            let normal_size = if unsafe { IsZoomed(hwnd) }.as_bool() {
+                ((width(normal) - (width(outer) - width(from))) as f32 / self.scale,
+                 (height(normal) - (height(outer) - height(from))) as f32 / self.scale)
+            } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
+            let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
+            self.before_clean = Some(Before { client: from, placement: wp, normal_size, doc: self.t.doc_id,
+                fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth: (to.top - final_y) as f64 / paper_h as f64 });
+        }
+        self.split = None;
+        self.t.target = None;
+        self.clean_shape = None;
+        native.paper(Some(sheet));
+        self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
+            paper_from: paper, paper_to: (final_x, final_y), first_width: pb.w, last_width: width(to),
+            final_posted: false, restored: false });
+        set_border(hwnd, false);
+        true
+    }
+
+    fn leave_paper(&mut self) {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let Some(before) = self.before_clean.as_ref() else { return };
+        let Some(native) = self.paper_window.as_ref() else { return };
+        native.cancel();
+        let page = self.current_page();
+        let from = client_rect(hwnd).unwrap_or(before.client);
+        let paper = self.paper_position(page, from).unwrap_or((from.left, from.top));
+        let (pw, ph) = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page))
+            .map_or((width(from), height(from)), |p| (p.w, p.h));
+        let to = before.client;
+        let same_doc = self.t.doc_id == before.doc;
+        let target_zoom = if same_doc { before.zoom } else { self.t.zoom };
+        let last_width = self.paper_geometry(page).map_or(pw, |(unit, _)| (unit * target_zoom).round().max(1.0) as i32);
+        self.split = before.split.and_then(|(mut s, other)| {
+            let companion = if self.t.doc_id == other {
+                s.live_left = !s.live_left;
+                before.doc
+            } else { other };
+            s.other = self.tabs.iter().enumerate().find(|(i,t)| *i != self.cur && t.doc_id == companion)?.0;
+            Some(s)
+        });
+        let depth = (from.top - paper.1) as f64 / ph.max(1) as f64;
+        let target_h = ph as f64 * last_width as f64 / pw.max(1) as f64;
+        let screen_target = if same_doc && before.page == page {
+            (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
+        } else {
+            let left = self.split.filter(|s| !s.live_left).map_or(0, |s| (width(to) as f32 * s.ratio).round() as i32);
+            let pane_w = self.split.map_or(width(to), |s| (width(to) as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);
+            (to.left + left + (pane_w - last_width) / 2,
+             to.top + ((TITLE_H + layout::TOP) * self.scale).round() as i32 - (depth * target_h).round() as i32)
+        };
+        native.paper(None);
+        self.t.target = None;
+        self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
+            paper_from: paper, paper_to: screen_target, first_width: pw, last_width,
+            final_posted: false, restored: false });
+    }
+
+    pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
+        self.reset_clean_controls();
         self.more = false;
         self.menu = None;
         self.t.side.target = 0.0;
         self.t.side.t = 0.0;
         self.wanted.clear();
-        let hwnd = HWND(self.hwnd as *mut _);
-        let has_paper = self.t.doc.is_some() && self.t.layout.is_some() && self.hwnd != 0;
-        if !self.clean {
-            self.split = None;
-            let page = self.current_page();
-            let (Some(v0), Some(work), Some(paper), true) = (visible_rect(hwnd), work_area(hwnd), self.paper_on_screen(page), has_paper) else {
-                self.clean = true;
-                self.watch_pointer(cx);
-                cx.notify();
-                return;
-            };
-            let l = self.t.layout.as_ref().unwrap().1.clone();
-            let pb = l.pages[page];
-            let widest = l.pages.iter().map(|p| p.w).max().unwrap_or(pb.w);
-            let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-            let w = widest.min(ww);
-            let h = pb.h.min(wh);
-            let x = ((paper.0.round() as i32) - (widest - pb.w) / 2).clamp(work.left, work.right - w);
-            let (y, off) = if pb.h <= wh {
-                ((paper.1.round() as i32).clamp(work.top, work.bottom - h), 0)
-            } else {
-                // a page taller than the screen: the window takes the screen's height, and the
-                // part of the page in view stays in view
-                (work.top, (work.top - paper.1.round() as i32).clamp(0, pb.h - h))
-            };
-            let to = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let paper_to = ((x + (w - pb.w) / 2) as f32, (y - off) as f32);
-            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-            self.before_clean = Some(Before { rect: v0, maximized, fit: self.t.fit, zoom: self.t.zoom });
-            if maximized {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-                place_later(hwnd, v0);
-            }
-            self.t.fit = Fit::Free;
-            self.clean = true;
-            self.place_after = Some((page, off as f64));
-            self.clean_anim = Some(CleanAnim { start: Instant::now(), from: v0, to, page, paper_from: paper, paper_to: Some(paper_to) });
-            set_border(hwnd, false);
-        } else {
-            let page = self.current_page();
-            let before = self.before_clean.take();
-            let (Some(v0), Some(paper), true) = (visible_rect(hwnd), self.paper_on_screen(page), has_paper) else {
-                self.clean = false;
-                if let Some(b) = before {
-                    self.t.fit = b.fit;
-                }
-                set_border(hwnd, true);
-                cx.notify();
-                return;
-            };
-            let off = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page)).map_or(0.0, |p| self.t.scroll.1 - p.y as f64);
-            let to = before.as_ref().map_or(v0, |b| b.rect);
+        if self.clean {
+            self.leave_paper();
             self.clean = false;
-            self.place_after = Some((page, off - (layout::TOP * self.scale) as f64));
-            self.clean_anim = Some(CleanAnim { start: Instant::now(), from: v0, to, page, paper_from: paper, paper_to: None });
-            self.before_clean = before;
-            set_border(hwnd, true);
+        } else {
+            self.enter_paper();
+            self.clean = true;
+            self.watch_pointer(cx);
         }
-        self.run_clean_anim(cx);
         cx.notify();
     }
 
-    /// Moves the window (about a quarter of a second, easing out) and redraws meanwhile.
-    fn run_clean_anim(&mut self, cx: &mut Context<Self>) {
-        self.watch_pointer(cx);
-        if let Some(a) = &self.clean_anim {
-            animate_window(HWND(self.hwnd as *mut _), a.from, a.to, a.start);
-        }
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
-            let go_on = this
-                .update(cx, |r, cx| {
-                    let Some(a) = &r.clean_anim else { return false };
-                    cx.notify();
-                    // (a moment past the end, for the last move to arrive)
-                    if a.start.elapsed() < ANIM + Duration::from_millis(40) {
-                        return true;
-                    }
-                    // arrived: the document fits the paper from now on (or as it was, back out)
-                    let entering = r.clean;
-                    r.clean_anim = None;
-                    r.place_after = None;
-                    r.paint_shift = (0.0, 0.0);
-                    if entering {
-                        r.t.fit = Fit::Width;
-                    } else if let Some(b) = r.before_clean.take() {
-                        r.t.fit = b.fit;
-                        if b.fit == Fit::Free {
-                            r.t.zoom = b.zoom;
-                        }
-                        if b.maximized {
-                            unsafe {
-                                let _ = ShowWindow(HWND(r.hwnd as *mut _), SW_MAXIMIZE);
-                            }
-                        }
-                    }
-                    false
-                })
-                .unwrap_or(false);
-            if !go_on {
-                break;
+    pub(super) fn clean_moving(&self) -> bool {
+        self.clean_anim.is_some() || self.paper_window.as_ref().is_some_and(PaperWindow::moving)
+    }
+
+    /// All animation is driven by presented GPUI frames. Geometry is posted to our subclass:
+    /// synchronous WM_SIZE/WM_MOVE then arrive with no Reader or GPUI Window borrowed.
+    pub(super) fn step_clean_window(&mut self, window: &mut Window) {
+        let Some(native) = self.paper_window.as_ref() else { return };
+        if native.interrupted() && self.clean_anim.is_some() {
+            // The user's native move or resize takes ownership immediately.
+            self.clean_anim = None;
+            if !self.clean {
+                self.finish_leave();
             }
-        })
-        .detach();
-    }
-
-    /// How far the pages are drawn off their place this frame (logical px), so the paper keeps
-    /// its spot on the screen while the window moves round it.
-    pub(super) fn clean_shift(&self, _window: &Window) -> (f32, f32) {
-        let Some(a) = &self.clean_anim else { return (0.0, 0.0) };
-        let Some(now) = self.paper_on_screen(a.page) else { return (0.0, 0.0) };
-        let e = ease(a.progress());
-        let to = a.paper_to.unwrap_or(now);
-        let want = (a.paper_from.0 + (to.0 - a.paper_from.0) * e, a.paper_from.1 + (to.1 - a.paper_from.1) * e);
-        ((want.0 - now.0) / self.scale, (want.1 - now.1) / self.scale)
-    }
-
-    /// After the window was sized by hand in clean view: it takes the paper's height again
-    /// (the paper follows the width; a page taller than the screen keeps the screen's height).
-    fn snap_to_paper(&mut self) {
-        if !self.clean || self.clean_anim.is_some() || self.t.doc.is_none() {
             return;
         }
+        let Some(a) = self.clean_anim.as_mut() else { return };
+        if self.clean && a.doc != self.t.doc_id {
+            native.cancel();
+            self.clean_anim = None;
+            self.clean_shape = None;
+            return;
+        }
+        if !a.final_posted {
+            let done = a.start.elapsed() >= ANIM;
+            native.post(Command::Client(if done { a.to } else { a.rect() }));
+            a.final_posted = done;
+        }
+        window.request_animation_frame();
+    }
+
+    fn finish_leave(&mut self) {
+        if let Some(before) = self.before_clean.take() {
+            if before.doc == self.t.doc_id {
+                self.t.fit = before.fit;
+                self.t.zoom = before.zoom;
+            }
+        }
+        self.clean_shape = None;
+        self.paper_window = None;
+        self.clean_padding = (0, 0);
+        self.clean_side_padding = (0, 0);
+        self.clean_work_height = 0;
+        self.clean_anim = None;
+        set_border(HWND(self.hwnd as *mut _), true);
+    }
+
+    /// Run after layout so the last real client rectangle and document anchor have both landed.
+    pub(super) fn clean_after_layout(&mut self, window: &mut Window) {
+        if self.clean && self.paper_window.is_none() {
+            if self.enter_paper() { window.request_animation_frame(); }
+            return;
+        }
+        let Some(native) = self.paper_window.as_ref() else { return };
+        if let Some(a) = &mut self.clean_anim {
+            if !a.final_posted || native.pending() { return }
+            if !self.clean {
+                if !a.restored {
+                    if let Some(b) = &self.before_clean { native.post(Command::Restore(b.placement)); }
+                    a.restored = true;
+                    window.request_animation_frame();
+                    return;
+                }
+                self.finish_leave();
+                window.request_animation_frame();
+                return;
+            }
+            self.clean_anim = None;
+            window.request_animation_frame();
+        }
+        if !self.clean || native.moving() || native.pending() { return }
+        if native.work_area_changed() { self.clean_shape = None; }
+        let Some((_, l)) = &self.t.layout else {
+            native.paper(None);
+            self.clean_shape = None;
+            return;
+        };
+        let page = l.page_at(self.t.scroll.1.floor() as i32);
+        let key = (self.t.doc_id, self.t.rot, page, self.scale.to_bits());
+        if self.clean_shape == Some(key) { return }
+        let Some((_, sheet)) = self.paper_geometry(page) else { return };
+        self.clean_shape = Some(key);
+        native.paper(Some(sheet));
         let hwnd = HWND(self.hwnd as *mut _);
-        if unsafe { IsZoomed(hwnd) }.as_bool() {
-            return;
+        if let (Some(c), Some(work)) = (client_rect(hwnd), work_area(hwnd)) {
+            self.clean_work_height = height(work);
+            let to = sheet.at(c.left, c.top, width(c), work);
+            if (width(to) != width(c) || height(to) != height(c)) && !unsafe { IsZoomed(hwnd) }.as_bool() {
+                native.post(Command::Client(to));
+            }
         }
-        let (Some(v), Some(work), Some((_, l))) = (visible_rect(hwnd), work_area(hwnd), self.t.layout.as_ref()) else { return };
-        let page = self.current_page();
-        let Some(pb) = l.pages.get(page) else { return };
-        // (only once the layout has caught up with the window's width)
-        if (l.width - (v.right - v.left)).abs() > 2 {
-            return;
+    }
+
+    pub(super) fn clean_width(&self, viewport: i32) -> i32 {
+        self.clean_anim.as_ref().map_or(viewport, |a| a.lerp(a.first_width, a.last_width).max(1))
+    }
+
+    pub(super) fn exit_zoom(&self) -> Option<f32> {
+        let a = self.clean_anim.as_ref()?;
+        if self.clean || self.background || a.doc != self.t.doc_id { return None }
+        Some(a.lerp(a.first_width, a.last_width).max(1) as f32 / self.paper_geometry(a.page)?.0)
+    }
+
+    /// Feed the same integer translation to tile selection, painting and page hit-testing.
+    /// The source is the actual client origin at this frame, including any native frame insets.
+    pub(super) fn transition_scroll(&self, l: &layout::Layout) -> Option<(f64, f64)> {
+        let a = self.clean_anim.as_ref()?;
+        if self.background || a.doc != self.t.doc_id { return None }
+        let p = l.pages.get(a.page)?;
+        let c = client_rect(HWND(self.hwnd as *mut _))?;
+        let x = a.lerp(a.paper_from.0, a.paper_to.0);
+        let y = a.lerp(a.paper_from.1, a.paper_to.1);
+        Some(((p.x + c.left + (self.left * self.scale).round() as i32 - x) as f64,
+            (p.y + c.top + (self.top_h() * self.scale).round() as i32 - y) as f64))
+    }
+
+    pub(super) fn clean_saved_bounds(&self) -> Option<(f32, f32, bool)> {
+        let b = self.before_clean.as_ref()?;
+        Some((b.normal_size.0, b.normal_size.1, b.placement.showCmd == SW_MAXIMIZE.0 as u32))
+    }
+
+    pub(super) fn clean_saved_zoom(&self) -> Option<Zoom> {
+        let b = self.before_clean.as_ref()?;
+        (b.doc == self.t.doc_id).then(|| match b.fit { Fit::Width => Zoom::Width, Fit::Page => Zoom::Page, Fit::Free => Zoom::Fixed(b.zoom) })
+    }
+
+    pub(super) fn zoom_paper(&self, new_zoom: Option<f32>) -> bool {
+        let Some(native) = &self.paper_window else { return false };
+        if !self.clean { return false }
+        if self.clean_moving() { return true }
+        let hwnd = HWND(self.hwnd as *mut _);
+        if let (Some(c), Some(work), Some((unit,sheet))) = (client_rect(hwnd), work_area(hwnd), self.paper_geometry(self.current_page())) {
+            let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
+                |z| (unit * z).round() as i32);
+            let to = sheet.at(c.left + (width(c) - w) / 2, c.top, w, work);
+            if to != c { native.post(Command::Client(to)); }
         }
-        let h = pb.h.min(work.bottom - work.top);
-        if ((v.bottom - v.top) - h).abs() <= 2 {
-            return;
-        }
-        let top = v.top.min(work.bottom - h).max(work.top);
-        place_later(hwnd, RECT { left: v.left, top, right: v.right, bottom: top + h });
+        true
     }
 
     pub(super) fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        self.pinned = !self.pinned;
         let hwnd = HWND(self.hwnd as *mut _);
-        unsafe {
-            let _ = SetWindowPos(hwnd, Some(if self.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let pinned = !self.pinned;
+        let order = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        if self.hwnd == 0 || unsafe { SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.is_err() {
+            self.show_toast("Windows couldn't change the pin state".into(), cx);
+            return;
         }
-        if !self.pinned {
-            self.set_alpha(255);
+        self.pinned = pinned;
+        if pinned && self.settings.ghost {
+            self.watch_pointer(cx);
+        } else {
+            self.release_alpha();
         }
-        self.watch_pointer(cx);
         let text = if self.pinned { "Pinned on top" } else { "Unpinned" };
         self.show_toast(text.into(), cx);
     }
 
     pub(super) fn toggle_ghost(&mut self, cx: &mut Context<Self>) {
         self.settings.ghost = !self.settings.ghost;
+        if self.pinned && self.settings.ghost {
+            self.watch_pointer(cx);
+        } else {
+            self.release_alpha();
+        }
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
         let text = if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" };
@@ -399,7 +424,7 @@ impl Reader {
         self.show_toast(text.into(), cx);
     }
 
-    /// The window's see-through amount (255 solid); the window becomes layered for it once.
+    /// Keep the layer through a fade cycle. The original window style returns on unpin.
     fn set_alpha(&mut self, a: u8) {
         if a == self.alpha || self.hwnd == 0 {
             return;
@@ -409,74 +434,137 @@ impl Reader {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if ex & WS_EX_LAYERED.0 as isize == 0 {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize == 0 {
+                    return;
+                }
+                self.owns_layer = true;
             }
-            let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), a, LWA_ALPHA);
+            if SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), a, LWA_ALPHA).is_ok() {
+                self.alpha = a;
+            }
         }
-        self.alpha = a;
     }
 
-    /// While pinned or in clean view: where the pointer is, a few times a second (the window
-    /// isn't told when the pointer leaves it). Fades a pinned window, hides the grip.
+    fn release_alpha(&mut self) {
+        self.set_alpha(255);
+        if self.owns_layer && self.hwnd != 0 {
+            let hwnd = HWND(self.hwnd as *mut _);
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize == 0 {
+                    self.owns_layer = false;
+                    self.alpha = 255;
+                }
+            }
+        }
+    }
+
+    /// Windows doesn't send a reader mouse move when the pointer crosses into another HWND.
+    /// Sample slowly at rest and at frame rate only for the duration of a fade.
     pub(super) fn watch_pointer(&mut self, cx: &mut Context<Self>) {
-        if self.watching {
+        if self.watching || !(self.clean || (self.pinned && self.settings.ghost)) {
             return;
         }
         self.watching = true;
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(40)).await;
-            let go_on = this
-                .update(cx, |r, cx| {
-                    if !r.pinned && !r.clean {
-                        r.watching = false;
-                        r.set_alpha(255);
-                        return false;
-                    }
-                    let mut p = POINT::default();
-                    let _ = unsafe { GetCursorPos(&mut p) };
-                    // (SKYLEAF_POINTER=inside|outside, or file:<path> holding one of them: test
-                    // runs, whose pointer is elsewhere)
-                    let forced = std::env::var("SKYLEAF_POINTER").ok().map(|v| match v.strip_prefix("file:") {
-                        Some(f) => std::fs::read_to_string(f).unwrap_or_default().trim().to_string(),
-                        None => v,
-                    });
-                    let over = forced.as_deref().map(|f| f == "inside").unwrap_or(false)
-                        || (forced.is_none() && visible_rect(HWND(r.hwnd as *mut _)).is_some_and(|w| inside(&w, p)))
-                        || (r.fly_hwnd.get() != 0 && visible_rect(HWND(r.fly_hwnd.get() as *mut _)).is_some_and(|w| inside(&w, p)));
-                    // (a button held: moving or sizing the window, or dragging out of it)
-                    let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
-                    let solid = !r.pinned || !r.settings.ghost || over || held || r.drag.is_some() || r.ask_save.is_some() || r.update.is_some();
-                    let target = if solid { 255 } else { GHOST };
-                    if r.alpha != target {
-                        // a short fade: about a sixth of a second
-                        let step = 40i32;
-                        let a = r.alpha as i32;
-                        let next = if target > r.alpha { (a + step * 2).min(255) } else { (a - step).max(target as i32) };
-                        r.set_alpha(next as u8);
-                    }
-                    if !over && r.grip && !r.grip_hover && !held {
-                        r.grip = false;
-                        cx.notify();
-                    }
-                    if !held {
-                        r.snap_to_paper();
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !go_on {
-                break;
+        let pointer_override = std::env::var("SKYLEAF_POINTER").ok();
+        cx.spawn(async move |this, cx| {
+            let mut delay = 16;
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().min(0.032);
+                last = now;
+                match this.update(cx, |r, cx| r.pointer_tick(pointer_override.as_deref(), dt, cx)) {
+                    Ok(Some(next)) => delay = next,
+                    _ => break,
+                }
             }
         })
         .detach();
     }
 
-    /// The pointer moved in clean view: the grip near the top, the scroll line near the right.
+    fn pointer_tick(&mut self, forced: Option<&str>, dt: f32, cx: &mut Context<Self>) -> Option<u64> {
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsIconic, WindowFromPoint};
+        if !(self.clean || (self.pinned && self.settings.ghost)) {
+            self.watching = false;
+            self.release_alpha();
+            return None;
+        }
+        let main = HWND(self.hwnd as *mut _);
+        if self.hwnd == 0 || unsafe { IsIconic(main) }.as_bool() {
+            return Some(200);
+        }
+        let (over_main, over_flyout) = if let Some(value) = forced {
+            let file_value = value.strip_prefix("file:").and_then(|path| std::fs::read_to_string(path).ok());
+            (file_value.as_deref().unwrap_or(value).trim() == "inside", false)
+        } else {
+            let mut point = POINT::default();
+            let window = unsafe { GetCursorPos(&mut point).ok().map(|()| GetAncestor(WindowFromPoint(point), GA_ROOT)) };
+            (window == Some(main), window.is_some() && window == self.flyout_hwnd())
+        };
+        let moving = self.clean_moving() || (self.pinned && native_drag(main));
+        if self.clean && !moving && !over_main && self.drag.is_none() {
+            self.clear_clean_hover(cx);
+        }
+        let locked = moving || self.drag.is_some() || self.clean_controls_blocked() || self.menu.is_some() || self.more;
+        let target = if self.pinned && self.settings.ghost && !locked && !over_main && !over_flyout { GHOST } else { 255 };
+        if self.alpha != target {
+            let speed = if target == 255 { 1650.0 } else { 950.0 };
+            let step = (speed * dt).round().max(1.0) as u8;
+            let next = if locked { 255 } else if target > self.alpha { self.alpha.saturating_add(step).min(target) } else { self.alpha.saturating_sub(step).max(target) };
+            self.set_alpha(next);
+        }
+        Some(if self.alpha == target { 64 } else { 16 })
+    }
+
+    pub(super) fn clean_controls_blocked(&self) -> bool {
+        self.print.is_some() || self.ask_save.is_some() || self.update.is_some() || self.t.password.is_some() || self.asking
+    }
+
+    pub(super) fn reset_clean_controls(&mut self) {
+        self.grip = false;
+        self.bar_near = None;
+        self.bar_until = None;
+        self.bar_timer = None;
+    }
+
+    pub(super) fn clear_clean_hover(&mut self, cx: &mut Context<Self>) {
+        if self.grip || self.bar_near.is_some() {
+            self.grip = false;
+            self.bar_near = None;
+            cx.notify();
+        }
+    }
+
+    /// A narrow sheet keeps a full draggable name row above the five controls.
+    fn grip_button_rows(&self) -> usize {
+        if self.win.0 >= 244.0 {
+            return 0;
+        }
+        // 12 px window inset, 8 px of border and padding, 22 px buttons, 2 px gaps.
+        let columns = ((self.win.0 - 18.0) / 24.0).floor().clamp(1.0, 5.0) as usize;
+        5usize.div_ceil(columns)
+    }
+
+    pub(super) fn grip_bottom(&self) -> f32 {
+        match self.grip_button_rows() {
+            0 => 42.0,
+            rows => 39.0 + 26.0 * rows as f32,
+        }
+    }
+
+    /// The grip follows the top of the client; each pane has its own right edge.
     pub(super) fn clean_pointer(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if !self.clean {
+        if !self.clean || self.clean_controls_blocked() {
             return;
         }
-        let grip = y < GRIP_ZONE;
-        let edge = x > self.left + self.view.0 - 28.0;
+        let inside = x >= 0.0 && x < self.win.0 && y >= 0.0 && y < self.win.1;
+        let grip = inside && y < GRIP_ZONE.max(self.grip_bottom() + 6.0);
+        let edge = self.panes.iter().position(|&(left, width)| {
+            inside && x >= left && x >= left + width - 28.0 && x < left + width
+        });
         if grip != self.grip || edge != self.bar_near {
             self.grip = grip;
             self.bar_near = edge;
@@ -484,119 +572,53 @@ impl Reader {
         }
     }
 
-    /// Whether the scroll line shows (always outside clean view).
-    pub(super) fn bar_shown(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.clean {
-            return true;
+    /// Keep one timer until the last scroll ends. Leaving clean view drops it immediately.
+    pub(super) fn show_clean_scroll(&mut self, now: Instant, cx: &mut Context<Self>) {
+        self.bar_until = Some((self.t.doc_id, now + BAR_SHOWS));
+        if self.bar_timer.is_some() {
+            return;
         }
-        let recent = self.last_scroll.is_some_and(|t| t.elapsed() < BAR_SHOWS);
-        if recent && !self.bar_timer {
-            // hide it again once the scrolling stops
-            self.bar_timer = true;
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(300)).await;
-                    let done = this
-                        .update(cx, |r, cx| {
-                            if r.last_scroll.is_some_and(|t| t.elapsed() < BAR_SHOWS) {
-                                return false;
-                            }
-                            r.bar_timer = false;
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(true);
-                    if done {
-                        break;
+        self.bar_timer = Some(cx.spawn(async move |this, cx| {
+            let mut wait = BAR_SHOWS;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let remaining = this.update(cx, |r, cx| {
+                    if let Some((_, until)) = r.bar_until {
+                        let remaining = until.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            return Some(remaining);
+                        }
                     }
-                }
-            })
-            .detach();
-        }
-        recent || self.bar_near || matches!(self.drag, Some(Drag::Thumb { .. }))
+                    r.bar_until = None;
+                    r.bar_timer = None;
+                    cx.notify();
+                    None
+                });
+                let Ok(Some(remaining)) = remaining else { break };
+                wait = remaining;
+            }
+        }));
+    }
+
+    pub(super) fn bar_shown(&self, side: usize, live: bool) -> bool {
+        !self.clean || self.bar_near == Some(side)
+            || self.bar_until.is_some_and(|(doc, _)| doc == self.t.doc_id || self.split.is_some_and(|s| s.sync))
+            || (live && matches!(self.drag, Some(Drag::Thumb { .. })))
     }
 
     /// Alt + drag anywhere moves the window: Windows' own move, as from a title bar.
-    pub(super) fn start_window_move(&self) {
+    pub(super) fn start_window_move(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, SC_MOVE};
+        if self.hwnd == 0 || self.clean_controls_blocked() {
+            return;
+        }
+        self.set_alpha(255);
         unsafe {
             let _ = ReleaseCapture();
-            // (SC_MOVE | HTCAPTION: "move with the mouse", which follows the held button)
-            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SYSCOMMAND, WPARAM(0xF012), LPARAM(0));
+            // Sending another caption mouse-down here would dispatch back into the focused pane.
+            let command = (SC_MOVE | HTCAPTION) as usize;
+            let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SYSCOMMAND, WPARAM(command), LPARAM(0));
         }
-    }
-
-    /// Opens, places, redraws or closes the flyout to match the side panel (clean view only).
-    pub(super) fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let want = self.clean && self.t.doc.is_some() && self.t.side.t > 0.0 && self.print.is_none();
-        let main = HWND(self.hwnd as *mut _);
-        let room = want.then(|| (visible_rect(main), work_area(main))).and_then(|(r, w)| Some((r?, w?)));
-        let scale = window.scale_factor();
-        let fly_w = (FLY_W * scale).round() as i32;
-        let gap = (FLY_GAP * scale).round() as i32;
-        let place = room.and_then(|(r, work)| {
-            let x = r.left - gap - fly_w;
-            (x >= work.left).then_some((x, r.top, fly_w, r.bottom - r.top))
-        });
-        match (place, &self.flyout) {
-            (Some(p), Some(handle)) => {
-                self.fly_place.set(p);
-                let handle = *handle;
-                // (the other window is redrawn after this one's frame)
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, w, _| w.refresh());
-                });
-            }
-            (Some(p), None) if !self.fly_opening => {
-                self.fly_opening = true;
-                self.fly_place.set(p);
-                let weak = cx.entity().downgrade();
-                let (place, hwnd) = (self.fly_place.clone(), self.fly_hwnd.clone());
-                let b = window.bounds();
-                let bounds = Bounds::new(point(b.origin.x - px(FLY_W + FLY_GAP), b.origin.y), size(px(FLY_W), b.size.height));
-                cx.defer(move |cx| {
-                    use gpui::{WindowBackgroundAppearance, WindowKind, WindowOptions};
-                    let w = weak.clone();
-                    let handle = cx
-                        .open_window(
-                            WindowOptions {
-                                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                                titlebar: None,
-                                focus: false,
-                                show: true,
-                                kind: WindowKind::PopUp,
-                                is_movable: false,
-                                is_resizable: false,
-                                is_minimizable: false,
-                                window_background: WindowBackgroundAppearance::Transparent,
-                                app_id: Some("Skyleaf".into()),
-                                ..Default::default()
-                            },
-                            |_, cx| cx.new(|_| Flyout { reader: w, place, placed: (0, 0, 0, 0), hwnd }),
-                        )
-                        .ok();
-                    let _ = weak.update(cx, |r, cx| {
-                        r.fly_opening = false;
-                        r.flyout = handle;
-                        cx.notify();
-                    });
-                });
-            }
-            (None, Some(handle)) => {
-                let handle = *handle;
-                self.flyout = None;
-                self.fly_hwnd.set(0);
-                self.t.side.hovered = false;
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, w, _| w.remove_window());
-                });
-            }
-            _ => {}
-        }
-    }
-
-    /// Whether the side panel is drawn in the flyout (not over the pages).
-    pub(super) fn flown_out(&self) -> bool {
-        self.flyout.is_some() || self.fly_opening
     }
 
     /// The grip at the top of a window in clean view.
@@ -607,16 +629,27 @@ impl Reader {
             .as_ref()
             .and_then(|d| d.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "Skyleaf".into());
+        let compact = self.grip_button_rows() != 0;
         let button = |id: &'static str, icon_name: &'static str, tip_text: &str, on: bool, cx: &mut Context<Self>, f: fn(&mut Reader, &mut Window, &mut Context<Reader>)| {
-            self.ghost(id, t, 30.0, 26.0, true, on, tip_text.into(), |c| icon(icon_name, 15.0, c).into_any_element(), cx, f)
+            let (w, h) = if compact { (22.0, 24.0) } else { (30.0, 26.0) };
+            self.ghost(id, t, w, h, true, on, tip_text.into(), |c| icon(icon_name, 15.0, c).into_any_element(), cx, f)
         };
-        let max_name = ((self.win.0 - 260.0) / 7.0).clamp(6.0, 48.0) as usize;
-        let name = if name.chars().count() > max_name {
-            let c: Vec<char> = name.chars().collect();
-            format!("{}…", c[..max_name.saturating_sub(1)].iter().collect::<String>())
-        } else {
-            name
-        };
+        let controls = div().flex().flex_none().items_center().justify_center().gap(px(2.0))
+            .when(compact, |d| d.w_full().flex_wrap())
+            .child(button("grip-pin", "pin", if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }, self.pinned, cx, |r, _, cx| r.toggle_pin(cx)))
+            .child(button("grip-fade", "fade", if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| r.toggle_ghost(cx)))
+            .child(button("grip-more", "more", "More", self.more, cx, |r, _, cx| {
+                let just_closed = r.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
+                r.more = !r.more && !just_closed;
+                r.menu = None;
+                cx.notify();
+            }))
+            .child(button("grip-exit", "clean", "Leave clean view (Ctrl+Shift+F, Esc)", false, cx, |r, _, cx| r.toggle_clean(cx)))
+            .child(button("grip-close", "close", "Close", false, cx, |r, w, cx| {
+                if r.request_close_window(w, cx) {
+                    w.remove_window();
+                }
+            }));
         div()
             .absolute()
             .top(px(8.0))
@@ -628,9 +661,14 @@ impl Reader {
                 div()
                     .id("clean-grip")
                     .occlude()
+                    .max_w(px((self.win.0 - 16.0).max(1.0)))
                     .h(px(34.0))
                     .px(px(4.0))
                     .flex()
+                    .when(compact, |d| {
+                        let width = (self.win.0 - 12.0).clamp(1.0, 200.0);
+                        d.w(px(width)).max_w(px(width)).h(px(self.grip_bottom() - 8.0)).flex_col().p(px(3.0))
+                    })
                     .items_center()
                     .gap(px(2.0))
                     .rounded(px(10.0))
@@ -641,38 +679,29 @@ impl Reader {
                         BoxShadow { color: t.shadow2, offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.) },
                         BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
                     ])
-                    .on_hover(cx.listener(|this, h: &bool, _, cx| {
-                        this.grip_hover = *h;
-                        cx.notify();
-                    }))
                     // the name: holding it moves the window (double-click maximizes)
                     .child(
                         div()
                             .h_full()
+                            .min_w_0()
+                            .max_w(px(300.0))
                             .flex()
                             .items_center()
+                            .when(compact, |d| d.w_full().h(px(23.0)).flex_none().justify_center())
                             .gap(px(6.0))
                             .pl(px(8.0))
                             .pr(px(10.0))
                             .window_control_area(WindowControlArea::Drag)
                             .child(icon("mark", 14.0, t.accent_fg))
-                            .child(div().text_size(px(12.0)).text_color(t.text2).whitespace_nowrap().child(name)),
+                            .child(div().min_w_0().truncate().text_size(px(12.0)).text_color(t.text2).child(name)),
                     )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2))
-                    .child(button("grip-pin", "pin", if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }, self.pinned, cx, |r, _, cx| r.toggle_pin(cx)))
-                    .child(button("grip-fade", "fade", if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| r.toggle_ghost(cx)))
-                    .child(button("grip-more", "more", "More", self.more, cx, |r, _, cx| {
-                        let just_closed = r.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
-                        r.more = !r.more && !just_closed;
-                        r.menu = None;
-                        cx.notify();
-                    }))
-                    .child(button("grip-exit", "clean", "Leave clean view (Ctrl+Shift+F, Esc)", false, cx, |r, _, cx| r.toggle_clean(cx)))
-                    .child(button("grip-close", "close", "Close", false, cx, |r, w, cx| {
-                        if r.request_close_window(w, cx) {
-                            w.remove_window();
-                        }
-                    })),
+                    .when(!compact, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2)))
+                    .child(controls),
+            )
+            .with_animation(
+                "clean-grip-appear",
+                gpui::Animation::new(Duration::from_millis(110)).with_easing(gpui::ease_out_quint()),
+                |d, progress| d.top(px(4.0 + progress * 4.0)).opacity(progress),
             )
     }
 }

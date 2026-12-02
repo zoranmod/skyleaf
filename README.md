@@ -47,16 +47,19 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
   it (`%APPDATA%\Skyleaf\positions.txt`).
 - **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
   normal as soon as it pauses or turns the other way; ⋯ → Faster long scrolls turns it off.
-- **Clean view:** Ctrl+Shift+F (or ⋯ → Clean view): the window draws in round the paper until only
-  the paper is left, with round corners and no frame (a page taller than the screen keeps the
-  screen's height and scrolls inside). Dragging an edge sizes the paper; the window then fits it
-  again. Bring the pointer to the top and a small grip floats in: hold the name to move the window
-  (or Alt + drag anywhere), and pin, fade, ⋯, back and close are there. The scroll line shows
-  while scrolling or near the right edge; at the left edge the small pages fly out beside the
-  window. Esc or Ctrl+Shift+F goes back; ⋯ → Start in clean view opens every window that way.
-- **Pin on top:** Ctrl+Shift+T (or the pin on the grip, or ⋯ → Pin on top) keeps the window above
-  the others; with ⋯ → Fade when pinned it fades to a see-through ghost while the pointer is
-  elsewhere and comes back as the pointer arrives. Handy for a plan beside the work.
+- **Clean view** — Press Ctrl+Shift+F or choose **Clean view** from ⋯. The window closes around
+  the page. Drag an edge or corner to scale the paper as you resize. A tall page scrolls
+  inside the monitor's working height, and you can keep scrolling into the next page.
+  Press Esc or Ctrl+Shift+F to return to the previous window. Choose **Start in clean view**
+  from ⋯ to open documents this way.
+- **Clean view controls** — Move to the top for the grip. Drag the file name or Alt+drag the
+  page to move the window. The right edge reveals a draggable scroll thumb. The left edge
+  opens thumbnails beside the paper when there is room, or inside it on a crowded monitor.
+  Ctrl+G lets you enter a page number.
+- **Pin on top** — Press Ctrl+Shift+T, click the pin on the grip, or choose **Pin on top**
+  from ⋯. Turn on **Fade when pinned** to fade the paper when the pointer leaves. It returns
+  to full opacity when you point to the paper or thumbnails, move or resize the reader,
+  or open a dialog.
 - **Side panel:** move the pointer to the left edge and small pages slide in, the current one
   marked; click one to go there. If the PDF has an outline, a Contents tab lists its chapters.
   The panel slides away a moment after the pointer leaves it; scrolling never brings it out.

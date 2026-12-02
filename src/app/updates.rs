@@ -251,6 +251,7 @@ impl Reader {
             .h(px(32.0))
             .min_w(px(88.0))
             .px(px(16.0))
+            .when(self.clean && self.win.0 < 338.0, |b| b.min_w_0().h_auto().min_h(px(32.0)).px(px(4.0)).text_center())
             .flex()
             .items_center()
             .justify_center()
@@ -269,7 +270,9 @@ impl Reader {
     }
 
     fn text_button(&self, id: &'static str, label: &'static str, t: &Theme, cx: &mut Context<Self>, on: impl Fn(&mut Reader, &mut Context<Reader>) + 'static) -> Stateful<Div> {
-        self.ghost(id, t, 72.0, 32.0, true, false, String::new(), |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child(label).into_any_element(), cx, move |this, _, cx| on(this, cx))
+        let narrow = self.clean && self.win.0 < 338.0;
+        self.ghost(id, t, 72.0, 32.0, true, false, String::new(), |c| div().px(px(if narrow { 4.0 } else { 12.0 })).text_size(px(13.0)).text_color(c).child(label).into_any_element(), cx, move |this, _, cx| on(this, cx))
+            .when(narrow, |b| b.min_w_0().h_auto().min_h(px(32.0)).text_center())
     }
 
     /// The update card, over the document.
@@ -289,10 +292,11 @@ impl Reader {
                 .items_center()
                 .gap(px(8.0))
                 .child(icon("mark", 20.0, t.accent_fg))
-                .child(div().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text))
+                .child(div().when(self.clean && self.win.0 < 338.0, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text))
         };
         let line = |text: String| div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(text);
-        let row = || div().mt(px(12.0)).flex().items_center().gap(px(8.0));
+        let narrow = self.clean && self.win.0 < 338.0;
+        let row = || div().mt(px(12.0)).flex().gap(px(8.0)).when(narrow, |r| r.flex_col()).when(!narrow, |r| r.items_center());
         let mut card = div()
             .id("update-card")
             .occlude()
@@ -373,6 +377,7 @@ impl Reader {
                                 div()
                                     .flex()
                                     .gap(px(8.0))
+                                    .when(narrow, |r| r.flex_col())
                                     .child(self.text_button("upd-later", "Later", t, cx, |r, cx| r.close_update(cx)))
                                     .child(self.card_button(
                                         "upd-install",
@@ -423,7 +428,7 @@ impl Reader {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(card)
+                .child(self.fit_clean_card("update-scroll", self.win.0, card))
                 .into_any_element(),
         )
     }
