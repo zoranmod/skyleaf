@@ -1,12 +1,13 @@
 //! Geometry is expressed in screen device pixels. Windows sizes the outer rectangle, while the
 //! renderer fills the client rectangle. Keep the invisible resize borders out of the paper maths.
 
-use std::{cell::Cell, rc::Rc, sync::OnceLock};
+use std::{cell::Cell, rc::Rc, sync::OnceLock, time::{Duration, Instant}};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{BOOL, s, w};
@@ -110,17 +111,26 @@ impl Paper {
         RECT { left: x, top: y, right: x + w, bottom: y + h }
     }
 
-    fn resize(self, start: RECT, proposed: RECT, work: RECT, edge: u32) -> RECT {
+    fn resize(self, start: RECT, delta: POINT, work: RECT, edge: u32) -> RECT {
         let left = matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
         let right = matches!(edge, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT);
         let top = matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
         let bottom = matches!(edge, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT);
         let w0 = width(start).max(1);
         let h0 = height(start).max(1);
-        let w_by_y = (w0 as f64 * height(proposed).max(1) as f64 / h0 as f64).round() as i32;
-        let w_by_x = width(proposed).max(1);
-        let by_y = !(left || right) || ((top || bottom) && (w_by_y - w0).abs() > (w_by_x - w0).abs());
-        let want = if by_y { w_by_y } else { w_by_x };
+        let slope = f64::from(h0) / f64::from(w0);
+        let dx = f64::from(delta.x) * if left { -1.0 } else { 1.0 };
+        let dy = f64::from(delta.y) * if top { -1.0 } else { 1.0 };
+        let change = if !(top || bottom) {
+            dx
+        } else if !(left || right) {
+            dy / slope
+        } else {
+            // Closest point on the corner's aspect-ratio line. Switching to whichever
+            // axis moved further can jump from growth to shrinkage in a single pixel.
+            (dx + slope * dy) / (1.0 + slope * slope)
+        };
+        let want = (f64::from(w0) + change).round() as i32;
         let available_w = if left {
             start.right - work.left
         } else if right {
@@ -169,6 +179,21 @@ const PLACE: u32 = WM_APP + 0x34c;
 const CHECK_ZONE: u32 = PLACE + 1;
 const SUBCLASS: usize = 0x534b50;
 
+fn cursor() -> Option<POINT> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some(pt)
+}
+
+fn handle_delta(start: RECT, proposed: RECT, edge: u32) -> POINT {
+    let left = matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
+    let top = matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
+    POINT {
+        x: if left { proposed.left - start.left } else { proposed.right - start.right },
+        y: if top { proposed.top - start.top } else { proposed.bottom - start.bottom },
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Client(RECT),
@@ -184,6 +209,8 @@ struct NativeState {
     applying: Cell<bool>,
     paper: Cell<Option<Paper>>,
     drag: Cell<Option<RECT>>,
+    pointer_start: Cell<Option<POINT>>,
+    resize_sample: Cell<Option<(i32, Instant)>>,
     drag_from_zone: Cell<bool>,
     interrupted: Cell<bool>,
     recheck_shape: Cell<bool>,
@@ -235,6 +262,9 @@ impl PaperWindow {
 
     pub(super) fn moving(&self) -> bool {
         self.state.drag.get().is_some()
+    }
+    pub(in crate::app) fn resizing(&self) -> bool {
+        self.state.resize_sample.get().is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(100))
     }
     pub(super) fn shell_owns(&self) -> bool {
         self.state.shell.get()
@@ -335,11 +365,14 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
         WM_ENTERSIZEMOVE => {
             state.pending.set(None);
             state.drag.set(client_rect(hwnd));
+            state.pointer_start.set(if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0 { cursor() } else { None });
             state.drag_from_zone.set(state.shell.get() || shell_owns(hwnd));
             state.interrupted.set(true);
         }
         WM_EXITSIZEMOVE => {
             state.drag.set(None);
+            state.pointer_start.set(None);
+            state.resize_sample.set(None);
             state.drag_from_zone.set(false);
             state.recheck_shape.set(true);
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -352,7 +385,17 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
                 (state.paper.get(), super::work_area(hwnd), frame(hwnd), state.drag.get().or_else(|| client_rect(hwnd)))
             {
                 let r = unsafe { &mut *(l.0 as *mut RECT) };
-                *r = with_frame(p.resize(start, with_frame(*r, f, -1), work, w.0 as u32), f, 1);
+                let edge = w.0 as u32;
+                // Mouse displacement is relative to the grab, independent of any earlier
+                // constrained RECT. Keyboard sizing uses the native moving edge instead.
+                let delta = state.pointer_start.get().and_then(|origin| {
+                    cursor().map(|pt| POINT { x: pt.x - origin.x, y: pt.y - origin.y })
+                }).unwrap_or_else(|| handle_delta(start, with_frame(*r, f, -1), edge));
+                let client = p.resize(start, delta, work, edge);
+                if state.drag.get().is_some() && state.resize_sample.get().map(|s| s.0) != Some(width(client)) {
+                    state.resize_sample.set(Some((width(client), Instant::now())));
+                }
+                *r = with_frame(client, f, 1);
                 return LRESULT(1);
             }
         }
@@ -417,7 +460,7 @@ mod tests {
             if bottom {
                 p.bottom += 51;
             }
-            let r = LANDSCAPE.resize(START, p, WORK, edge);
+            let r = LANDSCAPE.resize(START, handle_delta(START, p, edge), WORK, edge);
             assert!(width(r) > width(START));
             assert_eq!(height(r), LANDSCAPE.height(width(r), WORK));
             if left {
@@ -441,9 +484,26 @@ mod tests {
         let start = tall.at(-1400, 70, 700, WORK);
         assert_eq!((start.top, start.bottom), (WORK.top, WORK.bottom));
         let drag = RECT { bottom: start.bottom - 1, ..start };
-        let r = tall.resize(start, drag, WORK, WMSZ_BOTTOM);
+        let r = tall.resize(start, handle_delta(start, drag, WMSZ_BOTTOM), WORK, WMSZ_BOTTOM);
         assert!((width(r) - width(start)).abs() <= 1);
         assert_eq!(height(r), height(WORK));
+    }
+
+    #[test]
+    fn corner_with_opposing_axes_cannot_flip_between_growing_and_shrinking() {
+        for edge in [WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT] {
+            let x = if matches!(edge, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) { -1 } else { 1 };
+            let y = if matches!(edge, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) { -1 } else { 1 };
+            // Cross the old equal-magnitude threshold on each side of 64 × 40.
+            let mut previous = None;
+            for (dx, dy) in [(62, -39), (63, -39), (64, -40), (65, -41), (66, -41)] {
+                let r = LANDSCAPE.resize(START, POINT { x: x * dx, y: y * dy }, WORK, edge);
+                if let Some(last) = previous {
+                    assert!((0..=1).contains(&(width(r) - last)));
+                }
+                previous = Some(width(r));
+            }
+        }
     }
 
     #[test]

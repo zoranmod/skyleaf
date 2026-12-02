@@ -396,7 +396,7 @@ fn preview_rect(k: &TileKey, p: layout::PageBox) -> [i32; 4] {
 
 /// A closer intermediate zoom may contain only the first tile. Keep the version that covers
 /// the most visible paper until the new sharp tiles arrive.
-fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> Option<(u32, u32)> {
+fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> Option<((u32, u32), bool)> {
     let mut coverage = HashMap::new();
     for k in keys {
         let size = (k.page_w, k.page_h);
@@ -408,7 +408,11 @@ fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> O
     }
     coverage.into_iter().filter(|(_, area)| *area > 0)
         .max_by_key(|&((w, _), area)| (area, std::cmp::Reverse(w.abs_diff(p.w as u32)), w))
-        .map(|(size, _)| size)
+        .map(|(size, area)| {
+            let w = (view[2].min(p.w) - view[0].max(0)).max(0);
+            let h = (view[3].min(p.h) - view[1].max(0)).max(0);
+            (size, area == i64::from(w) * i64::from(h))
+        })
 }
 
 struct PaintPage {
@@ -2716,6 +2720,7 @@ impl Reader {
         let turned = self.t.rot % 2 == 1;
         let look = self.look();
         let tight = self.clean && self.paper_window.is_some() && !self.background;
+        let resizing = tight && self.paper_window.as_ref().is_some_and(|paper| paper.resizing());
         let paper_width = if tight { self.clean_width((vw as i32).max(1)) } else { 0 };
         let page = doc.pages[current.min(doc.pages.len() - 1)];
         let page = if turned { (page.1, page.0) } else { page };
@@ -2806,6 +2811,8 @@ impl Reader {
         for i in near.clone() {
             let p = l.pages[i];
             let is_visible = visible.contains(&i);
+            if resizing && !is_visible { continue }
+            let page_wants = want.len();
             let g = layout::grid(p.w, p.h);
             let mut tiles = vec![];
             let mut missing = false;
@@ -2879,6 +2886,15 @@ impl Reader {
                 if let Some(keys) = by_page.get(&(i as u32)) {
                     let best = if tight {
                         paper_preview_size(keys, p, [sx - p.x, sy - p.y, sx + vwi - p.x, sy + vhi - p.y])
+                            .map(|(size, covers_view)| {
+                                if resizing && covers_view {
+                                    // Scale cached PDF tiles into this frame's exact paper bounds.
+                                    // A pause or release requests sharp tiles at the settled size.
+                                    want.truncate(page_wants);
+                                    window.request_animation_frame();
+                                }
+                                size
+                            })
                     } else {
                         keys.iter().filter(|k| k.page_w != p.w as u32 || k.page_h != p.h as u32)
                             .min_by_key(|k| k.page_w.abs_diff(p.w as u32)).map(|k| (k.page_w, k.page_h))
@@ -4099,12 +4115,13 @@ mod tests {
         let left = TileKey { page_w: 1100, page_h: 825, ..full };
         let right = TileKey { tx: 1, ..left };
         let entire = [0, 0, page.w, page.h];
-        assert_eq!(paper_preview_size(&[full, left], page, entire), Some((960, 720)));
+        assert_eq!(paper_preview_size(&[full, left], page, entire), Some(((960, 720), true)));
+        assert_eq!(paper_preview_size(&[left], page, entire), Some(((1100, 825), false)));
         let split = preview_rect(&left, page)[2];
         assert_eq!(split, preview_rect(&right, page)[0]);
         assert_eq!(preview_rect(&right, page)[2], page.w);
-        assert_eq!(paper_preview_size(&[full, left], page, [0, 0, split, page.h]), Some((1100, 825)));
-        assert_eq!(paper_preview_size(&[full, left, right], page, entire), Some((1100, 825)));
+        assert_eq!(paper_preview_size(&[full, left], page, [0, 0, split, page.h]), Some(((1100, 825), true)));
+        assert_eq!(paper_preview_size(&[full, left, right], page, entire), Some(((1100, 825), true)));
     }
 
     #[test]
