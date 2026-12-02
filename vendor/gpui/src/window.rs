@@ -3163,9 +3163,19 @@ impl Window {
             order: 0,
             pad: 0,
             grayscale,
-            bounds: bounds
-                .map_origin(|origin| origin.floor())
-                .map_size(|size| size.ceil()),
+            // Skyleaf patch: whole device pixels by rounding both edges, so pictures laid side by
+            // side (page tiles) meet exactly and a tile is drawn at its own size (floor + ceil
+            // could stretch one by a pixel, or leave a pixel of gap between two)
+            bounds: {
+                let x0 = bounds.origin.x.0.round();
+                let y0 = bounds.origin.y.0.round();
+                let x1 = (bounds.origin.x.0 + bounds.size.width.0).round();
+                let y1 = (bounds.origin.y.0 + bounds.size.height.0).round();
+                Bounds::new(
+                    point(ScaledPixels(x0), ScaledPixels(y0)),
+                    size(ScaledPixels((x1 - x0).max(1.0)), ScaledPixels((y1 - y0).max(1.0))),
+                )
+            },
             content_mask,
             corner_radii,
             tile,

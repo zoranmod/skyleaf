@@ -9,3 +9,8 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - `src/platform/windows/directx_atlas.rs`: a large polychrome image (a page tile) gets a texture
   of its own size instead of a whole 1024 x 1024 one; GPU memory for page tiles drops to about
   40 % and the texture is freed as soon as the tile is.
+- `src/window.rs` (`paint_image`): a picture's edges are rounded to whole device pixels (instead of
+  the origin floored and the size rounded up), so page tiles meet exactly and keep their own size.
+- `src/platform/windows/directx_renderer.rs`: the sprite sampler clamps instead of wrapping, so a
+  picture's edge never blends with its opposite edge. Together these remove light lines across
+  page tiles while scrolling.

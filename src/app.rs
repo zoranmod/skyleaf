@@ -2384,6 +2384,8 @@ impl Reader {
     }
 
     fn on_bar_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // (the press is the bar's: the page under it would take it for a pan and drop the thumb)
+        cx.stop_propagation();
         let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
         let y = f32::from(ev.position.y) - TITLE_H;
         if y >= bar.top && y <= bar.top + bar.len {
@@ -3597,6 +3599,10 @@ impl Reader {
                         .right_0()
                         .w(px(14.0))
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::on_bar_down))
+                        // (the bar hides the window under it from the pointer: dragging the thumb
+                        // straight down the bar is followed here)
+                        .on_mouse_move(cx.listener(Self::on_move))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
                         .child(
                             div()
                                 .absolute()
