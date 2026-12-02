@@ -1,4 +1,4 @@
-﻿//! Skyleaf: a small, fast PDF reader for Windows (GPUI + PDFium).
+﻿//! Skyleaf: a small, fast PDF reader and photo viewer for Windows.
 #![windows_subsystem = "windows"]
 
 mod app;
@@ -10,6 +10,7 @@ mod input;
 mod ipc;
 mod layout;
 mod pdf;
+mod photo;
 mod positions;
 mod print;
 mod printers;
@@ -39,21 +40,23 @@ fn main() {
         .filter(|p| !p.to_string_lossy().starts_with("--"))
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
-    let path = (!paths.is_empty()).then(|| paths.remove(0));
     // a Skyleaf already running takes the file, in a new tab
-    let inbox = match ipc::start(path.as_deref()) {
+    let inbox = match ipc::start(&mut paths) {
         ipc::Start::Forwarded => return,
         ipc::Start::First(rx) => Some(rx),
         ipc::Start::Alone => None,
     };
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
+    let path = (!paths.is_empty()).then(|| paths.remove(0));
 
     // PDFium loads and the file is parsed on the PDF thread while the window is being made
-    let worker = pdf::Worker::start(exe_dir);
-    if let Some(p) = &path {
+    let photo = path.as_deref().is_some_and(photo::is_photo);
+    let worker = pdf::Worker::start(exe_dir, photo);
+    if let Some(p) = path.as_ref().filter(|_| !photo) {
         worker.open(1, p.clone(), None);
     }
     let settings = settings::Settings::load();
+    let first_photo = path.as_deref().filter(|_| photo).map(|p| app::Reader::first_photo(p, &settings));
 
     let application = Application::new().with_assets(icons::Assets);
     trace::mark("gpui ready");
@@ -66,7 +69,7 @@ fn main() {
             }
         })
         .detach();
-        let window = app::new_window(cx, worker, path, settings);
+        let window = app::new_window(cx, worker, first_photo, path, settings);
         if let Some(window) = window {
             app::open_more(window, paths, cx);
         }

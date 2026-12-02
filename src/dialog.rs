@@ -1,4 +1,4 @@
-//! Windows' Open dialog, showing PDFs (blocks: call it on a thread of its own).
+//! Windows file dialogs (blocking, run on their own thread).
 
 use std::path::PathBuf;
 
@@ -25,12 +25,14 @@ impl Drop for ComScope {
     }
 }
 
-pub fn open_pdf(owner: isize) -> Option<PathBuf> {
+pub fn open_file(owner: isize) -> Option<PathBuf> {
     let _com = ComScope::new();
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let filters = [
+            COMDLG_FILTERSPEC { pszName: w!("PDFs and photos"), pszSpec: w!("*.pdf;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.bmp;*.dib;*.tif;*.tiff;*.webp;*.ico;*.heic;*.heif;*.avif") },
             COMDLG_FILTERSPEC { pszName: w!("PDF documents"), pszSpec: w!("*.pdf") },
+            COMDLG_FILTERSPEC { pszName: w!("Photos"), pszSpec: w!("*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.bmp;*.dib;*.tif;*.tiff;*.webp;*.ico;*.heic;*.heif;*.avif") },
             COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
         ];
         dialog.SetFileTypes(&filters).ok()?;
@@ -38,7 +40,7 @@ pub fn open_pdf(owner: isize) -> Option<PathBuf> {
         dialog.SetDefaultExtension(w!("pdf")).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
-        dialog.SetTitle(w!("Open a PDF")).ok()?;
+        dialog.SetTitle(w!("Open a file")).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         let item = dialog.GetResult().ok()?;
         let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

@@ -173,8 +173,9 @@ impl PrintDialog {
 impl Reader {
     /// Ctrl+P, the print button: the dialog for the document shown.
     pub(super) fn open_print(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = &self.t.doc else { return };
-        let count = doc.pages.len() as u32;
+        let count = if self.t.photo.is_some() { 1 } else if let Some(doc) = &self.t.doc {
+            doc.pages.len() as u32
+        } else { return };
         let current = (self.current_page() as u32).min(count.saturating_sub(1));
         self.range_input.update(cx, |i, cx| i.set_text(&(current + 1).to_string(), cx));
         self.print = Some(PrintDialog {
@@ -366,7 +367,8 @@ impl Reader {
         let pages: Vec<u32> = (0..d.copies).flat_map(|_| once.iter().copied()).collect();
         let (doc_id, dialog) = (d.doc_id, d.dialog);
         d.busy = true;
-        let name = self.t.doc.as_ref().and_then(|x| x.path.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
+        let name = Self::tab_name(&self.t);
+        let photo = self.t.photo.as_ref().map(|p| (p.path.clone(), p.size, self.t.rot));
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(setup.dc(color));
@@ -380,7 +382,14 @@ impl Reader {
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
-                        r.worker.print(job);
+                        if let Some((path,size,rot)) = photo {
+                            cx.spawn(async move |reader,cx| {
+                                let result = cx.background_executor().spawn(async move { print::photo_job(&path,size,rot,job) }).await;
+                                let _ = reader.update(cx, |r,cx| r.on_msg(Msg::Printed { result }, cx));
+                            }).detach();
+                        } else {
+                            r.worker.print(job);
+                        }
                         r.printing = true;
                         r.close_print(cx);
                         r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
@@ -463,10 +472,11 @@ impl Reader {
         let (pw, ph) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
         let (px_, py_) = (snap((well.0 - pw) / 2.0), snap(20.0 + (ah - ph) / 2.0));
         let sheet = (px_, py_, snap(pw), snap(ph));
-        let (Some(paper), Some(doc)) = (paper, self.t.doc.as_ref()) else { return Some((sheet, None)) };
+        let Some(paper) = paper else { return Some((sheet, None)) };
         let pages = d.pages();
         let Some(&page) = pages.get(d.shown) else { return Some((sheet, None)) };
-        let pt = doc.pages.get(page as usize).copied()?;
+        let pt = if let Some(p) = &self.t.photo { print::photo_points(p.size, self.t.rot) }
+            else { self.t.doc.as_ref()?.pages.get(page as usize).copied()? };
         let (x, y, w, h, rotate) = print::place(pt, (paper.printable.2, paper.printable.3), paper.dpi);
         // (each axis its own scale: a printer's x and y resolutions can differ)
         let (kx, ky) = (sheet.2 / paper.size.0 as f32, sheet.3 / paper.size.1 as f32);
@@ -482,6 +492,7 @@ impl Reader {
             dw = (dw * 1600.0 / long).round().max(1.0);
             dh = (dh * 1600.0 / long).round().max(1.0);
         }
+        let rotate = if self.t.photo.is_some() { (rotate + i32::from(self.t.rot)) % 4 } else { rotate };
         let req = PreviewReq { doc: d.doc_id, page, w: dw as i32, h: dh as i32, rotate, gray: !d.color_on() };
         Some((sheet, Some((r, req))))
     }
@@ -509,7 +520,20 @@ impl Reader {
             if let Some(d) = &mut self.print {
                 if d.asked != Some(req) {
                     d.asked = Some(req);
-                    self.worker.preview(req);
+                    if let Some(p) = &self.t.photo {
+                        let path = p.path.clone();
+                        cx.spawn(async move |this,cx| {
+                            let image = cx.background_executor().spawn(async move {
+                                let (w,h,data) = print::photo_pixels(&path, req.rotate as u8, (req.w,req.h), req.gray).ok()?;
+                                let pixels = image::RgbaImage::from_raw(w,h,data)?;
+                                Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])))
+                            }).await;
+                            let _ = this.update(cx, |r,cx| {
+                                if let Some(image) = image { r.got_preview(req,image); } else { r.preview_failed(req); }
+                                cx.notify();
+                            });
+                        }).detach();
+                    } else { self.worker.preview(req); }
                 }
             }
         }
@@ -817,7 +841,7 @@ impl Reader {
         ));
         let error = match (&d.range, d.empty_error) {
             (Range::Format, _) => Some("Use page numbers and ranges, like 1-3, 5".to_string()),
-            (Range::Beyond, _) if d.count == 1 => Some("This PDF has only one page".to_string()),
+            (Range::Beyond, _) if d.count == 1 => Some("There is only one page".to_string()),
             (Range::Beyond, _) => Some(format!("This PDF has pages 1 to {}", d.count)),
             (_, true) => Some("Type the pages to print".to_string()),
             _ => None,

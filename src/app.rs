@@ -34,7 +34,7 @@ actions!(
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, AskSaveYes, AskSaveNo, PrintGo, PrintPrev, PrintNext, PrintFirst,
-        PrintLast, ToggleClean, TogglePin
+        PrintLast, ToggleClean, TogglePin, DeletePhoto, ConfirmRecycle
     ]
 );
 
@@ -44,6 +44,10 @@ mod clean;
 mod flyout;
 mod thumbnail_strip;
 mod print_dialog;
+mod photo_files;
+mod photos;
+mod photo_actions;
+use photo_files::PhotoTab;
 mod updates;
 use forms_ui::AskSave;
 use menus::RecentFile;
@@ -59,6 +63,10 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
         KeyBinding::new("ctrl-p", Print, r),
+        KeyBinding::new("delete", DeletePhoto, Some("Photo")),
+        KeyBinding::new("ctrl-c", CopyText, Some("Photo")),
+        KeyBinding::new("ctrl-insert", CopyText, Some("Photo")),
+        KeyBinding::new("enter", ConfirmRecycle, Some("RecycleCard")),
         KeyBinding::new("ctrl-f", Find, r),
         KeyBinding::new("f3", FindNext, r),
         KeyBinding::new("shift-f3", FindPrev, r),
@@ -428,6 +436,19 @@ struct PaintPage {
     marks: Vec<(f32, f32, f32, f32, u8)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibleTiles { Complete, Pending, Partial }
+
+impl VisibleTiles {
+    fn missing(&mut self, retry: bool) {
+        if retry {
+            *self = Self::Pending;
+        } else if *self == Self::Complete {
+            *self = Self::Partial;
+        }
+    }
+}
+
 /// The scroll bar's geometry in logical pixels (top of thumb, thumb height, track height).
 #[derive(Clone, Copy)]
 struct Bar {
@@ -452,6 +473,7 @@ struct TabState {
     doc_id: u64,
     opening_id: u64,
     doc: Option<DocInfo>,
+    photo: Option<PhotoTab>,
     opening: Option<PathBuf>,
     error: Option<(OpenError, PathBuf)>,
     fit: Fit,
@@ -484,6 +506,7 @@ impl TabState {
             doc_id: 0,
             opening_id: opening_id,
             doc: None,
+            photo: None,
             opening: opening,
             error: None,
             fit: fit,
@@ -510,6 +533,8 @@ impl TabState {
 pub struct Reader {
     focus: FocusHandle,
     worker: Worker,
+    photo_worker: Option<crate::photo::Worker>,
+    recycle_prompt: Option<(u64, PathBuf)>,
     /// Tiles dropped this frame (the PDF thread is told, so it renders them again when asked).
     forgotten: Vec<TileKey>,
     tiles: HashMap<TileKey, Tile>,
@@ -546,6 +571,10 @@ pub struct Reader {
     /// page held in place meanwhile, and how far the pages are drawn off their place for it.
     clean_anim: Option<clean::CleanAnim>,
     paper_window: Option<clean::PaperWindow>,
+    presented_file: Option<u64>,
+    opening_paper: Option<clean::OpeningPaper>,
+    presentation_held: bool,
+    paper_unavailable: bool,
     clean_shape: Option<(u64, u8, usize, u32)>,
     clean_zone: bool,
     clean_float_width: f32,
@@ -630,7 +659,7 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings) -> Self {
         let clean_start = settings.clean_start;
         let focus = cx.focus_handle();
         window.focus(&focus);
@@ -708,9 +737,11 @@ impl Reader {
         });
 
         let opening = path.clone();
-        Reader {
+        let mut reader = Reader {
             focus,
             worker,
+            photo_worker: None,
+            recycle_prompt: None,
             forgotten: vec![],
             tiles: HashMap::new(),
             tile_bytes: 0,
@@ -730,6 +761,10 @@ impl Reader {
             wheel_run: None,
             clean_anim: None,
             paper_window: None,
+            presented_file: None,
+            opening_paper: None,
+            presentation_held: clean_start && opening.is_some(),
+            paper_unavailable: false,
             clean_shape: None,
             clean_zone: false,
             clean_float_width: 0.0,
@@ -797,7 +832,12 @@ impl Reader {
             left: 0.0,
             panes: [(0.0, 1.0), (1.0, 0.0)],
             win: (1.0, 1.0),
+        };
+        if let (Some(worker), Some(path)) = (first_photo, path) {
+            reader.t.photo = Some(photo_files::PhotoTab::new(path));
+            reader.attach_photo_worker(worker, cx);
         }
+        reader
     }
 
     /// How this tab's pages are drawn now (see pdf::TileKey::look).
@@ -829,6 +869,7 @@ impl Reader {
 
     /// Turns the view a quarter (clockwise `by` = 1, back -1); the place read stays in view.
     fn rotate(&mut self, by: i8, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() { self.photo_rotate(by, cx); return }
         if self.t.doc.is_none() {
             return;
         }
@@ -861,6 +902,7 @@ impl Reader {
 
     /// The zoom to remember: a fit mode, or the size it was set to.
     fn zoom_setting(&self) -> Zoom {
+        if self.t.photo.is_some() { return self.settings.zoom }
         if let Some(zoom) = self.clean_saved_zoom() { return zoom }
         match self.t.fit {
             Fit::Width => Zoom::Width,
@@ -902,6 +944,12 @@ impl Reader {
     /// Notes where the open document is shown (the page at the top of the view, and how far
     /// down it), so it reopens there.
     fn remember_position(&mut self) {
+        if let Some(photo) = &self.t.photo {
+            if photo.image.is_some() {
+                self.positions.set(&photo.path, 0, 0.0, self.t.rot);
+            }
+            return;
+        }
         let (Some(doc), Some((_, l))) = (&self.t.doc, &self.t.layout) else { return };
         let (vw, _) = self.view_dev();
         if let Some(a) = Anchor::at(l, self.t.scroll, vw / 2.0, (self.margin_top() * self.scale) as f64) {
@@ -920,10 +968,9 @@ impl Reader {
         self.close_print(cx);
         let key = path.to_string_lossy().to_lowercase();
         let same = |t: &TabState| {
-            t.doc
-                .as_ref()
-                .map(|d| &d.path)
-                .or(t.opening.as_ref())
+            t.opening.as_ref()
+                .or(t.doc.as_ref().map(|d| &d.path))
+                .or(t.photo.as_ref().map(|p| &p.path))
                 .or(t.password.as_ref().map(|p| &p.path))
                 .is_some_and(|p| p.to_string_lossy().to_lowercase() == key)
         };
@@ -936,7 +983,7 @@ impl Reader {
         }
         // (an empty tab, or one whose file couldn't be opened, takes the file; one asking for a
         // password keeps asking)
-        if self.t.doc.is_some() || self.t.opening.is_some() || self.t.password.is_some() {
+        if self.t.doc.is_some() || self.t.photo.as_ref().is_some_and(|p| p.error.is_none()) || self.t.opening.is_some() || self.t.password.is_some() {
             self.new_tab(cx);
         }
         self.t.password = None;
@@ -1041,6 +1088,10 @@ impl Reader {
 
     /// The window's shared parts follow the tab now shown.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        if self.opening_paper.take().is_some() && let Some(native) = &self.paper_window {
+            native.cancel();
+        }
+        self.recycle_prompt = None;
         self.close_print(cx);
         self.more = false;
         self.recent_dirty = true;
@@ -1074,7 +1125,9 @@ impl Reader {
 
     /// A new empty tab after the current one, shown.
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        let (fit, zoom) = (self.t.fit, self.t.zoom);
+        let (fit, zoom) = if self.t.photo.is_some() {
+            match self.settings.zoom { Zoom::Width => (Fit::Width,1.), Zoom::Page => (Fit::Page,1.), Zoom::Fixed(z) => (Fit::Free,z) }
+        } else { (self.t.fit,self.t.zoom) };
         if let Some(s) = &mut self.split {
             if s.other > self.cur {
                 s.other += 1;
@@ -1102,6 +1155,7 @@ impl Reader {
         }
         if i != self.cur {
             self.with_tab(i, |r| r.remember_position());
+            self.with_tab(i, |r| r.drop_photo());
             let ids = (self.tabs[i].doc_id, self.tabs[i].opening_id);
             let gone = self.tabs.remove(i);
             for (_, th) in gone.side.thumbs {
@@ -1122,6 +1176,7 @@ impl Reader {
         self.remember_position();
         self.positions.save();
         let ids = (self.t.doc_id, self.t.opening_id);
+        self.drop_photo();
         if self.tabs.len() == 1 {
             let (fit, zoom) = (self.t.fit, self.t.zoom);
             for (_, th) in self.t.side.thumbs.drain() {
@@ -1177,6 +1232,9 @@ impl Reader {
     }
 
     fn tab_name(t: &TabState) -> String {
+        if let Some(p) = &t.photo {
+            return p.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        }
         match (&t.doc, &t.opening) {
             (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1193,7 +1251,22 @@ impl Reader {
         self.remember_position();
         self.positions.save();
         self.next_id += 1;
+        if self.t.opening_id != self.t.doc_id {
+            if let Some(worker) = &self.photo_worker { worker.close(self.t.opening_id); }
+        }
         self.t.opening_id = self.next_id;
+        if crate::photo::is_photo(&path) {
+            if self.t.photo.is_none() { self.settings.zoom = self.zoom_setting(); }
+            let (w, h) = self.view_dev();
+            self.start_photo(path, (w.max(1.) as u32, h.max(1.) as u32), cx);
+            return;
+        }
+        if self.t.photo.is_some() {
+            self.drop_photo();
+            (self.t.fit,self.t.zoom) = match self.settings.zoom {
+                Zoom::Width => (Fit::Width,1.), Zoom::Page => (Fit::Page,1.), Zoom::Fixed(z) => (Fit::Free,z)
+            };
+        }
         self.worker.open(self.t.opening_id, path.clone(), password);
         self.t.opening = Some(path);
         self.t.error = None;
@@ -1607,8 +1680,9 @@ impl Reader {
     }
 
     fn on_doc_right(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clean_open_pending() { return }
         window.focus(&self.focus);
-        if self.t.doc.is_some() {
+        if self.t.doc.is_some() || self.t.photo.is_some() {
             self.menu = Some((ev.position.x.into(), ev.position.y.into()));
             cx.notify();
         }
@@ -1725,7 +1799,10 @@ impl Reader {
 
     /// Esc: closes the innermost thing open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ask_save.is_some() {
+        if self.recycle_prompt.take().is_some() {
+            self.focus_doc = true;
+            cx.notify();
+        } else if self.ask_save.is_some() {
             self.ask_save_answer(2, window, cx);
         } else if self.update_closable() {
             self.close_update(cx);
@@ -1923,6 +2000,10 @@ impl Reader {
 
     fn hide_side(&mut self) {
         self.side_timer = None;
+        if let Some(p) = &mut self.t.photo && !p.thumb_pending.is_empty() {
+            p.thumb_pending.clear();
+            if let Some(w) = &self.photo_worker { w.thumbnails(self.t.doc_id, Vec::new(), 0); }
+        }
         let side = &mut self.t.side;
         side.target = 0.0;
         side.t = 0.0;
@@ -1938,6 +2019,14 @@ impl Reader {
             for i in 0..self.tabs.len() {
                 self.with_tab(i, |r| {
                     r.drop_thumbs();
+                    if let Some(p) = &mut r.t.photo {
+                        r.to_drop.extend(p.thumbs.drain().map(|(_, image)| image));
+                        p.view.failed_thumbs.clear();
+                        if !p.thumb_pending.is_empty() {
+                            p.thumb_pending.clear();
+                            if let Some(w) = &r.photo_worker { w.thumbnails(r.t.doc_id, Vec::new(), 0); }
+                        }
+                    }
                     r.t.side.sheets = None;
                 });
             }
@@ -1949,14 +2038,15 @@ impl Reader {
 
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
     fn poke_side(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = &self.t.doc else { return };
-        let one_page = doc.pages.len() < 2;
-        if !self.t.side.outline_asked {
-            self.t.side.outline_asked = true;
-            self.worker.outline(self.t.doc_id);
-        }
-        if one_page && self.t.side.outline.as_ref().is_none_or(|o| o.is_empty()) {
-            return;
+        if let Some(photo) = &self.t.photo {
+            if photo.folder.len() < 2 { return }
+        } else {
+            let Some(doc) = &self.t.doc else { return };
+            if !self.t.side.outline_asked {
+                self.t.side.outline_asked = true;
+                self.worker.outline(self.t.doc_id);
+            }
+            if doc.pages.len() < 2 && self.t.side.outline.as_ref().is_none_or(|o| o.is_empty()) { return }
         }
         self.t.side.poked = Instant::now();
         if self.t.side.target < 1.0 {
@@ -2148,7 +2238,7 @@ impl Reader {
     }
 
     fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.clean {
+        if self.clean || self.t.photo.is_some() {
             return self.clean_thumbnail_strip(t, self.scale, self.view, false, cx);
         }
         let scale = self.scale;
@@ -2290,7 +2380,7 @@ impl Reader {
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(dialog::open_pdf(owner));
+            let _ = tx.send(dialog::open_file(owner));
         });
         cx.spawn(async move |this, cx| {
             let chosen = rx.recv_async().await.ok().flatten();
@@ -2306,11 +2396,11 @@ impl Reader {
 
     fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_leave(cx);
-        let Some(doc) = &self.t.doc else { return };
+        if self.t.doc.is_none() && self.t.photo.as_ref().is_none_or(|p| p.image.is_none()) { return }
         if self.printing || self.asking {
             return;
         }
-        if !doc.can_print {
+        if self.t.doc.as_ref().is_some_and(|d| !d.can_print) {
             self.show_toast("This PDF doesn't allow printing".into(), cx);
             return;
         }
@@ -2334,7 +2424,7 @@ impl Reader {
     }
 
     fn scroll_limit(&self, l: &Layout, vh: f64) -> f64 {
-        if self.clean && !self.clean_zone && self.clean_work_height > 0 {
+        if self.clean && self.t.photo.is_none() && !self.clean_zone && self.clean_work_height > 0 {
             l.paper_scroll_limit(self.clean_work_height)
         } else {
             l.max_scroll(0, vh as i32).1
@@ -2371,6 +2461,7 @@ impl Reader {
     }
 
     fn zoom_to(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() { self.photo_zoom(zoom, at, cx); return }
         if self.clean && self.zoom_paper(Some(zoom)) { return }
         let Some((_, l)) = &self.t.layout else { return };
         let (vw, vh) = self.view_dev();
@@ -2384,6 +2475,7 @@ impl Reader {
     }
 
     fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() { self.photo_fit(cx); return }
         if self.clean && self.zoom_paper(if fit == Fit::Page { None } else { Some(self.t.zoom) }) { return }
         if let Some((_, l)) = &self.t.layout {
             // keep the page in view, its top at the top of the window
@@ -2404,6 +2496,7 @@ impl Reader {
     }
 
     fn page_step(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() { self.photo_step(dir, cx); return }
         let (_, vh) = self.view_dev();
         self.scroll_by(0.0, dir as f64 * (vh * 0.9).max(1.0), true, cx);
     }
@@ -2417,6 +2510,7 @@ impl Reader {
     }
 
     fn sideways(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() { self.photo_step(dir, cx); return }
         let wide = self.t.layout.as_ref().is_some_and(|(_, l)| l.width as f64 > self.view_dev().0);
         if wide {
             self.scroll_by(dir as f64 * (LINE * 2.0 * self.scale) as f64, 0.0, true, cx);
@@ -2429,6 +2523,12 @@ impl Reader {
     }
 
     fn on_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.clean_open_pending() { return }
+        if self.t.photo.is_some() {
+            let dy = f32::from(ev.delta.pixel_delta(px(LINE)).y);
+            if dy != 0.0 { self.photo_zoom(self.t.zoom * 2.0_f32.powf(dy / 400.0), Some(self.photo_pointer(ev.position)), cx); }
+            return;
+        }
         if self.t.doc.is_none() {
             return;
         }
@@ -2463,6 +2563,7 @@ impl Reader {
     }
 
     fn on_doc_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clean_open_pending() { return }
         window.focus(&self.focus);
         // Alt + drag anywhere moves the window (the way to move one in clean view without the grip)
         if ev.modifiers.alt {
@@ -2470,6 +2571,18 @@ impl Reader {
             return;
         }
         self.menu = None;
+        if self.t.photo.is_some() {
+            if ev.click_count == 2 {
+                self.drag = None;
+                if self.t.fit == Fit::Free && (self.t.zoom - 1.0).abs() < 0.001 { self.photo_fit(cx); }
+                else { self.photo_zoom(1.0, Some(self.photo_pointer(ev.position)), cx); }
+            } else {
+                self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()), scroll: self.t.scroll });
+                self.t.target = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.t.doc.is_none() {
             return;
         }
@@ -2709,9 +2822,15 @@ impl Reader {
 
     /// Lays the document out for this frame, works out which tiles are needed, asks the PDF
     /// thread for the missing ones and returns what to paint.
-    fn prepare(&mut self, window: &mut Window, want_all: &mut Vec<(i64, TileReq)>) -> (Vec<PaintPage>, Option<Bar>) {
+    fn prepare(&mut self, window: &mut Window, want_all: &mut Vec<(i64, TileReq)>) -> (Vec<PaintPage>, Option<Bar>, VisibleTiles) {
+        if self.t.photo.is_some() {
+            self.prepare_photo();
+            let ready = self.t.photo.as_ref().is_some_and(|p| p.image.is_some()) && self.t.layout.is_some()
+                && (!self.clean || self.paper_window.is_some() || self.paper_unavailable);
+            return (vec![], None, if ready { VisibleTiles::Complete } else { VisibleTiles::Pending });
+        }
         let Some(doc) = &self.t.doc else {
-            return (vec![], None);
+            return (vec![], None, VisibleTiles::Pending);
         };
         let (vw_l, vh_l) = self.view;
         let scale = self.scale;
@@ -2791,6 +2910,11 @@ impl Reader {
             self.t.target = Some(self.clamp(t));
         }
         let l = self.t.layout.as_ref().unwrap().1.clone();
+        // The regular layout supplies the saved window/reading position on clean startup.
+        // Only the following, final paper layout should ask PDFium to rasterize tiles.
+        if self.clean_open_pending() && self.paper_window.is_none() && !self.paper_unavailable && !self.background {
+            return (vec![], None, VisibleTiles::Pending);
+        }
 
         let (sx, sy) = (self.t.scroll.0.floor() as i32, self.t.scroll.1.floor() as i32);
         let (vwi, vhi) = (vw as i32, vh as i32);
@@ -2807,7 +2931,7 @@ impl Reader {
 
         let mut pages = vec![];
         let mut want: Vec<(i64, TileReq)> = vec![];
-        let mut all_visible_ready = true;
+        let mut visible_tiles = VisibleTiles::Complete;
         for i in near.clone() {
             let p = l.pages[i];
             let is_visible = visible.contains(&i);
@@ -2856,12 +2980,14 @@ impl Reader {
                             want.push((if on_screen { dist } else { 1_000_000_000 + dist }, TileReq { key, x, y, w, h }));
                         }
                     } else {
+                        let retry = self.failed.get(&key).is_none_or(|&n| n < 2);
                         if on_screen {
                             missing = true;
+                            visible_tiles.missing(retry);
                         }
                         let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
                         let prio = if on_screen { dist } else { 1_000_000_000 + dist };
-                        if self.failed.get(&key).is_none_or(|&n| n < 2) {
+                        if retry {
                             want.push((prio, TileReq { key, x, y, w, h }));
                         }
                     }
@@ -2872,7 +2998,6 @@ impl Reader {
             }
             let mut under = vec![];
             if missing {
-                all_visible_ready = false;
                 // the nearest other size of this page, stretched into place until the sharp one comes
                 let by_page = by_page.get_or_insert_with(|| {
                     let mut m: HashMap<u32, Vec<TileKey>> = HashMap::new();
@@ -2951,21 +3076,6 @@ impl Reader {
 
         want_all.extend(want);
 
-        if all_visible_ready && !visible.is_empty() && !self.t.first_page_shown {
-            self.t.first_page_shown = true;
-            trace::mark("first page drawn");
-            if trace::bench_file().is_some() {
-                window.on_next_frame(|_, cx| {
-                    trace::mark("next frame");
-                    trace::flush();
-                    if std::env::var_os("SKYLEAF_BENCH_STAY").is_none() {
-                        cx.quit();
-                    }
-                });
-                window.request_animation_frame();
-            }
-        }
-
         let max = self.scroll_limit(&l, vh);
         let bar = if max > 0.0 {
             let track = vh_l - 2.0 * BAR_PAD;
@@ -2975,7 +3085,7 @@ impl Reader {
         } else {
             None
         };
-        (pages, bar)
+        (pages, bar, visible_tiles)
     }
 
     /// Frees tiles: at once those of a size no page has now (unless just drawn as a stand-in),
@@ -3174,7 +3284,7 @@ impl Reader {
         };
         let has_doc = self.t.doc.is_some();
         // tabs (with their "+") as soon as a PDF is open; the empty window keeps a plain title
-        let show_tabs = self.tabs.len() >= 2 || has_doc || self.t.opening.is_some();
+        let show_tabs = self.tabs.len() >= 2 || has_doc || self.t.photo.is_some() || self.t.opening.is_some();
         let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
             let (hover, pressed, text) = (t.hover, t.pressed, t.text);
@@ -3242,9 +3352,9 @@ impl Reader {
                         |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
                         }))
-                    .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a PDF (Ctrl+O)".into(),
+                    .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a file (Ctrl+O)".into(),
                         |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-                    .child(self.ghost("print", t, 32.0, 28.0, has_doc && !self.printing && self.t.doc.as_ref().is_some_and(|d| d.can_print), self.print.is_some(),
+                    .child(self.ghost("print", t, 32.0, 28.0, !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.t.photo.as_ref().is_some_and(|p| p.image.is_some())), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
                         |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
                     .child(self.ghost("more", t, 32.0, 28.0, true, self.more, "More".into(),
@@ -3396,8 +3506,9 @@ impl Reader {
 
     fn size_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let pct = (self.t.zoom * 100.0).round() as i32;
-        let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
-        let page = self.current_page() + 1;
+        let photo = self.t.photo.as_ref();
+        let pages = photo.map_or_else(|| self.t.doc.as_ref().map_or(0, |d| d.pages.len()), |p| p.folder.len());
+        let page = photo.map_or_else(|| self.current_page() + 1, |p| p.index + 1);
         let sep = || div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).flex_none().bg(t.stroke2);
         let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0)).text_color(c).child(s).into_any_element();
         let sign = |name: &'static str| move |c: Hsla| icon(name, 16.0, c).into_any_element();
@@ -3416,19 +3527,22 @@ impl Reader {
                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
-            .child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width (Ctrl+0)".into(),
-                |c| icon("fit-width", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx)))
-            .child(self.ghost("fitp", t, 32.0, 28.0, true, self.t.fit == Fit::Page, "Fit page (Ctrl+2)".into(),
+            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width (Ctrl+0)".into(),
+                |c| icon("fit-width", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
+            .child(self.ghost("fitp", t, 32.0, 28.0, true, self.t.fit == Fit::Page,
+                if photo.is_some() { "Fit photo (Ctrl+0)" } else { "Fit page (Ctrl+2)" }.into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 28.0, 28.0, self.t.zoom > layout::MIN_ZOOM + 0.001, false, "Smaller (Ctrl −)".into(),
-                sign("minus"), cx, |this, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("smaller", t, 28.0, 28.0, self.t.zoom > if photo.is_some() { 0.0001 } else { layout::MIN_ZOOM + 0.001 }, false, "Smaller (Ctrl −)".into(),
+                sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
             .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+1); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
-            .child(self.ghost("larger", t, 28.0, 28.0, self.t.zoom < layout::MAX_ZOOM - 0.001, false, "Larger (Ctrl +)".into(),
-                sign("plus"), cx, |this, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
+            .child(self.ghost("larger", t, 28.0, 28.0, self.t.zoom < if photo.is_some() { 16.0 } else { layout::MAX_ZOOM - 0.001 }, false, "Larger (Ctrl +)".into(),
+                sign("plus"), cx, |this, _, cx| this.zoom_step(1, cx)))
             .child(sep())
-            .child(if self.t.page_edit {
+            .child(if photo.is_some() {
+                div().px(px(8.)).child(num(format!("{page} / {pages}"), t.text2)).into_any_element()
+            } else if self.t.page_edit {
                 self.page_editor(t, pages, cx).into_any_element()
             } else {
                 self.ghost("page", t, 64.0, 28.0, true, false, "Go to page (Ctrl+G)".into(),
@@ -3449,8 +3563,8 @@ impl Reader {
             .pb(px(self.top_h()))
             .child(icon("mark-large", 64.0, t.accent_fg))
             .child(div().mt(px(12.0)).font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
-            .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("A small, fast PDF reader."))
-            .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a PDF", t, cx)))
+            .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("PDFs and photos"))
+            .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a file", t, cx)))
             .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
             .children(self.recent_list(t, cx))
             .child(
@@ -3517,6 +3631,7 @@ impl Render for Reader {
                         _ => format!("{star}{name} – Skyleaf"),
                     }
                 }
+                None if self.t.photo.is_some() => format!("{} – Skyleaf", Self::tab_name(&self.t)),
                 None => "Skyleaf".into(),
             };
             window.set_window_title(&title);
@@ -3599,6 +3714,10 @@ impl Render for Reader {
         }
         if self.clean_anim.is_some() { self.step_clean_window(window); }
         if self.clean && self.paper_window.is_some() { self.update_clean_zone(); }
+        let opening_file = self.clean_open_pending();
+        if opening_file {
+            self.project_opening_paper();
+        }
         self.step_animation(window, cx);
         if self.settings.thumbnails {
             self.step_side(window);
@@ -3611,7 +3730,7 @@ impl Render for Reader {
             self.watch_pointer(cx);
         }
         let mut want = vec![];
-        let (pages, bar) = self.prepare(window, &mut want);
+        let (pages, bar, visible_tiles) = self.prepare(window, &mut want);
         self.evict_thumbs(window, cx);
         // the page may have moved under a still pointer (wheel, keys, a link followed)
         if self.drag.is_none() && self.print.is_none() {
@@ -3621,6 +3740,20 @@ impl Render for Reader {
         self.t.bar = bar;
         if self.clean || self.clean_anim.is_some() {
             self.clean_after_layout(window);
+        }
+        self.present_opening_paper(opening_file, visible_tiles, window, cx);
+        if !self.t.first_page_shown && !self.presentation_held && visible_tiles == VisibleTiles::Complete
+            && (!pages.is_empty() || self.t.photo.is_some()) {
+            self.t.first_page_shown = true;
+            trace::mark(if self.t.photo.is_some() { "first photo drawn" } else { "first page drawn" });
+            if trace::bench_file().is_some() {
+                window.on_next_frame(|_, cx| {
+                    trace::mark("next frame");
+                    trace::flush();
+                    if std::env::var_os("SKYLEAF_BENCH_STAY").is_none() { cx.quit(); }
+                });
+                window.request_animation_frame();
+            }
         }
         if self.synchronized_resize != self.paper_window.is_some() {
             self.synchronized_resize = self.paper_window.is_some();
@@ -3633,7 +3766,7 @@ impl Render for Reader {
             (self.left, self.view.0) = self.panes[1 - live_side];
             let el = self.with_tab(s.other, |r| {
                 r.step_animation(window, cx);
-                let (pages, bar) = r.prepare(window, &mut want);
+                let (pages, bar, _) = r.prepare(window, &mut want);
                 r.t.bar = bar;
                 r.pane(&t, pages, bar, 1 - live_side, false, cx)
             });
@@ -3677,9 +3810,38 @@ impl Render for Reader {
             // The first document frame supplies the normal anchor for Start in clean view.
             Some(div().h(px(top_this_frame)).flex_none().into_any_element())
         } else { None };
-        div()
-            .id("root")
-            .key_context("Reader")
+        let root = div().id("root").key_context("Reader")
+            .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
+                if this.request_close_window(w, cx) { w.remove_window(); }
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
+                if this.tabs.len() > 1 {
+                    this.request_close_tab(this.cur, cx);
+                } else if this.request_close_window(w, cx) { w.remove_window(); }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                this.switch_to((this.cur + 1) % this.tabs.len(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                let n = this.tabs.len();
+                this.switch_to((this.cur + n - 1) % n, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
+            .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
+            .on_action(cx.listener(|this, _: &Top, _, cx| this.doc_bound(false, cx)))
+            .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                for p in paths.paths() { this.open(p.clone(), cx); }
+                if !paths.paths().is_empty() { window.activate_window(); }
+            }));
+        if self.presentation_held {
+            // Keep window/tab commands and picture-folder navigation live while the compositor
+            // shows the previous file. The new file's form handler and hit targets wait.
+            return root.size_full().child(div().size_full().track_focus(&self.focus)
+                .when(self.t.photo.is_some(), |d| d.key_context("Doc")));
+        }
+        root
             .relative()
             .size_full()
             .flex()
@@ -3690,10 +3852,9 @@ impl Render for Reader {
             .text_size(px(13.0))
             .when(dragging_pan, |d| d.cursor(CursorStyle::ClosedHand))
             .when(dragging_line, |d| d.cursor(CursorStyle::ResizeLeftRight))
-            .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
             .on_action(cx.listener(|this, _: &Print, w, cx| this.ask_print(w, cx)))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { let z = layout::step(this.t.zoom, 1); this.zoom_to(z, None, cx) }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { let z = layout::step(this.t.zoom, -1); this.zoom_to(z, None, cx) }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_step(1, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_step(-1, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_fit(Fit::Width, cx)))
             .on_action(cx.listener(|this, _: &ActualSize, _, cx| this.zoom_to(1.0, None, cx)))
             .on_action(cx.listener(|this, _: &FitPage, _, cx| this.set_fit(Fit::Page, cx)))
@@ -3701,24 +3862,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page_step(-1, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| { let s = this.scale; this.scroll_by(0.0, (LINE * 1.5 * s) as f64, true, cx) }))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
-            .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
-            .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
-            .on_action(cx.listener(|this, _: &Top, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, 0.0), true, cx) }))
-            .on_action(cx.listener(|this, _: &Bottom, _, cx| { let x = this.t.scroll.0; this.scroll_to((x, f64::MAX), true, cx) }))
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
-                if this.request_close_window(w, cx) {
-                    w.remove_window();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if this.tabs.len() > 1 {
-                    let i = this.cur;
-                    this.request_close_tab(i, cx);
-                } else if this.request_close_window(w, cx) {
-                    w.remove_window();
-                }
-            }))
             .on_action(cx.listener(|this, _: &Save, w, cx| this.save(false, w, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save(true, w, cx)))
             .on_action(cx.listener(|this, _: &FormCopy, _, cx| this.form_command(crate::pdf::FormEvent::Copy, cx)))
@@ -3727,16 +3871,6 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &FormSelectAll, _, cx| this.form_command(crate::pdf::FormEvent::SelectAll, cx)))
             .on_action(cx.listener(|this, _: &FormUndo, _, cx| this.form_command(crate::pdf::FormEvent::Undo, cx)))
             .on_action(cx.listener(|this, _: &FormRedo, _, cx| this.form_command(crate::pdf::FormEvent::Redo, cx)))
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                let n = this.tabs.len();
-                let i = (this.cur + 1) % n;
-                this.switch_to(i, cx);
-            }))
-            .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
-                let n = this.tabs.len();
-                let i = (this.cur + n - 1) % n;
-                this.switch_to(i, cx);
-            }))
             .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
             .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
             .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
@@ -3748,7 +3882,11 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
             .on_action(cx.listener(|this, _: &FindPrev, w, cx| if this.t.doc.is_some() { this.find_step(-1, w, cx) }))
             .on_action(cx.listener(|this, _: &CloseFind, w, cx| this.dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &CopyText, _, cx| {
+                if this.t.photo.is_some() { this.copy_photo(cx) } else { this.copy_selection(cx) }
+            }))
+            .on_action(cx.listener(|this, _: &DeletePhoto, _, cx| this.ask_delete_photo(cx)))
+            .on_action(cx.listener(|this, _: &ConfirmRecycle, _, cx| this.recycle_photo(cx)))
             .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
             .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))
@@ -3762,25 +3900,18 @@ impl Render for Reader {
                     }
                 }))
             })
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                // every PDF dropped opens (in tabs of their own)
-                for p in paths.paths() {
-                    this.open(p.clone(), cx);
-                }
-                if !paths.paths().is_empty() {
-                    window.activate_window();
-                }
-            }))
             .children(title)
             .child(panes)
             .when(self.clean && (self.grip || self.more) && !self.clean_controls_blocked()
                 && (!self.t.find.open || self.grip_button_rows() == 0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
-            .when_some(self.menu, |d, at| d.child(self.context_menu(&t, at, cx)))
+            .when_some(self.menu, |d, at| if self.t.photo.is_some() { d.child(self.photo_menu(&t, at, cx)) }
+                else { d.child(self.context_menu(&t, at, cx)) })
             .when(self.more && !self.clean_controls_blocked(), |d| d.child(self.more_menu(&t, cx)))
             .children(self.print_overlay(&t, window, cx))
             .children(self.update_overlay(&t, cx))
             .children(self.ask_save_overlay(&t, cx))
+            .children(self.recycle_overlay(&t, cx))
     }
 }
 
@@ -3791,9 +3922,12 @@ impl Reader {
     fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
         let clean = self.clean;
+        let photo = self.t.photo.is_some();
+        let photo_paint = if photo { self.photo_paint() } else { None };
+        let photo_matte = with_alpha(t.bg, 1.0);
         // While the normal window shrinks, paint the continuous paper only inside its
         // animated bounds. Once settled, the pane itself supplies the paper background.
-        let transition_paper = if clean && self.clean_anim.is_some() {
+        let transition_paper = if !photo && clean && self.clean_anim.is_some() {
             self.t.layout.as_ref().map(|(_, l)| {
                 let (vw, vh) = self.view_dev();
                 let x = -(self.t.scroll.0.floor() as i32);
@@ -3812,20 +3946,20 @@ impl Reader {
         let paper = self.paper_color();
         // text typed into a form field comes through an input handler, as for any text box
         let input = (live && self.t.form_focus.is_some()).then(|| (self.focus.clone(), cx.entity()));
-        let clean_reader = (live && self.clean).then(|| cx.entity().downgrade());
+        let pointer_reader = (live && (self.clean || photo)).then(|| cx.entity().downgrade());
         let doc_view = canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window: &mut Window, app: &mut App| {
-                if let Some(reader) = clean_reader {
+                if let Some(reader) = pointer_reader {
                     // Observe the whole window. The grip, page controls and thumb each have an
                     // occluding hitbox, and the pointer can leave the client during a thumb drag.
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = reader.update(cx, |r, cx| {
-                                if matches!(r.drag, Some(Drag::Thumb { .. })) {
+                                if matches!(r.drag, Some(Drag::Thumb { .. })) || (photo && matches!(r.drag, Some(Drag::Pan { .. }))) {
                                     r.on_move(ev, w, cx);
                                     cx.stop_propagation();
-                                } else if r.drag.is_none() {
+                                } else if clean && r.drag.is_none() {
                                     r.clean_pointer(ev.position.x.into(), ev.position.y.into(), cx);
                                 }
                             });
@@ -3840,6 +3974,10 @@ impl Reader {
                     Bounds::new(point(o.x + px(x / scale), o.y + px(y / scale)), size(px(w / scale), px(h / scale)))
                 };
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    if let Some(photo) = photo_paint {
+                        photo.draw(r, photo_matte, window);
+                        return;
+                    }
                     if let Some((x, y, w, h)) = transition_paper && w > 0 && h > 0 {
                         window.paint_quad(gpui::fill(r(x as f32, y as f32, w as f32, h as f32), paper));
                     }
@@ -3892,6 +4030,7 @@ impl Reader {
         div()
             .id(("pane", side))
             .relative()
+            .when(photo, |d| d.bg(photo_matte))
             .when(clean && self.clean_anim.is_none() && has_doc, |d| d.bg(paper))
             .h_full()
             .when(single, |d| d.flex_1().w_full())
@@ -3901,7 +4040,7 @@ impl Reader {
             // bar included, and Windows could no longer move or maximize)
             .when(live, |d| {
                 d.track_focus(&self.focus)
-                    .key_context(if self.t.form_focus.is_some() { "Form" } else { "Doc" })
+                    .key_context(if photo { "Doc Photo" } else if self.t.form_focus.is_some() { "Form" } else { "Doc" })
                     .on_key_down(cx.listener(Self::on_form_key))
             })
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
@@ -3921,6 +4060,7 @@ impl Reader {
                 _ => d,
             })
             .child(doc_view)
+            .when(photo && live && self.drag.is_none() && self.menu.is_none() && !self.clean_controls_blocked(), |d| d.children(self.photo_arrows(t, cx)))
             .when_some(bar.filter(|_| has_doc && show_bar), |d, bar| {
                 d.child(
                     div()
@@ -3957,8 +4097,8 @@ impl Reader {
                         ),
                 )
             })
-            .when(live && has_doc && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, cx)))
-            .when(has_doc && (!self.clean || (live && self.t.page_edit)), |d| {
+            .when(live && (has_doc || photo) && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, cx)))
+            .when((has_doc || photo) && (!self.clean || (live && self.t.page_edit)), |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(
                     div()
@@ -3977,9 +4117,10 @@ impl Reader {
                         }),
                 )
             })
-            .when(!has_doc && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
+            .when(!has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
                 d.child(self.empty_state(t, cx))
             })
+            .children(self.photo_error(t))
             .children(self.error_card(t, cx))
             .when(live, |d| d.children(self.password_card(t, cx)))
             .when_some(match &self.hover { Hover::Link(u) if live && self.drag.is_none() => u.clone(), _ => None }, |d, url| {
@@ -4063,7 +4204,7 @@ pub fn open_more(window: gpui::WindowHandle<Reader>, paths: Vec<PathBuf>, cx: &m
     });
 }
 
-pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings: Settings) -> Option<gpui::WindowHandle<Reader>> {
+pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let size_ = size(px(settings.width), px(settings.height));
     let bounds = Bounds::centered(None, size_, cx);
@@ -4071,13 +4212,14 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
     let handle = cx
         .open_window(
             WindowOptions {
+                windows_wait_for_content: settings.clean_start && path.is_some(),
                 window_bounds: Some(if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
                 titlebar: Some(TitlebarOptions { title: Some("Skyleaf".into()), appears_transparent: true, ..Default::default() }),
                 window_min_size: Some(size(px(420.0), px(320.0))),
                 app_id: Some("Skyleaf".into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, path, settings)),
+            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, first_photo, path, settings)),
         )
         .ok()?;
     Some(handle)
@@ -4085,6 +4227,17 @@ pub fn new_window(cx: &mut App, worker: Worker, path: Option<PathBuf>, settings:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_open_can_present_after_tile_retries_are_exhausted() {
+        use super::VisibleTiles;
+        let mut visible = VisibleTiles::Complete;
+        visible.missing(false);
+        assert_eq!(visible, VisibleTiles::Partial);
+        visible.missing(true);
+        assert_eq!(visible, VisibleTiles::Pending);
+        visible.missing(false);
+        assert_eq!(visible, VisibleTiles::Pending);
+    }
     use super::*;
 
     #[test]

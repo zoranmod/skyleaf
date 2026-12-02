@@ -89,11 +89,16 @@ pub(super) struct Paper {
     pub ratio: f64,
     pub min_width: i32,
     pub max_width: i32,
+    /// Photos keep the entire image inside a floating window at its fit size.
+    pub fit_height: bool,
 }
 
 impl Paper {
     fn limits(self, work: RECT) -> (i32, i32) {
-        let max = self.max_width.min(width(work)).max(1);
+        let width_limit = self.max_width.min(width(work));
+        let max = if self.fit_height {
+            width_limit.min((f64::from(height(work)) / self.ratio).round() as i32)
+        } else { width_limit }.max(1);
         (self.min_width.clamp(1, max), max)
     }
 
@@ -281,7 +286,7 @@ impl PaperWindow {
     pub(super) fn shape_changed(&self) -> bool {
         self.state.recheck_shape.replace(false)
     }
-    pub(super) fn cancel(&self) {
+    pub(in crate::app) fn cancel(&self) {
         self.state.pending.set(None);
         self.state.interrupted.set(false);
     }
@@ -421,7 +426,7 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
 mod tests {
     use super::*;
 
-    const LANDSCAPE: Paper = Paper { ratio: 0.625, min_width: 120, max_width: 4000 };
+    const LANDSCAPE: Paper = Paper { ratio: 0.625, min_width: 120, max_width: 4000, fit_height: false };
     const WORK: RECT = RECT { left: -1700, top: 40, right: -100, bottom: 1040 };
     const START: RECT = RECT { left: -1300, top: 200, right: -820, bottom: 500 };
 
@@ -487,6 +492,16 @@ mod tests {
         let r = tall.resize(start, handle_delta(start, drag, WMSZ_BOTTOM), WORK, WMSZ_BOTTOM);
         assert!((width(r) - width(start)).abs() <= 1);
         assert_eq!(height(r), height(WORK));
+    }
+
+    #[test]
+    fn tall_photos_keep_both_edges_inside_the_monitor_at_the_height_limit() {
+        let photo = Paper { ratio: 4.0, fit_height: true, ..LANDSCAPE };
+        let r = photo.at(WORK.left, WORK.top, 2000, WORK);
+        assert!(height(r) <= height(WORK));
+        assert!((f64::from(width(r)) * photo.ratio - f64::from(height(r))).abs() <= 2.0);
+        let enlarged = photo.resize(r, POINT { x: 500, y: 0 }, WORK, WMSZ_RIGHT);
+        assert_eq!(enlarged, r);
     }
 
     #[test]

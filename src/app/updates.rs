@@ -225,7 +225,8 @@ impl Reader {
 
     /// The files open now, in tab order (the new Skyleaf opens them again).
     pub(super) fn open_paths(&self) -> Vec<PathBuf> {
-        let path = |t: &TabState| t.doc.as_ref().map(|d| d.path.clone()).or_else(|| t.opening.clone());
+        let path = |t: &TabState| t.opening.clone().or_else(|| t.doc.as_ref().map(|d| d.path.clone()))
+            .or_else(|| t.photo.as_ref().map(|p| p.path.clone()));
         (0..self.tabs.len()).filter_map(|i| if i == self.cur { path(&self.t) } else { path(&self.tabs[i]) }).collect()
     }
 

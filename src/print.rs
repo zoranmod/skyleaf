@@ -88,9 +88,133 @@ pub fn release(job: &mut PrintJob) {
     }
 }
 
+pub fn photo_points((w, h): (u32, u32), turns: u8) -> (f32, f32) {
+    let (w, h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
+    (w as f32 * 0.75, h as f32 * 0.75)
+}
+
+/// Composite straight-alpha WIC pixels onto the same white paper used by the preview.
+pub fn photo_pixels(
+    path: &std::path::Path,
+    turns: u8,
+    target: (i32, i32),
+    gray: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, mut pixels) =
+        crate::photo::decode_bgra(path, turns, Some((target.0.max(1) as u32, target.1.max(1) as u32)))?;
+    for p in pixels.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        if a < 255 {
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 255 * (255 - a) + 127) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+        if gray {
+            let y = ((29 * u32::from(p[0]) + 150 * u32::from(p[1]) + 77 * u32::from(p[2]) + 128) / 256) as u8;
+            p[..3].fill(y);
+        }
+    }
+    Ok((w, h, pixels))
+}
+
+pub fn photo_job(path: &std::path::Path, source: (u32, u32), turns: u8, job: PrintJob) -> Result<usize, String> {
+    photo_job_to(path, source, turns, job, PCWSTR::null())
+}
+
+fn photo_job_to(
+    path: &std::path::Path,
+    source: (u32, u32),
+    turns: u8,
+    mut job: PrintJob,
+    output: PCWSTR,
+) -> Result<usize, String> {
+    use windows::Win32::Graphics::Gdi::*;
+    let dc = HDC(job.dc as *mut _);
+    unsafe {
+        let paper = (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES));
+        let dpi = (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY));
+        let (x, y, w, h, turn) = place(photo_points(source, turns), paper, dpi);
+        let (pw, ph, pixels) = photo_pixels(path, (turns + turn as u8) % 4, (w, h), job.gray)?;
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: pw as i32,
+                biHeight: -(ph as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
+        let info = DOCINFOW {
+            cbSize: size_of::<DOCINFOW>() as i32,
+            lpszDocName: PCWSTR(name.as_ptr()),
+            lpszOutput: output,
+            ..Default::default()
+        };
+        if StartDocW(dc, &info) <= 0 {
+            return Err("The printer didn't accept the photo.".into());
+        }
+        job.started = true;
+        for _ in &job.pages {
+            if StartPage(dc) <= 0 {
+                return Err("The printer couldn't start the page.".into());
+            }
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            if StretchDIBits(
+                dc,
+                x,
+                y,
+                w,
+                h,
+                0,
+                0,
+                pw as i32,
+                ph as i32,
+                Some(pixels.as_ptr().cast()),
+                &bitmap,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            ) <= 0
+                || EndPage(dc) <= 0
+            {
+                return Err("The photo couldn't be printed.".into());
+            }
+            job.printed += 1;
+        }
+        if EndDoc(dc) <= 0 {
+            return Err("The printer didn't finish the job.".into());
+        }
+        job.finished = true;
+    }
+    Ok(job.printed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opt in with a fixture PNG and a new output path. Uses only the named virtual printer.
+    #[test]
+    #[ignore = "requires Microsoft Print to PDF and an explicit test output path"]
+    fn photo_print_to_pdf() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Graphics::Gdi::CreateDCW;
+        use windows::core::w;
+
+        let Some(output) = std::env::var_os("SKYLEAF_PHOTO_PRINT_OUTPUT") else { return };
+        let path = std::path::PathBuf::from(std::env::var_os("SKYLEAF_PHOTO_PRINT_SOURCE").unwrap());
+        assert!(!std::path::Path::new(&output).exists());
+        let output: Vec<_> = output.encode_wide().chain(Some(0)).collect();
+        let dc = unsafe { CreateDCW(w!("WINSPOOL"), w!("Microsoft Print to PDF"), PCWSTR::null(), None) };
+        assert!(!dc.is_invalid());
+        let job = PrintJob { doc: 0, dc: dc.0 as isize, pages: vec![0], name: "Skyleaf photo test".into(),
+            next: 0, printed: 0, started: false, finished: false, gray: false };
+        assert_eq!(photo_job_to(&path, (640, 400), 0, job, PCWSTR(output.as_ptr())).unwrap(), 1);
+    }
 
     /// PDFium draws into a GDI device context exactly as into a printer's: here a bitmap's.
     #[test]

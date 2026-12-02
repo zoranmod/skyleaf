@@ -1479,14 +1479,21 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Starts the thread, which loads PDFium at once (while the window is still being created).
-    pub fn start(dll_dir: PathBuf) -> Worker {
+    /// PDF launches load PDFium during window creation. A photo launch waits for its first PDF.
+    pub fn start(dll_dir: PathBuf, photo_start: bool) -> Worker {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let (tx, rx) = flume::unbounded();
         let s = shared.clone();
         std::thread::Builder::new()
             .name("pdf".into())
-            .spawn(move || run(dll_dir, s, tx))
+            .spawn(move || {
+                if photo_start {
+                    let (lock, signal) = &*s;
+                    let pending = signal.wait_while(lock.lock().unwrap(), |s| s.open.is_empty() && !s.quit).unwrap();
+                    if pending.quit { return }
+                }
+                run(dll_dir, s, tx)
+            })
             .expect("pdf thread");
         Worker { shared, rx }
     }

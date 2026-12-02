@@ -37,7 +37,10 @@ pub type Request = Option<PathBuf>;
 static SENDER: OnceLock<flume::Sender<Request>> = OnceLock::new();
 
 fn skipped() -> bool {
-    std::env::var_os("SKYLEAF_NEW_WINDOW").is_some() || std::env::var_os("SKYLEAF_BENCH").is_some()
+    // An explicitly named test channel stays isolated from the normal reader even when the
+    // harness forces a new test window. A missing/invalid name must never use the default.
+    std::env::var_os("SKYLEAF_BENCH").is_some()
+        || (std::env::var_os("SKYLEAF_NEW_WINDOW").is_some() && std::env::var("SKYLEAF_IPC").map_or(true, |s| s.is_empty()))
 }
 
 fn names() -> (HSTRING, HSTRING) {
@@ -56,7 +59,7 @@ pub enum Start {
 }
 
 /// Hands `path` to a running Skyleaf, or sets this copy up to receive.
-pub fn start(path: Option<&Path>) -> Start {
+pub fn start(paths: &mut Vec<PathBuf>) -> Start {
     if skipped() {
         return Start::Alone;
     }
@@ -73,8 +76,13 @@ pub fn start(path: Option<&Path>) -> Start {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(hwnd) = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, PCWSTR::null()) }.ok() {
-                if send(hwnd, path) {
+                if paths.is_empty() && send(hwnd, None) {
                     return Start::Forwarded;
+                }
+                let sent = paths.iter().take_while(|p| send(hwnd, Some(p))).count();
+                if sent > 0 {
+                    paths.drain(..sent);
+                    if paths.is_empty() { return Start::Forwarded }
                 }
                 break;
             }

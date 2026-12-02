@@ -940,6 +940,8 @@ impl Window {
             kind,
             #[cfg(target_os = "windows")] // Skyleaf patch
             windows_owned_popup,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_wait_for_content,
             is_movable,
             is_resizable,
             is_minimizable,
@@ -963,6 +965,8 @@ impl Window {
                 kind,
                 #[cfg(target_os = "windows")] // Skyleaf patch
                 windows_owned_popup,
+                #[cfg(target_os = "windows")] // Skyleaf patch
+                windows_wait_for_content,
                 is_movable,
                 is_resizable,
                 is_minimizable,
@@ -1717,6 +1721,11 @@ impl Window {
             }) as Rc<dyn Fn()>
         });
         self.platform_window.on_synchronized_resize(callback);
+    }
+
+    /// Skyleaf patch: keep the last presented frame while rendering a replacement scene.
+    pub fn hold_presentation(&self, hold: bool) {
+        self.platform_window.hold_presentation(hold);
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -3159,6 +3168,31 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_with_turns(bounds, corner_radii, data, frame_index, grayscale, 0)
+    }
+
+    /// Paint an existing image turned clockwise in quarter turns. Bounds describe the
+    /// rotated rectangle. The Windows renderer keeps the original atlas allocation.
+    #[cfg(target_os = "windows")]
+    pub fn paint_image_rotated(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        quarter_turns: u8,
+    ) -> Result<()> {
+        self.paint_image_with_turns(bounds, corner_radii, data, 0, false, quarter_turns & 3)
+    }
+
+    fn paint_image_with_turns(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        quarter_turns: u8,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -3186,7 +3220,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            pad: u32::from(quarter_turns),
             grayscale,
             // Skyleaf patch: whole device pixels by rounding both edges, so pictures laid side by
             // side (page tiles) meet exactly and a tile is drawn at its own size (floor + ceil

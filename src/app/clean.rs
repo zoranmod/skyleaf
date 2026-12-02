@@ -53,6 +53,13 @@ mod paper_window;
 pub(super) use paper_window::PaperWindow;
 use paper_window::{Command, Paper, client_rect, height, placement, width};
 
+#[derive(Clone, Copy)]
+pub(super) struct OpeningPaper {
+    doc: u64,
+    target: RECT,
+    requested: bool,
+}
+
 /// The regular window's exact restore bounds and normal/maximized placement, kept across
 /// the entire clean session even when a different tab is opened or the paper is resized.
 pub(super) struct Before {
@@ -65,6 +72,7 @@ pub(super) struct Before {
     fit: Fit,
     zoom: f32,
     split: Option<(Split, u64)>,
+    photo: Option<photos::ReturnView>,
     paper: (i32, i32),
     page: usize,
     entry_depth: f64,
@@ -114,7 +122,7 @@ fn set_border(hwnd: HWND, on: bool) {
 impl Reader {
     /// How tall the title bar is: none in clean view.
     pub(super) fn top_h(&self) -> f32 {
-        if self.clean && (self.paper_window.is_some() || self.t.doc.is_none()) { 0.0 } else { TITLE_H }
+        if self.clean && (self.paper_window.is_some() || self.paper_unavailable || (self.t.doc.is_none() && self.photo_native_size().is_none())) { 0.0 } else { TITLE_H }
     }
 
     /// The pages' margins in this view (none in clean view: the window is the paper).
@@ -127,6 +135,9 @@ impl Reader {
     }
 
     fn paper_geometry(&self, page: usize) -> Option<(f32, Paper)> {
+        if let Some((w, h)) = self.photo_native_size() {
+            return Some((w, Paper { ratio: f64::from(h) / f64::from(w), min_width: 1, max_width: (w * 16.0).round() as i32, fit_height: true }));
+        }
         let &(w, h) = self.t.doc.as_ref()?.pages.get(page)?;
         let (w, h) = if self.t.rot % 2 == 0 { (w, h) } else { (h, w) };
         let unit = w * layout::PT_TO_PX * self.scale;
@@ -134,6 +145,7 @@ impl Reader {
             ratio: h as f64 / w as f64,
             min_width: (unit * layout::MIN_ZOOM).round().max(1.0) as i32,
             max_width: (unit * layout::MAX_ZOOM).round().max(1.0) as i32,
+            fit_height: false,
         }))
     }
 
@@ -143,7 +155,7 @@ impl Reader {
             client.top + (self.top_h() * self.scale).round() as i32 + p.y - self.t.scroll.1.floor() as i32))
     }
 
-    fn enter_paper(&mut self) -> bool {
+    fn enter_paper(&mut self, animate: bool) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
         let arranged = paper_window::arranged(hwnd);
         let docked = arranged || unsafe { IsZoomed(hwnd) }.as_bool();
@@ -167,7 +179,7 @@ impl Reader {
         // If the new window reaches the work-area boundary before it reaches the paper,
         // extend the paper colour up/down to that boundary. Its ink stays exactly still.
         let final_y = paper.1;
-        let last = self.t.doc.as_ref().is_some_and(|d| page + 1 == d.pages.len());
+        let last = self.photo_native_size().is_some() || self.t.doc.as_ref().is_some_and(|d| page + 1 == d.pages.len());
         self.clean_padding = (
             if page == 0 { (paper.1 - to.top).clamp(0, height(to)) } else { 0 },
             if last { (to.bottom.saturating_sub(paper.1.saturating_add(paper_h))).clamp(0, height(to)) } else { 0 },
@@ -185,7 +197,7 @@ impl Reader {
             } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
             let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
             self.before_clean = Some(Before { client: from, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
-                fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth });
+                fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth, photo: self.regular_photo_view(pb, paper) });
         }
         self.split = None;
         self.t.target = None;
@@ -198,6 +210,11 @@ impl Reader {
             self.clean_padding = (0, 0);
             self.clean_anim = None;
             self.t.anchor = Some(Anchor { page, fx: 0.0, fy: entry_depth, view_x: 0.0, view_y: 0.0 });
+        } else if !animate {
+            self.clean_zone = false;
+            self.clean_anim = None;
+            self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: to, requested: false });
+            self.t.anchor = Some(Anchor { page, fx: 0.0, fy: 0.0, view_x: 0.0, view_y: f64::from(final_y - to.top) });
         } else {
             self.clean_zone = false;
             self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
@@ -222,8 +239,11 @@ impl Reader {
         let to = before.client;
         let same_doc = self.t.doc_id == before.doc;
         let target_zoom = if same_doc { before.zoom } else { self.t.zoom };
-        let last_width = self.paper_geometry(page).map_or(pw,
-            |(unit, _)| (unit * (before.scale / self.scale) * target_zoom).round().max(1.0) as i32);
+        let photo_return = before.photo.filter(|_| same_doc).zip(self.photo_native_size())
+            .map(|(view, size)| view.frame(size, self.t.rot, before.fit, before.zoom));
+        let dpi = if self.photo_native_size().is_some() { 1.0 } else { before.scale / self.scale };
+        let last_width = photo_return.as_ref().map_or_else(|| self.paper_geometry(page).map_or(pw,
+            |(unit, _)| (unit * dpi * target_zoom).round().max(1.0) as i32), |p| p.width);
         self.split = before.split.and_then(|(mut s, other)| {
             let companion = if self.t.doc_id == other {
                 s.live_left = !s.live_left;
@@ -234,7 +254,7 @@ impl Reader {
         });
         let depth = (from.top - paper.1) as f64 / ph.max(1) as f64;
         let target_h = ph as f64 * last_width as f64 / pw.max(1) as f64;
-        let screen_target = if same_doc && before.page == page {
+        let screen_target = if let Some(p) = &photo_return { p.origin } else if same_doc && before.page == page {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
         } else {
             let left = self.split.filter(|s| !s.live_left).map_or(0, |s| (width(to) as f32 * s.ratio).round() as i32);
@@ -252,6 +272,7 @@ impl Reader {
     }
 
     pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
+        self.paper_unavailable = false;
         self.reset_clean_controls();
         self.more = false;
         self.menu = None;
@@ -261,7 +282,8 @@ impl Reader {
             self.leave_paper();
             self.clean = false;
         } else {
-            self.enter_paper();
+            self.presented_file = self.loaded_file();
+            self.enter_paper(true);
             self.clean = true;
             self.watch_pointer(cx);
         }
@@ -306,6 +328,11 @@ impl Reader {
             if before.doc == self.t.doc_id {
                 self.t.fit = before.fit;
                 self.t.zoom = before.zoom;
+                if let (Some(view), Some(size)) = (before.photo, self.photo_native_size()) {
+                    self.t.scroll = view.frame(size, self.t.rot, before.fit, before.zoom).scroll;
+                    self.t.anchor = None;
+                    self.t.target = None;
+                }
             }
         }
         self.clean_shape = None;
@@ -331,8 +358,14 @@ impl Reader {
 
     /// Run after layout so the last real client rectangle and document anchor have both landed.
     pub(super) fn clean_after_layout(&mut self, window: &mut Window) {
-        if self.clean && self.paper_window.is_none() {
-            if self.enter_paper() { window.request_animation_frame(); }
+        if self.clean && self.paper_window.is_none() && !self.paper_unavailable {
+            if self.enter_paper(!self.clean_open_pending()) {
+                window.request_animation_frame();
+            } else if self.t.layout.is_some() && self.loaded_file().is_some() {
+                // If placement is unavailable, present the first complete scene in the actual client.
+                self.paper_unavailable = true;
+                window.request_animation_frame();
+            }
             return;
         }
         let Some(native) = self.paper_window.as_ref() else { return };
@@ -352,7 +385,7 @@ impl Reader {
             self.clean_anim = None;
             window.request_animation_frame();
         }
-        if !self.clean || self.clean_zone || native.moving() || native.positioning() { return }
+        if !self.clean || self.clean_zone || self.clean_open_pending() || native.moving() || native.positioning() { return }
         if native.shape_changed() { self.clean_shape = None; }
         let Some((_, l)) = &self.t.layout else {
             native.paper(None);
@@ -380,6 +413,75 @@ impl Reader {
 
     pub(super) fn clean_width(&self, viewport: i32) -> i32 {
         self.clean_anim.as_ref().map_or(viewport, |a| a.lerp(a.first_width, a.last_width).max(1))
+    }
+
+    fn loaded_file(&self) -> Option<u64> {
+        (self.t.doc.is_some() || self.t.photo.as_ref().is_some_and(|p| p.image.is_some())).then_some(self.t.doc_id)
+    }
+
+    pub(super) fn clean_open_pending(&self) -> bool {
+        self.clean && self.clean_anim.is_none()
+            && (self.t.opening.is_some() || self.loaded_file().is_some_and(|id| self.presented_file != Some(id)))
+    }
+
+    /// Prepare the final tile grid while the previous swapchain image is still on screen.
+    /// The first complete target scene can then be presented inside its synchronous WM_SIZE.
+    pub(super) fn project_opening_paper(&mut self) {
+        let Some(native) = &self.paper_window else { return };
+        if self.t.opening.is_some() || self.loaded_file().is_none() { return }
+        if self.clean_zone || native.moving() {
+            self.opening_paper = None;
+            return;
+        }
+        let hwnd = HWND(self.hwnd as *mut _);
+        if self.opening_paper.is_none_or(|p| p.doc != self.t.doc_id) {
+            let pages = self.t.doc.as_ref().map_or(1, |d| d.pages.len());
+            let page = self.t.restore.map(|(i, _)| i).filter(|i| *i < pages)
+                .or_else(|| self.t.layout.as_ref().map(|(_, l)| l.page_at(self.t.scroll.1.floor() as i32))).unwrap_or(0);
+            if let (Some((_, sheet)), Some(c), Some(work)) = (self.paper_geometry(page), client_rect(hwnd), work_area(hwnd)) {
+                self.clean_padding = (0, 0);
+                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width(c), work), requested: false });
+                self.clean_work_height = height(work);
+            }
+        }
+        if let Some(p) = &mut self.opening_paper {
+            if p.requested && !native.positioning() && let Some(actual) = client_rect(hwnd) {
+                // Windows may constrain a placement or reject it. Prepare at the size it
+                // actually accepted instead of posting the same command on every frame.
+                p.target = actual;
+            }
+            let r = p.target;
+            self.view = (width(r) as f32 / self.scale, height(r) as f32 / self.scale);
+        }
+    }
+
+    pub(super) fn present_opening_paper(&mut self, pending: bool, tiles: VisibleTiles, window: &mut Window, cx: &mut Context<Self>) {
+        let mut hold = pending;
+        if pending && tiles != VisibleTiles::Pending && self.t.opening.is_none() {
+            let hwnd = HWND(self.hwnd as *mut _);
+            if let (Some(p), Some(native)) = (&mut self.opening_paper, &self.paper_window)
+                && client_rect(hwnd).is_some_and(|c| c != p.target) && !native.moving() {
+                if !p.requested && !native.positioning() {
+                    p.requested = true;
+                    native.post(Command::Client(p.target));
+                }
+                window.request_animation_frame();
+            } else if self.paper_window.is_some() || self.paper_unavailable {
+                self.presented_file = Some(self.t.doc_id);
+                hold = false;
+                if tiles == VisibleTiles::Partial {
+                    self.show_toast("Part of this page could not be displayed".into(), cx);
+                }
+            }
+        }
+        if !hold {
+            self.opening_paper = None;
+            if self.clean { self.presented_file = self.loaded_file(); }
+        }
+        if self.presentation_held != hold {
+            self.presentation_held = hold;
+            window.hold_presentation(hold);
+        }
     }
 
     pub(super) fn exit_zoom(&self) -> Option<f32> {
@@ -560,7 +662,7 @@ impl Reader {
     }
 
     pub(super) fn clean_controls_blocked(&self) -> bool {
-        self.print.is_some() || self.ask_save.is_some() || self.update.is_some() || self.t.password.is_some() || self.asking
+        self.print.is_some() || self.ask_save.is_some() || self.recycle_prompt.is_some() || self.update.is_some() || self.t.password.is_some() || self.asking
     }
 
     pub(super) fn reset_clean_controls(&mut self) {
@@ -668,6 +770,7 @@ impl Reader {
             .doc
             .as_ref()
             .and_then(|d| d.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| self.t.photo.as_ref()?.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "Skyleaf".into());
         let compact = self.grip_button_rows() != 0;
         let maximized = unsafe { IsZoomed(HWND(self.hwnd as *mut _)) }.as_bool();

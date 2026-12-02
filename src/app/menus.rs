@@ -38,8 +38,44 @@ fn separator(t: &Theme) -> Div {
 }
 
 impl Reader {
+    pub(super) fn photo_menu(&self, t: &Theme, at: (f32,f32), cx: &mut Context<Self>) -> AnyElement {
+        let (vw,vh) = (self.win.0, self.win.1 + self.top_h());
+        let w = (vw-8.).clamp(1.,228.);
+        let x = at.0.min(vw-w-4.).max(4.);
+        let y = at.1.min(vh-8.*32.-12.).max(self.top_h());
+        let has_image = self.t.photo.as_ref().is_some_and(|p| p.image.is_some());
+        let mut menu = div().id("photo-menu").occlude().absolute().left(px(x)).top(px(y)).w(px(w))
+            .max_h(px((vh-y-4.).max(1.))).overflow_y_scroll().p(px(4.)).rounded(px(6.))
+            .bg(t.pill).border_1().border_color(t.stroke2)
+            .on_mouse_down_out(cx.listener(|r,_,_,cx| { r.menu = None; cx.notify(); }));
+        for (id,label,keys,enabled) in [
+            ("photo-fit","Fit to window","Ctrl+0",has_image), ("photo-actual","Actual pixels","Ctrl+1",has_image),
+            ("photo-right","Rotate right","Ctrl+R",has_image), ("photo-left","Rotate left","Ctrl+Shift+R",has_image),
+            ("photo-copy","Copy image","Ctrl+C",has_image), ("photo-print","Print…","Ctrl+P",has_image),
+            ("photo-folder","Show in folder","",true), ("photo-delete","Move to Recycle Bin…","Delete",true)
+        ] {
+            menu = menu.child(menu_item(id,label,keys,None,enabled,w<218.,t).when(enabled, |d| {
+                d.on_click(cx.listener(move |r, _: &ClickEvent, window, cx| {
+                    r.menu = None;
+                    match id {
+                        "photo-fit" => r.set_fit(Fit::Page,cx),
+                        "photo-actual" => r.zoom_to(1.,None,cx),
+                        "photo-right" => r.rotate(1,cx),
+                        "photo-left" => r.rotate(-1,cx),
+                        "photo-copy" => r.copy_photo(cx),
+                        "photo-print" => r.ask_print(window,cx),
+                        "photo-folder" => r.show_photo_in_folder(cx),
+                        _ => r.ask_delete_photo(cx),
+                    }
+                    cx.notify();
+                }))
+            }));
+        }
+        menu.into_any_element()
+    }
+
     pub(super) fn more_menu(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_doc = self.t.doc.is_some();
+        let has_doc = self.t.doc.is_some() || self.t.photo.as_ref().is_some_and(|p| p.image.is_some());
         let forms = self.t.doc.as_ref().is_some_and(|d| d.forms == 1);
         let (ww, wh) = self.win;
         let width = 248.0_f32.min((ww - 8.0).max(1.0));
@@ -164,6 +200,11 @@ impl Reader {
                 close(this);
                 this.toggle_daily_updates(cx);
             })))
+            .when(self.clean && self.t.photo.is_some(), |m| m.child(separator(t)).child(item("mm-open", "Open file…", "Ctrl+O", None, true)
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    close(this);
+                    this.ask_open(window, cx);
+                }))))
             .child(separator(t))
             .child(div().flex_none().pl(px(32.0)).py(px(4.0)).font_family(NUM_FONT).text_size(px(11.0)).text_color(t.text3).child(version_label()))
     }

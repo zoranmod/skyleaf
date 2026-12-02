@@ -43,3 +43,9 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - A device-recovery attempt releases the old window swap chain and back buffer once. Failed
   replacement attempts clean up their own graphics resources. The renderer keeps the latest
   client size and resumes drawing when a complete replacement is available.
+- A reader opening a file in clean view can hold the last presented scene until it has
+  the new sheet's visible PDF tiles or the decoded photo preview. On a cold clean open, Windows cloaks the
+  native window before its first show and removes the cloak after its first successful draw.
+  Window placement, DPI and resize notifications remain available throughout.
+- The Windows image shader uses the sprite's existing padding word to rotate texture
+  coordinates by quarter turns. Rotated photos and native-resolution crops reuse their atlas allocation.

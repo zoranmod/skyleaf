@@ -210,7 +210,7 @@ impl Reader {
 
     pub(super) fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = HWND(self.hwnd as *mut _);
-        let want = self.settings.thumbnails && self.clean && self.t.doc.is_some() && self.t.side.t > 0.0 && !self.clean_controls_blocked();
+        let want = self.settings.thumbnails && self.clean && (self.t.doc.is_some() || self.t.photo.is_some()) && self.t.side.t > 0.0 && !self.clean_controls_blocked();
         let Some((mut rect, scale)) = want.then(|| popup_bounds(owner, window.scale_factor())).flatten() else {
             if let Some(state) = self.flyout.take() {
                 self.t.side.hovered = false;
@@ -227,7 +227,7 @@ impl Reader {
         rect.top += (top * scale).round() as i32;
         rect.bottom = rect.top + (height * scale).round().clamp(1.0, available as f32) as i32;
 
-        let page = self.current_page();
+        let page = self.t.photo.as_ref().map_or_else(|| self.current_page(), |p| p.index);
         let progress = (self.t.side.t * 255.0).round() as u8;
         if let Some(state) = &self.flyout {
             state.follow(owner, rect, cx);

@@ -495,6 +495,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     // Skyleaf patch: an opt-in DirectComposition window can present its resized scene inline.
     #[cfg(target_os = "windows")]
     fn on_synchronized_resize(&self, _callback: Option<Rc<dyn Fn()>>) {}
+
+    /// Skyleaf patch: retain the presented scene while a replacement document is being prepared.
+    fn hold_presentation(&self, _hold: bool) {}
     fn on_moved(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
@@ -1122,6 +1125,10 @@ pub struct WindowOptions {
     #[cfg(target_os = "windows")] // Skyleaf patch
     pub windows_owned_popup: Option<WindowsOwnedPopup>,
 
+    /// Skyleaf patch: expose the Windows client only after its first accepted scene is presented.
+    #[cfg(target_os = "windows")]
+    pub windows_wait_for_content: bool,
+
     /// Whether the window should be movable by the user
     pub is_movable: bool,
 
@@ -1174,6 +1181,8 @@ pub(crate) struct WindowParams {
 
     #[cfg(target_os = "windows")] // Skyleaf patch
     pub windows_owned_popup: Option<WindowsOwnedPopup>,
+    #[cfg(target_os = "windows")] // Skyleaf patch
+    pub windows_wait_for_content: bool,
 
     /// Whether the window should be movable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
@@ -1253,6 +1262,8 @@ impl Default for WindowOptions {
             kind: WindowKind::Normal,
             #[cfg(target_os = "windows")] // Skyleaf patch
             windows_owned_popup: None,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_wait_for_content: false,
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,

@@ -1127,7 +1127,7 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    uint quarter_turns;
     uint grayscale;
     float opacity;
     Bounds bounds;
@@ -1157,7 +1157,14 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
     float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                     sprite.content_mask);
-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
+    // Skyleaf: rotate texture coordinates only, preserving bounds and clipping.
+    float2 uv = unit_vertex;
+    if (sprite.quarter_turns != 0u) {
+        if (sprite.quarter_turns == 1u) uv = float2(uv.y, 1.0 - uv.x);
+        else if (sprite.quarter_turns == 2u) uv = 1.0 - uv;
+        else uv = float2(1.0 - uv.y, uv.x);
+    }
+    float2 tile_position = to_tile_position(uv, sprite.tile);
 
     PolychromeSpriteVertexOutput output;
     output.position = device_position;

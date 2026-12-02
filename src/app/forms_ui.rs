@@ -504,6 +504,8 @@ impl gpui::EntityInputHandler for Reader {
     }
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
     fn replace_text_in_range(&mut self, _: Option<std::ops::Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        // An IME can commit through the previous frame's handler between a tab switch and redraw.
+        if self.clean_open_pending() { return }
         // (control characters come as keys: Enter, Backspace, Tab)
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if !text.is_empty() && self.t.form_focus.is_some() {

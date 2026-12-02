@@ -64,6 +64,8 @@ pub struct WindowsWindowState {
     pub display: WindowsDisplay,
     fullscreen: Option<StyleAndBounds>,
     initial_placement: Option<WindowOpenStatus>,
+    hold_presentation: bool, // Skyleaf patch
+    reveal_on_present: bool,
     hwnd: HWND,
 }
 
@@ -164,6 +166,8 @@ impl WindowsWindowState {
             display,
             fullscreen,
             initial_placement,
+            hold_presentation: false,
+            reveal_on_present: false,
             hwnd,
         })
     }
@@ -507,6 +511,18 @@ impl WindowsWindow {
         // Skyleaf patch: subsequent fallible setup also owns a proper cleanup path.
         let window = Self(this);
         let this = &window.0;
+
+        // Skyleaf patch: keep normal/maximized placement, DPI and WM_SIZE live while DWM
+        // withholds the newly created window. The first fully drawn scene lifts the cloak.
+        if params.windows_wait_for_content {
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+            let cloak = BOOL(1);
+            let mut state = this.state.borrow_mut();
+            state.hold_presentation = true;
+            state.reveal_on_present = unsafe {
+                DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &raw const cloak as _, size_of::<BOOL>() as u32)
+            }.is_ok();
+        }
 
         register_drag_drop(this)?;
         if this.lifetime.get() == NativeLifetime::Destroyed { // Skyleaf patch: OLE may reenter.
@@ -891,6 +907,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     // Skyleaf patch: the normal path acquires no callback, GPU allocation or timer.
+    fn hold_presentation(&self, hold: bool) {
+        self.0.state.borrow_mut().hold_presentation = hold;
+    }
+
     fn on_synchronized_resize(&self, callback: Option<Rc<dyn Fn()>>) {
         let mut state = self.0.state.borrow_mut();
         state.trim_resize = callback.is_none() && state.synchronized_resize.is_some();
@@ -922,6 +942,7 @@ impl PlatformWindow for WindowsWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.0.state.borrow_mut();
+        if state.hold_presentation { return } // Skyleaf patch: leave the last swapchain buffer in place.
         let sizing_paper = state.sizing_paper;
         // Skyleaf patch: never present a scene laid out for an older native size.
         if let Some(target) = state.pending_resize {
@@ -935,13 +956,20 @@ impl PlatformWindow for WindowsWindow {
             }
             state.pending_resize = None;
             state.trim_resize = false;
-            return;
+        } else {
+            if std::mem::take(&mut state.trim_resize) {
+                let size = state.logical_size.to_device_pixels(state.scale_factor);
+                state.renderer.resize_for_presentation(size, false).log_err();
+            }
+            if state.renderer.draw(scene, sizing_paper).log_err().is_none() { return }
         }
-        if std::mem::take(&mut state.trim_resize) {
-            let size = state.logical_size.to_device_pixels(state.scale_factor);
-            state.renderer.resize_for_presentation(size, false).log_err();
+        if state.reveal_on_present {
+            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+            let cloak = BOOL(0);
+            state.reveal_on_present = unsafe {
+                DwmSetWindowAttribute(state.hwnd, DWMWA_CLOAK, &raw const cloak as _, size_of::<BOOL>() as u32)
+            }.is_err();
         }
-        state.renderer.draw(scene, sizing_paper).log_err();
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

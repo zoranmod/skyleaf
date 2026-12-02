@@ -41,6 +41,11 @@ impl Reader {
     /// Keep a short document's transparent window and inline hitbox just tall enough for its
     /// contents. Both views share a top edge so their hover switch stays under the pointer.
     pub(super) fn strip_vertical(&self, width: f32, available: f32) -> (f32, f32) {
+        if let Some(photo) = &self.t.photo {
+            let row_height = (width - INSET * 2.).clamp(1., 93.) + 7.;
+            let height = (photo.folder.len() as f32 * row_height + INSET * 2.).min(available).max(1.);
+            return (((available - height) * 0.5).max(0.), height);
+        }
         let Some(doc) = &self.t.doc else { return (0.0, available) };
         let width = (width - 2.0 * INSET).max(1.0).floor();
         let turned = self.t.rot % 2 == 1;
@@ -240,6 +245,8 @@ impl Reader {
                 .track_scroll(self.t.side.toc.clone())
                 .size_full()
                 .into_any_element()
+        } else if self.t.photo.is_some() {
+            self.photo_sheet_list(t, scale, paper_width, cx)
         } else {
             self.sheet_list(t, scale, paper_width, (height - INSET * 2.0).max(1.0), flown, cx)
         };
