@@ -1159,9 +1159,10 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
                                                     sprite.content_mask);
     // Skyleaf: rotate texture coordinates only, preserving bounds and clipping.
     float2 uv = unit_vertex;
-    if (sprite.quarter_turns != 0u) {
-        if (sprite.quarter_turns == 1u) uv = float2(uv.y, 1.0 - uv.x);
-        else if (sprite.quarter_turns == 2u) uv = 1.0 - uv;
+    uint turns = sprite.quarter_turns & 3u;
+    if (turns != 0u) {
+        if (turns == 1u) uv = float2(uv.y, 1.0 - uv.x);
+        else if (turns == 2u) uv = 1.0 - uv;
         else uv = float2(1.0 - uv.y, uv.x);
     }
     float2 tile_position = to_tile_position(uv, sprite.tile);
@@ -1174,9 +1175,29 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     return output;
 }
 
+// Separable cubic B-spline, evaluated with four bilinear samples. Clamp each
+// sample to this atlas tile so neighboring images cannot bleed into its edges.
+float4 magnified_photo(float2 uv, AtlasTile tile) {
+    float2 size;
+    t_sprite.GetDimensions(size.x, size.y);
+    float2 p = uv * size - 0.5, f = frac(p), g = 1.0 - f;
+    float2 a = g*g*g / 6.0, d = f*f*f / 6.0;
+    float2 b = (4.0 - 6.0*f*f + 3.0*f*f*f) / 6.0;
+    float2 c = 1.0 - a - b - d;
+    float2 lo = float2(tile.bounds.origin) + 0.5, hi = lo + float2(tile.bounds.size) - 1.0;
+    float2 u = clamp(floor(p) - 0.5 + b/(a+b), lo, hi) / size;
+    float2 v = clamp(floor(p) + 1.5 + d/(c+d), lo, hi) / size;
+    return lerp(lerp(t_sprite.SampleLevel(s_sprite,u,0), t_sprite.SampleLevel(s_sprite,float2(v.x,u.y),0), c.x+d.x),
+                lerp(t_sprite.SampleLevel(s_sprite,float2(u.x,v.y),0), t_sprite.SampleLevel(s_sprite,v,0), c.x+d.x), c.y+d.y);
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 sample;
+    [branch] if ((sprite.quarter_turns & 4u) != 0u)
+        sample = magnified_photo(input.tile_position, sprite.tile);
+    else
+        sample = t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;

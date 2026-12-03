@@ -201,6 +201,12 @@ impl Codec {
             unsafe { scaler.Initialize(&source, target.0, target.1, WICBitmapInterpolationModeFant) }?;
             source = scaler.cast()?;
         }
+        let mut bytes = allocate(output.0, output.1)?;
+        if orientation.turns != 0 || orientation.mirror {
+            // A WIC rotator reads its input in strips. Cache the scaled crop once so
+            // those reads cannot repeatedly decompress the underlying JPEG.
+            source = unsafe { self.factory.CreateBitmapFromSource(&self.bgra(&source)?, WICBitmapCacheOnLoad) }?.cast()?;
+        }
         let rotation = [WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270]
             [orientation.turns as usize];
         for op in [rotation, if orientation.mirror { WICBitmapTransformFlipHorizontal } else { WICBitmapTransformRotate0 }] {
@@ -210,7 +216,6 @@ impl Codec {
                 source = rotated.cast()?;
             }
         }
-        let mut bytes = allocate(output.0, output.1)?;
         unsafe { self.bgra(&source)?.CopyPixels(std::ptr::null(), output.0 * 4, &mut bytes) }?;
         Ok(Pixels { width: output.0, height: output.1, bytes })
     }

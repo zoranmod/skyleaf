@@ -3181,7 +3181,10 @@ impl Window {
         data: Arc<RenderImage>,
         quarter_turns: u8,
     ) -> Result<()> {
-        self.paint_image_with_turns(bounds, corner_radii, data, 0, false, quarter_turns & 3)
+        let pixels = data.size(0);
+        let width = if quarter_turns & 1 == 0 { pixels.width.0 } else { pixels.height.0 };
+        let enlarged = (bounds.size.width.0 * self.scale_factor()).round() > width as f32;
+        self.paint_image_with_turns(bounds, corner_radii, data, 0, false, (quarter_turns & 3) | ((enlarged as u8) << 2))
     }
 
     fn paint_image_with_turns(

@@ -38,7 +38,7 @@ fn photo_box(native: (f32, f32), viewport: (i32, i32), zoom: f32) -> layout::Pag
 }
 
 fn fit_zoom(native: (f32, f32), viewport: (i32, i32)) -> f32 {
-    (viewport.0 as f32 / native.0).min(viewport.1 as f32 / native.1)
+    (viewport.0 as f32 / native.0).min(viewport.1 as f32 / native.1).min(1.0)
 }
 
 /// The regular pane's focal point before the photo gets its own floating window.
@@ -671,6 +671,10 @@ mod tests {
 
     #[test]
     fn fit_uses_both_axes_and_actual_size_uses_native_pixels_at_any_dpi() {
+        let small = (800., 600.);
+        let large = (1600, 1200);
+        let centered = photo_box(small, large, fit_zoom(small, large));
+        assert_eq!((centered.x, centered.y, centered.w, centered.h), (400, 300, 800, 600));
         let native = (6000.0, 4000.0);
         for dpi in [1.0, 1.25, 1.5, 2.0] {
             let vp = ((800.0 * dpi) as i32, (600.0 * dpi) as i32);

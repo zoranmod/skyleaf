@@ -49,3 +49,4 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   Window placement, DPI and resize notifications remain available throughout.
 - The Windows image shader uses the sprite's existing padding word to rotate texture
   coordinates by quarter turns. Rotated photos and native-resolution crops reuse their atlas allocation.
+  Magnified photo sprites use a cubic B-spline filter with samples confined to their atlas tile.

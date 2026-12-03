@@ -35,7 +35,7 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
 Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
 
 - Use **Left / Right** or the arrows at the sides to browse the folder in Explorer name order. **Home / End** jump to the first or last photo. The size bar shows the current photo’s place in the folder.
-- Turn the wheel to zoom around the pointer and drag to pan. **Ctrl+0** fits the photo. **Ctrl+1** displays one photo pixel per screen pixel. Double-click switches between the two.
+- Turn the wheel to zoom around the pointer and drag to pan. **Ctrl+0** fits the photo up to 100%, keeping smaller images centred at their original size. **Ctrl+1** displays one photo pixel per screen pixel. Double-click switches between the two.
 - **Ctrl+R / Ctrl+Shift+R** rotate the view. **Ctrl+C** copies the displayed orientation, and **Ctrl+P** opens the print preview. Right-click for **Show in folder**. **Delete** asks before moving the photo to the Recycle Bin.
 - **Ctrl+Shift+F** wraps the clean window around the photo. Pin and fade work here too. **Show page thumbnails** also controls the folder thumbnail strip.
 

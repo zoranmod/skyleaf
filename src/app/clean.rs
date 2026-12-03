@@ -440,7 +440,8 @@ impl Reader {
                 .or_else(|| self.t.layout.as_ref().map(|(_, l)| l.page_at(self.t.scroll.1.floor() as i32))).unwrap_or(0);
             if let (Some((_, sheet)), Some(c), Some(work)) = (self.paper_geometry(page), client_rect(hwnd), work_area(hwnd)) {
                 self.clean_padding = (0, 0);
-                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width(c), work), requested: false });
+                let width = self.photo_native_size().map_or(width(c), |(w, _)| width(c).min(w as i32));
+                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width, work), requested: false });
                 self.clean_work_height = height(work);
             }
         }
@@ -521,6 +522,7 @@ impl Reader {
         if let (Some(c), Some(work), Some((unit,sheet))) = (client_rect(hwnd), work_area(hwnd), self.paper_geometry(self.current_page())) {
             let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
                 |z| (unit * z).round() as i32);
+            let w = if self.t.photo.is_some() && new_zoom.is_none() { w.min(unit as i32) } else { w };
             let to = sheet.at(c.left + (width(c) - w) / 2, c.top, w, work);
             if to != c { native.post(Command::Client(to)); }
         }
