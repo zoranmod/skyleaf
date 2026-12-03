@@ -181,7 +181,11 @@ impl WindowsWindowInner {
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            lock.restore_from_minimized = lock.callbacks.request_frame.take();
+            // Skyleaf patch: Windows can send SIZE_MINIMIZED more than once. Keep
+            // the saved frame callback until the first real restore.
+            if let Some(callback) = lock.callbacks.request_frame.take() {
+                lock.restore_from_minimized = Some(callback);
+            }
             return Some(0);
         }
 

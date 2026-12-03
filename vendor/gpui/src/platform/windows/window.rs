@@ -506,8 +506,14 @@ impl WindowsWindow {
 
         // Failure to create a `WindowsWindowState` can cause window creation to fail,
         // so check the inner result first.
-        let this = context.inner.take().unwrap()?;
+        // Skyleaf patch: CreateWindowExW can fail before WM_NCCREATE initializes
+        // the Rust state (for example when the desktop heap is exhausted).
+        let this = context.inner.take().transpose()?;
         let hwnd = creation_result?;
+        let Some(this) = this else {
+            unsafe { let _ = DestroyWindow(hwnd); }
+            anyhow::bail!("Windows created a window without its initialization callback");
+        };
         // Skyleaf patch: subsequent fallible setup also owns a proper cleanup path.
         let window = Self(this);
         let this = &window.0;
@@ -989,7 +995,7 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
-#[implement(IDropTarget)]
+#[implement(IDropTarget, Agile = false)]
 struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
 
 impl WindowsDragDropHandler {
@@ -1027,16 +1033,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());
                 };
-                if idata.u.hGlobal.is_invalid() {
-                    return Ok(());
-                }
-                let hdrop = idata.u.hGlobal.0 as *mut HDROP;
                 let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(*hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
+                if idata.tymed == TYMED_HGLOBAL.0 as u32 && !idata.u.hGlobal.is_invalid() {
+                    with_file_names(HDROP(idata.u.hGlobal.0), |file_name| {
+                        if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+                            paths.push(path);
+                        }
+                    });
+                }
                 ReleaseStgMedium(&mut idata);
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)

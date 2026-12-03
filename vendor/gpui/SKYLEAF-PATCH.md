@@ -22,6 +22,11 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - The same Windows backend revokes its registered OLE drop target while the HWND is still valid,
   including when Windows destroys an owned popup first. A deferred GPUI close then skips the
   retired handle. Failed window initialization gets the same cleanup.
+- OLE file drops stay in the HWND's apartment. Drag-and-drop and clipboard file lists pass
+  the original `HDROP` handle to Windows to query file names. Clipboard strings are read
+  within the size reported by the clipboard, after a successful memory lock.
+- A native creation failure before `WM_NCCREATE` returns a window error. Repeated
+  `SIZE_MINIMIZED` notifications retain the frame callback needed to draw after restore.
 - `src/window.rs`, `src/platform.rs` and `src/platform/windows/{window,events,directx_renderer}.rs`
   add opt-in synchronized sizing for the clean paper window. A native size change lays out and
   presents the new scene together. If the app is already updating, the next paint uses the latest

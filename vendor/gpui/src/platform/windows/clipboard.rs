@@ -281,10 +281,7 @@ where
 }
 
 fn read_string_from_clipboard() -> Option<ClipboardEntry> {
-    let text = with_clipboard_data(CF_UNICODETEXT.0 as u32, |data_ptr, _| {
-        let pcwstr = PCWSTR(data_ptr as *const u16);
-        String::from_utf16_lossy(unsafe { pcwstr.as_wide() })
-    })?;
+    let text = clipboard_text(CF_UNICODETEXT.0 as u32)?;
     let Some(hash) = read_hash_from_clipboard() else {
         return Some(ClipboardEntry::String(ClipboardString::new(text)));
     };
@@ -320,9 +317,14 @@ fn read_hash_from_clipboard() -> Option<u64> {
 
 fn read_metadata_from_clipboard() -> Option<String> {
     unsafe { IsClipboardFormatAvailable(*CLIPBOARD_METADATA_FORMAT).ok()? };
-    with_clipboard_data(*CLIPBOARD_METADATA_FORMAT, |data_ptr, _size| {
-        let pcwstr = PCWSTR(data_ptr as *const u16);
-        String::from_utf16_lossy(unsafe { pcwstr.as_wide() })
+    clipboard_text(*CLIPBOARD_METADATA_FORMAT)
+}
+
+fn clipboard_text(format: u32) -> Option<String> {
+    with_clipboard_data(format, |data_ptr, size| {
+        let units = unsafe { std::slice::from_raw_parts(data_ptr.cast::<u16>(), size / 2) };
+        let end = units.iter().position(|&ch| ch == 0).unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..end])
     })
 }
 
@@ -346,14 +348,9 @@ fn read_image_for_type(format_number: u32, format: ImageFormat) -> Option<Clipbo
 }
 
 fn read_files_from_clipboard() -> Option<ClipboardEntry> {
-    let text = with_clipboard_data(CF_HDROP.0 as u32, |data_ptr, _size| {
-        let hdrop = HDROP(data_ptr);
-        let mut filenames = String::new();
-        with_file_names(hdrop, |file_name| {
-            filenames.push_str(&file_name);
-        });
-        filenames
-    })?;
+    let handle = unsafe { GetClipboardData(CF_HDROP.0 as u32).ok()? };
+    let mut text = String::new();
+    with_file_names(HDROP(handle.0), |file_name| text.push_str(&file_name));
     Some(ClipboardEntry::String(ClipboardString {
         text,
         metadata: None,
@@ -367,6 +364,7 @@ where
     let global = HGLOBAL(unsafe { GetClipboardData(format).ok() }?.0);
     let size = unsafe { GlobalSize(global) };
     let data_ptr = unsafe { GlobalLock(global) };
+    if data_ptr.is_null() { return None }
     let result = f(data_ptr, size);
     unsafe { GlobalUnlock(global).ok() };
     Some(result)
