@@ -12,6 +12,7 @@ Classes\.pdf\OpenWithProgids, Skyleaf\Capabilities, RegisteredApplications) plus
 #>
 param([string]$Exe = "$env:LOCALAPPDATA\Programs\Skyleaf\skyleaf.exe", [switch]$Remove, [switch]$NoSettings, [switch]$ShellOnly)
 
+$ErrorActionPreference = 'Stop'
 $classes = 'HKCU:\Software\Classes'
 $progId = 'Skyleaf.PDF'
 $imageId = 'Skyleaf.Image'
@@ -25,71 +26,87 @@ if (-not ('Skyleaf.Shell' -as [type])) {
     Add-Type -Namespace Skyleaf -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, System.IntPtr a, System.IntPtr b);'
 }
 
-# One common verb also works when the selection mixes photo and PDF associations. Use the
-# Registry API so the * class is literal; it must never expand into other applications' keys.
+# Explorer builds its selection menu from the association array of the selected files.
+# Give each supported extension the same verb and drop target, independent of its default app.
 $printClass = '{C84B84A6-86EB-49BD-8EC7-6459405C3E79}'
-$serverKey = "Software\Classes\CLSID\$printClass"
-$verbKey = 'Software\Classes\*\shell\Skyleaf.Print'
-$printParents = 'Software\Classes\*\shell','Software\Classes\*','Software\Classes\CLSID'
-$userKeys = [Microsoft.Win32.Registry]::CurrentUser
+$prefix = 'Software\Classes'
+$serverKey = "$prefix\CLSID\$printClass"
+$oldVerb = "$prefix\*\shell\Skyleaf.Print"
+$oldParents = "$prefix\*\shell","$prefix\*","$prefix\CLSID"
 $owner = 'Skyleaf.Print'
-function Get-PrintKeyOwner([string]$path) {
+$userKeys = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
+$base = "$prefix\SystemFileAssociations"
+$verbs = @($associations.Keys | Sort-Object | ForEach-Object { "$base\$_\shell\Skyleaf.Print" })
+
+function Read-KeyValue($path,$name) {
     $key = $userKeys.OpenSubKey($path)
-    if ($null -eq $key) { return $null }
-    try { return [string]$key.GetValue('SkyleafOwner', '') }
-    finally { $key.Dispose() }
+    if ($key) { try { return $key.GetValue($name) } finally { $key.Dispose() } }
 }
-function Set-PrintKey([string]$path, [hashtable]$entries) {
+function Test-Key($path) {
+    $key = $userKeys.OpenSubKey($path)
+    if (!$key) { return $false }
+    $key.Dispose()
+    return $true
+}
+function Write-Key($path,[hashtable]$values) {
     $key = $userKeys.CreateSubKey($path)
-    try { foreach ($entry in $entries.GetEnumerator()) { $key.SetValue($entry.Key, $entry.Value, 'String') } }
+    try { foreach ($item in $values.GetEnumerator()) { $key.SetValue($item.Key,$item.Value) } }
     finally { $key.Dispose() }
 }
-function Get-CreatedPrintParents {
-    $verb = $userKeys.OpenSubKey($verbKey)
-    if ($verb) {
-        try { return [int]$verb.GetValue('CreatedParents', '0') }
-        finally { $verb.Dispose() }
-    }
-    $flags = 0
-    for ($i = 0; $i -lt $printParents.Count; $i++) {
-        $key = $userKeys.OpenSubKey($printParents[$i])
-        if ($key) { $key.Dispose() } else { $flags = $flags -bor (1 -shl $i) }
-    }
-    return $flags
-}
-function Remove-EmptyPrintParent([string]$path) {
-    $key = $userKeys.OpenSubKey($path)
+function Clear-Key($path,[string[]]$names) {
+    $key = $userKeys.OpenSubKey($path,$true)
     if (!$key) { return }
-    try { $empty = $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0 }
-    finally { $key.Dispose() }
+    try {
+        foreach ($name in $names) { $key.DeleteValue($name,$false) }
+        $empty = !$key.ValueCount -and !$key.SubKeyCount
+    } finally { $key.Dispose() }
     if ($empty) { $userKeys.DeleteSubKey($path,$false) }
 }
-
-if (!$Remove) {
-    $Exe = (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).Path
-    foreach ($path in $serverKey,$verbKey) {
-        $previous = Get-PrintKeyOwner $path
-        if ($null -ne $previous -and $previous -ne $owner) { throw "Another registration already uses $path." }
+function Remove-PrintVerb($path) {
+    if ((Read-KeyValue $path 'SkyleafOwner') -cne $owner) { return }
+    if ((Read-KeyValue "$path\DropTarget" 'CLSID') -eq $printClass) {
+        Clear-Key "$path\DropTarget" @('CLSID')
     }
-    $createdParents = Get-CreatedPrintParents
-    & "$PSScriptRoot\thumbnail-registration.ps1" -Exe $Exe
-    $applies = ($associations.Keys | Sort-Object | ForEach-Object { 'System.FileExtension:="' + $_ + '"' }) -join ' OR '
-    Set-PrintKey $serverKey @{ '' = 'Skyleaf print selection'; SkyleafOwner = $owner }
-    Set-PrintKey "$serverKey\LocalServer32" @{ '' = ('"{0}" --print-drop-target' -f $Exe); ServerExecutable = $Exe }
-    Set-PrintKey $verbKey @{ '' = 'Print with Skyleaf'; MUIVerb = 'Print with Skyleaf'; MultiSelectModel = 'Player'; AppliesTo = $applies; Icon = ('"{0}",0' -f $Exe); SkyleafOwner = $owner; CreatedParents = [string]$createdParents }
-    Set-PrintKey "$verbKey\DropTarget" @{ CLSID = $printClass }
-} else {
-    $createdParents = if ((Get-PrintKeyOwner $verbKey) -ceq $owner) { Get-CreatedPrintParents } else { 0 }
-    & "$PSScriptRoot\thumbnail-registration.ps1" -Remove
-    foreach ($path in $verbKey,$serverKey) {
-        if ((Get-PrintKeyOwner $path) -ceq $owner) { $userKeys.DeleteSubKeyTree($path, $false) }
-    }
-    for ($i = 0; $i -lt $printParents.Count; $i++) {
-        if ($createdParents -band (1 -shl $i)) { Remove-EmptyPrintParent $printParents[$i] }
+    Clear-Key $path @('','MUIVerb','MultiSelectModel','Icon','AppliesTo','CreatedParents','SkyleafOwner')
+}
+# Only the known ancestor paths are ever eligible for cleanup. Record absence before creating
+# any keys so repeated registration and the migration from the wildcard verb stay reversible.
+$parents = @($oldParents) + @($base) + @($associations.Keys | ForEach-Object { "$base\$_"; "$base\$_\shell" })
+$created = @((Read-KeyValue $serverKey 'PrintCreatedParents') | Where-Object { $_ -and $parents -contains $_ })
+if ((Read-KeyValue $oldVerb 'SkyleafOwner') -ceq $owner) {
+    $bits = [int](Read-KeyValue $oldVerb 'CreatedParents')
+    for ($i=0; $i -lt $oldParents.Count; $i++) {
+        if ($bits -band (1 -shl $i)) { $created += $oldParents[$i] }
     }
 }
+if (!$Remove) {
+    $Exe = (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).Path
+    foreach ($path in @($serverKey) + $verbs) {
+        if ((Test-Key $path) -and (Read-KeyValue $path 'SkyleafOwner') -cne $owner) { throw "Another registration already uses $path." }
+    }
+    $created += @($parents | Where-Object { $_ -notin $oldParents[0..1] -and !(Test-Key $_) })
+    & "$PSScriptRoot\thumbnail-registration.ps1" -Exe $Exe
+    Write-Key $serverKey @{ ''='Skyleaf print selection'; SkyleafOwner=$owner; PrintCreatedParents=[string[]]@($created | Sort-Object -Unique) }
+    Write-Key "$serverKey\LocalServer32" @{ ''=('"{0}" --print-drop-target' -f $Exe); ServerExecutable=$Exe }
+    foreach ($path in $verbs) {
+        Write-Key $path @{ ''='Print with Skyleaf'; MUIVerb='Print with Skyleaf'; MultiSelectModel='Player'; Icon=('"{0}",0' -f $Exe); SkyleafOwner=$owner }
+        Write-Key "$path\DropTarget" @{ CLSID=$printClass }
+    }
+    Remove-PrintVerb $oldVerb
+    # The shared wildcard branch may already have become empty during migration.
+    foreach ($path in $oldParents[0..1]) { if ($created -contains $path) { Clear-Key $path @() } }
+} else {
+    & "$PSScriptRoot\thumbnail-registration.ps1" -Remove
+    foreach ($path in $verbs + $oldVerb) { Remove-PrintVerb $path }
+    if ((Read-KeyValue $serverKey 'SkyleafOwner') -ceq $owner) {
+        Clear-Key "$serverKey\LocalServer32" @('','ServerExecutable')
+        Clear-Key $serverKey @('','SkyleafOwner','PrintCreatedParents')
+    }
+    foreach ($path in ($created | Sort-Object Length -Descending)) { Clear-Key $path @() }
+}
+$userKeys.Dispose()
 if ($ShellOnly) {
-    [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)
     return
 }
 
@@ -103,7 +120,7 @@ if ($Remove) {
     Remove-Item 'HKCU:\Software\Skyleaf' -Recurse -ErrorAction SilentlyContinue
     Remove-ItemProperty 'HKCU:\Software\RegisteredApplications' -Name 'Skyleaf' -ErrorAction SilentlyContinue
     Remove-Item $shortcut -ErrorAction SilentlyContinue
-    [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)
     'Skyleaf unregistered.'
     return
 }
@@ -154,6 +171,6 @@ $lnk.IconLocation = "$Exe,0"
 $lnk.Description = 'PDF reader and photo viewer'
 $lnk.Save()
 
-[Skyleaf.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)  # file associations changed
+[Skyleaf.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)  # file associations changed
 "Skyleaf registered: $Exe"
 if (-not $NoSettings) { Start-Process 'ms-settings:defaultapps?registeredAppUser=Skyleaf' }

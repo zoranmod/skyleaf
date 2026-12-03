@@ -133,6 +133,9 @@ supported by the installed WIC codecs. Select PDFs or photos, then choose **Prin
 contact sheets, standard photo sizes, crop or fit, and a preview of each sheet. Use
 **Printer settings** for the paper and quality options supplied by the driver.
 
+The classic menu uses per-extension registrations in the current user's 64-bit Classes registry.
+Run registration under the same Windows account that runs Explorer. Re-run it after moving the portable folder.
+
 Run `.\tools\register.ps1 -ShellOnly -Remove` to remove these two integrations.
 
 ## Build and run
