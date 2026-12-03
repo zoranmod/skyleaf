@@ -76,13 +76,13 @@ impl Orientation {
     }
 }
 
-pub(super) struct Frame {
+pub(super) struct Frame<Backing = File> {
     frame: IWICBitmapFrameDecode,
-    _file: File, // The decoder borrows this handle, so release its frame first.
+    pub(super) file: Backing, // Release the decoder frame before the backing file or stream.
     pub raw_size: (u32, u32),
     pub orientation: Orientation,
 }
-impl Frame {
+impl<Backing> Frame<Backing> {
     pub fn size(&self) -> (u32, u32) {
         self.orientation.size(self.raw_size)
     }
@@ -129,11 +129,24 @@ impl Codec {
         let decoder = unsafe {
             self.factory.CreateDecoderFromFileHandle(file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
         }?;
+        self.frame(decoder, file, png_tag, path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")))
+    }
+
+    // The Explorer worker receives bytes from a Shell stream. Its memory stream
+    // owns a copy that stays valid until CopyPixels and the decoder have finished.
+    #[allow(dead_code)]
+    pub fn open_bytes(&self, bytes: &[u8]) -> Result<Frame<windows::Win32::System::Com::IStream>> {
+        let stream = unsafe { windows::Win32::UI::Shell::SHCreateMemStream(Some(bytes)) }.ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+        let decoder = unsafe { self.factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }?;
+        self.frame(decoder, stream, png_orientation(&mut std::io::Cursor::new(bytes)), bytes.starts_with(&[0, 0, 1, 0]))
+    }
+
+    fn frame<B>(&self, decoder: IWICBitmapDecoder, file: B, png_tag: Option<u16>, ico: bool) -> Result<Frame<B>> {
         let mut frame = unsafe { decoder.GetFrame(0) }?;
         let mut raw_size = (0, 0);
         unsafe { frame.GetSize(&mut raw_size.0, &mut raw_size.1) }?;
         // An ICO usually starts with its 16-pixel icon. Use its largest embedded frame.
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")) {
+        if ico {
             let frames = unsafe { decoder.GetFrameCount() }?;
             for i in 1..frames {
                 let next = unsafe { decoder.GetFrame(i) }?;
@@ -164,7 +177,7 @@ impl Codec {
             })
             .or(png_tag)
             .unwrap_or(1);
-        Ok(Frame { frame, _file: file, raw_size, orientation: Orientation::exif(orientation) })
+        Ok(Frame { frame, file, raw_size, orientation: Orientation::exif(orientation) })
     }
 
     fn bgra(&self, source: &IWICBitmapSource) -> Result<IWICBitmapSource> {
@@ -178,7 +191,7 @@ impl Codec {
         converter.cast()
     }
 
-    pub fn decode(&self, frame: &Frame, region: Option<Region>, max: Option<(u32, u32)>, turns: u8) -> Result<Pixels> {
+    pub fn decode(&self, frame: &Frame<impl Sized>, region: Option<Region>, max: Option<(u32, u32)>, turns: u8) -> Result<Pixels> {
         let orientation = frame.orientation.turn(turns);
         let full = orientation.size(frame.raw_size);
         let region = region.unwrap_or(Region { x: 0, y: 0, width: full.0, height: full.1 });
@@ -258,7 +271,7 @@ fn orientation_tag(value: &PROPVARIANT) -> Option<u16> {
 
 /// Older versions of the WIC PNG reader leave the standard eXIf chunk opaque. Inspect
 /// only its TIFF orientation tag. Pixel data always stays in the Windows codec.
-fn png_orientation(file: &mut File) -> Option<u16> {
+fn png_orientation(file: &mut (impl std::io::Read + Seek)) -> Option<u16> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     let mut r = BufReader::new(file);
     let mut header = [0; 8];

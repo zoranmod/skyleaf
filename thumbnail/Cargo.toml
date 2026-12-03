@@ -1,0 +1,12 @@
+[package]
+name = "skyleaf-thumbnail"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+# Keep Cargo's profile-dependent artifact distinct from the always-unwinding
+# skyleaf_thumbnail.dll that the worker build stages for Explorer.
+name = "skyleaf_thumbnail_com"
+crate-type = ["cdylib"]

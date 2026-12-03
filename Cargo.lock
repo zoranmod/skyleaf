@@ -4146,6 +4146,18 @@ dependencies = [
  "resvg",
  "smallvec",
  "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "skyleaf-thumbnail"
+version = "0.1.0"
+
+[[package]]
+name = "skyleaf-thumbnail-worker"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

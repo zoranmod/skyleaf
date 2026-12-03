@@ -1,0 +1,19 @@
+[package]
+name = "skyleaf-thumbnail-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+
+# Run the DLL's boundary checks with the ordinary workspace test command.
+[[test]]
+name = "thumbnail_com"
+path = "../src/lib.rs"
+
+[dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Storage_FileSystem", "Win32_System_Com",
+    "Win32_System_Com_Marshal", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Variant", "Win32_UI_Shell",
+]
