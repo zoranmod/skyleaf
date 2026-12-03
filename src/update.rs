@@ -416,7 +416,36 @@ fn swap(new: &Path, dir: &Path, backup: &Path) -> Result<(), String> {
 
 pub fn clean_up() {
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return };
+    legacy_cleanup(&dir);
     cleanup_in(&dir);
+}
+
+/// Updaters up to 0.9.0 set the old files aside beside the new ones as `<name>.skyleaf-old`
+/// (or `.skyleaf-old2`..`9`). Only such a file whose own `<name>` is there beside it goes, in
+/// Skyleaf's own folders: a user's file that merely has that ending in its name stays.
+fn legacy_cleanup(dir: &Path) {
+    for sub in ["", "licenses", "licenses/pdfium", "tools"] {
+        let folder = dir.join(sub);
+        let Ok(list) = std::fs::read_dir(&folder) else { continue };
+        for entry in list.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(i) = name.rfind(".skyleaf-old") else { continue };
+            let tail = &name[i + ".skyleaf-old".len()..];
+            if !(tail.is_empty() || (tail.len() == 1 && tail.as_bytes()[0].is_ascii_digit())) {
+                continue;
+            }
+            let path = entry.path();
+            let plain = folder.join(&name[..i]);
+            if i > 0 && plain.is_file() && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    // (a stopped download of those versions)
+    let old_stage = dir.join(".skyleaf-update");
+    if std::fs::symlink_metadata(&old_stage).is_ok_and(|m| m.is_dir() && !is_redirect(&m)) && old_stage.join("Skyleaf").is_dir() {
+        let _ = std::fs::remove_dir_all(old_stage);
+    }
 }
 
 fn cleanup_in(dir: &Path) {
@@ -751,6 +780,25 @@ pub mod json {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn old_updaters_leftovers_go_but_user_files_stay() {
+        let root = std::env::temp_dir().join(format!("skyleaf-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("licenses")).unwrap();
+        for f in ["skyleaf.exe", "skyleaf.exe.skyleaf-old", "pdfium.dll", "pdfium.dll.skyleaf-old2",
+                  "licenses/a.txt", "licenses/a.txt.skyleaf-old", "lonely.skyleaf-old", "x.pdf", "x.pdf.skyleaf-old copy"] {
+            std::fs::write(root.join(f), b"1").unwrap();
+        }
+        legacy_cleanup(&root);
+        for gone in ["skyleaf.exe.skyleaf-old", "pdfium.dll.skyleaf-old2", "licenses/a.txt.skyleaf-old"] {
+            assert!(!root.join(gone).exists(), "{gone}");
+        }
+        for kept in ["skyleaf.exe", "pdfium.dll", "licenses/a.txt", "lonely.skyleaf-old", "x.pdf.skyleaf-old copy"] {
+            assert!(root.join(kept).exists(), "{kept}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
 
     #[test]
