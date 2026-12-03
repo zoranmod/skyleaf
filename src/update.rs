@@ -4,7 +4,7 @@
 //! "Skyleaf/<version>" as the client name. Installing downloads that release's zip, checks it
 //! against the SHA-256 published next to it (`<zip>.sha256`), unpacks it beside the app and swaps
 //! the files in: a running exe and a loaded DLL may be renamed on Windows, so the old ones step
-//! aside as `*.skyleaf-old` (deleted at the next start) and the new ones take their names. If any
+//! into a private staging directory, and the new ones take their names. If any
 //! step fails, what was swapped is put back. Settings and positions live in %APPDATA% and are never
 //! touched. Then Skyleaf starts again with the same files open.
 //!
@@ -19,8 +19,8 @@ use windows::core::{HSTRING, PCWSTR};
 pub const REPO: &str = "zoranmod/skyleaf";
 /// The releases page (opened when Skyleaf can't install by itself).
 pub const PAGE: &str = "https://github.com/zoranmod/skyleaf/releases/latest";
-const STAGE: &str = ".skyleaf-update";
-const OLD: &str = ".skyleaf-old";
+const STAGE: &str = ".skyleaf-maintenance";
+const OWNER: &[u8] = b"Skyleaf update workspace v1";
 /// The most a release zip may be (it is about 7 MB).
 const MAX_ZIP: usize = 64 << 20;
 
@@ -216,15 +216,54 @@ pub fn app_dir() -> Option<PathBuf> {
     if !dir.join("pdfium.dll").is_file() {
         return None;
     }
-    let probe = dir.join(".skyleaf-write-test");
-    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok.then_some(dir)
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    let probe = dir.join(format!(".skyleaf-write-test-{}", std::process::id()));
+    // Windows removes only this newly created file when the probe handle closes.
+    std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(probe).ok()?;
+    Some(dir)
+}
+
+/// The marker doubles as an exclusive lock for update and cleanup, including across processes.
+fn maintenance(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    let stage = dir.join(STAGE);
+    let fresh = create && match std::fs::create_dir(&stage) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).share_mode(0);
+    let mut file = opts.create_new(fresh).open(stage.join("owner"))?;
+    if fresh {
+        file.write_all(OWNER)?;
+    } else {
+        let mut magic = [0; OWNER.len()];
+        file.read_exact(&mut magic)?;
+        if magic != OWNER { return Err(std::io::Error::other("unrecognized update directory")); }
+    }
+    Ok(file)
+}
+
+pub struct Download {
+    root: PathBuf,
+    _lock: std::fs::File,
+    preserve: bool,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        if !self.preserve { let _ = std::fs::remove_dir_all(&self.root); }
+    }
 }
 
 /// Downloads, checks and unpacks `rel` beside the app; `progress(done, total)` returns false to
 /// stop. Gives the unpacked folder (with skyleaf.exe in it).
-pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
+pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Download, String> {
+    let lock = maintenance(dir, true).map_err(|e| format!("Update directory is unavailable ({e})"))?;
     let sha = get(&rel.sha_url, 4096, true, &mut |_, _| true)?;
     if sha.status != 200 {
         return Err(format!("The checksum couldn't be downloaded ({})", sha.status));
@@ -240,9 +279,10 @@ pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) ->
     if sha256_hex(&zip.body) != expected {
         return Err("The download doesn't match its checksum, so it wasn't installed".into());
     }
-    let stage = dir.join(STAGE);
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage).map_err(|e| format!("Couldn't unpack the update ({e})"))?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let stage = dir.join(STAGE).join(format!("update-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&stage).map_err(|e| format!("Couldn't create the update directory ({e})"))?;
+    let download = Download { root: stage.clone(), _lock: lock, preserve: false };
     let file = stage.join("update.zip");
     std::fs::write(&file, &zip.body).map_err(|e| format!("Couldn't unpack the update ({e})"))?;
     unzip(&file, &stage)?;
@@ -251,7 +291,7 @@ pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) ->
     if !new.join("skyleaf.exe").is_file() || !new.join("pdfium.dll").is_file() {
         return Err("The update is missing its files".into());
     }
-    Ok(new)
+    Ok(download)
 }
 
 /// Windows' own tar (in System32 since Windows 10 1803) reads zips; it refuses paths that leave
@@ -291,23 +331,17 @@ fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Where `p` steps aside to: `<name>.skyleaf-old`, or `.skyleaf-old2`… when an earlier one is
-/// still in use (a Skyleaf from before the last update still running).
-fn old_name(p: &Path) -> Option<PathBuf> {
-    (1..10).find_map(|n| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(OLD);
-        if n > 1 {
-            s.push(n.to_string());
-        }
-        let old = PathBuf::from(s);
-        let _ = std::fs::remove_file(&old);
-        (!old.exists()).then_some(old)
-    })
+pub fn install(mut download: Download, dir: &Path) -> Result<(), String> {
+    let backup = download.root.join("previous");
+    download.preserve = true;
+    swap(&download.root.join("Skyleaf"), dir, &backup)?;
+    // A missing completion marker preserves backups if the process dies during a swap.
+    let _ = std::fs::write(download.root.join("complete"), OWNER);
+    // Cleanup retries on the next launch, after the old mapped binaries are released.
+    Ok(())
 }
 
-/// Swaps the unpacked files into `dir`; on any failure puts back what was swapped.
-pub fn install(new: &Path, dir: &Path) -> Result<(), String> {
+fn swap(new: &Path, dir: &Path, backup: &Path) -> Result<(), String> {
     let list = files(new).map_err(|e| format!("Couldn't install the update ({e})"))?;
     // the program itself last: if anything before it fails, the old one still runs as it was
     let mut list = list;
@@ -318,10 +352,15 @@ pub fn install(new: &Path, dir: &Path) -> Result<(), String> {
     for rel in &list {
         let (from, to) = (new.join(rel), dir.join(rel));
         let old = if to.exists() {
-            let Some(old) = old_name(&to) else {
-                fail = Some(std::io::Error::other("an old file is in use"));
+            let old = backup.join(rel);
+            if !to.is_file() || old.exists() {
+                fail = Some(std::io::Error::other("the update destination is occupied"));
                 break;
-            };
+            }
+            if let Err(e) = std::fs::create_dir_all(old.parent().unwrap_or(backup)) {
+                fail = Some(e);
+                break;
+            }
             if let Err(e) = std::fs::rename(&to, &old) {
                 fail = Some(e);
                 break;
@@ -349,20 +388,33 @@ pub fn install(new: &Path, dir: &Path) -> Result<(), String> {
                 let _ = std::fs::rename(old, &to);
             }
         }
-        return Err(format!("Couldn't install the update ({e}); Skyleaf is as it was"));
+        return Err(format!("Couldn't install the update ({e}); any remaining backups are in {}", backup.display()));
     }
-    let _ = std::fs::remove_dir_all(dir.join(STAGE));
     Ok(())
 }
 
-/// At start: the files an update set aside (and a stage left by a stopped download) go.
 pub fn clean_up() {
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return };
-    let _ = std::fs::remove_dir_all(dir.join(STAGE));
-    if let Ok(list) = files(&dir) {
-        for rel in list {
-            if rel.to_string_lossy().contains(OLD) {
-                let _ = std::fs::remove_file(dir.join(rel));
+    cleanup_in(&dir);
+}
+
+fn cleanup_in(dir: &Path) {
+    let Ok(_lock) = maintenance(dir, false) else { return };
+    if let Ok(list) = std::fs::read_dir(dir.join(STAGE)) {
+        for entry in list.flatten() {
+            if entry.file_name().to_string_lossy().starts_with("update-")
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && std::fs::read(entry.path().join("complete")).is_ok_and(|s| s == OWNER)
+            {
+                let path = entry.path();
+                // Keep the receipt until every mapped DLL or executable can be removed.
+                for name in ["previous", "Skyleaf"] {
+                    let _ = std::fs::remove_dir_all(path.join(name));
+                }
+                if !path.join("previous").exists() && !path.join("Skyleaf").exists() {
+                    let _ = std::fs::remove_file(path.join("complete"));
+                    let _ = std::fs::remove_dir(path);
+                }
             }
         }
     }
@@ -721,6 +773,29 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_only_reclaims_completed_updates_while_idle() {
+        let root = std::env::temp_dir().join(format!("skyleaf-clean-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let user_file = root.join("drawing.skyleaf-old copy.pdf");
+        std::fs::write(&user_file, b"keep").unwrap();
+        let stage = root.join(STAGE);
+        let lock = maintenance(&root, true).unwrap();
+        let active = stage.join("update-active");
+        let completed = stage.join("update-done");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&completed).unwrap();
+        std::fs::write(completed.join("complete"), OWNER).unwrap();
+        cleanup_in(&root);
+        assert!(completed.exists());
+        drop(lock);
+        cleanup_in(&root);
+        assert!(!completed.exists());
+        assert!(active.exists());
+        assert_eq!(std::fs::read(user_file).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn swaps_files_in_and_back() {
         let root = std::env::temp_dir().join(format!("skyleaf-upd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -732,17 +807,17 @@ mod tests {
         std::fs::write(new.join("skyleaf.exe"), "new exe").unwrap();
         std::fs::write(new.join("licenses").join("a.txt"), "new a").unwrap();
         std::fs::write(new.join("licenses").join("b.txt"), "new b").unwrap();
-        install(&new, &app).unwrap();
+        swap(&new, &app, &root.join("backup")).unwrap();
         assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
         assert_eq!(std::fs::read_to_string(app.join("licenses").join("b.txt")).unwrap(), "new b");
-        assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe.skyleaf-old")).unwrap(), "old exe");
+        assert_eq!(std::fs::read_to_string(root.join("backup/skyleaf.exe")).unwrap(), "old exe");
         // a swap that fails half way puts everything back
         std::fs::create_dir_all(new.join("sub")).unwrap();
         std::fs::write(new.join("skyleaf.exe"), "newer exe").unwrap();
         std::fs::write(new.join("sub").join("x.txt"), "x").unwrap();
         std::fs::write(app.join("sub"), "a file where a folder goes").unwrap();
         std::fs::write(new.join("licenses").join("a.txt"), "newer a").unwrap();
-        assert!(install(&new, &app).is_err());
+        assert!(swap(&new, &app, &root.join("backup2")).is_err());
         assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
         assert_eq!(std::fs::read_to_string(app.join("licenses").join("a.txt")).unwrap(), "new a");
         let _ = std::fs::remove_dir_all(&root);

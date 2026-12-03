@@ -161,10 +161,19 @@ impl Positions {
     /// then replaces it (never half written).
     pub fn save(&mut self) {
         let Some(f) = file() else { return };
-        let merged = self.merged_into(Positions::load());
         if let Some(dir) = f.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Serialize the complete read/merge/replace across independent reader processes.
+        let Ok(lock) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(f.with_extension("lock")) else { return };
+        if lock.lock().is_err() { return }
+        let disk = match std::fs::read_to_string(&f) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => return,
+        };
+        let merged = self.merged_into(disk);
         let tmp = f.with_extension(format!("txt.{}", std::process::id()));
         if std::fs::write(&tmp, merged.text()).is_ok() && std::fs::rename(&tmp, &f).is_ok() {
             *self = merged;

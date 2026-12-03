@@ -14,7 +14,7 @@ pub(super) enum UpdateState {
     Checking,
     UpToDate,
     /// Found; `auto` when the daily check found it (it may then be skipped).
-    Available { rel: Release, auto: bool },
+    Available { rel: Release, auto: bool, can_install: bool },
     Downloading { rel: Release, done: u64, total: u64 },
     Failed { text: String },
     /// Installed: Skyleaf is closing to start the new version.
@@ -82,16 +82,18 @@ impl Reader {
         }
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(update::latest());
+            let result = update::latest();
+            let can_install = result.as_ref().is_ok_and(|r| update::is_newer(&r.version, update::current())) && update::app_dir().is_some();
+            let _ = tx.send((result, can_install));
         });
         cx.spawn(async move |this, cx| {
-            let Ok(answer) = rx.recv_async().await else { return };
-            let _ = this.update(cx, |r, cx| r.got_latest(answer, auto, seq, cx));
+            let Ok((answer, can_install)) = rx.recv_async().await else { return };
+            let _ = this.update(cx, |r, cx| r.got_latest(answer, auto, seq, can_install, cx));
         })
         .detach();
     }
 
-    fn got_latest(&mut self, answer: Result<Release, String>, auto: bool, seq: u64, cx: &mut Context<Self>) {
+    fn got_latest(&mut self, answer: Result<Release, String>, auto: bool, seq: u64, can_install: bool, cx: &mut Context<Self>) {
         if seq != self.update_seq {
             return; // (the card was closed, or another check started)
         }
@@ -106,7 +108,7 @@ impl Reader {
                 if auto && rel.version == self.settings.update_skip {
                     None
                 } else {
-                    card(UpdateState::Available { rel, auto })
+                    card(UpdateState::Available { rel, auto, can_install })
                 }
             }
             Ok(_) if !auto => card(UpdateState::UpToDate),
@@ -180,7 +182,7 @@ impl Reader {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(String::new());
                 }
-                update::install(&new, &dir)
+                update::install(new, &dir)
             });
             let _ = tx.send(Step::Done(result));
         });
@@ -340,8 +342,8 @@ impl Reader {
                             .child(self.card_button("upd-ok", "OK".into(), t, cx, |r, cx| r.close_update(cx))),
                     );
             }
-            UpdateState::Available { rel, auto } => {
-                let can_install = update::app_dir().is_some();
+            UpdateState::Available { rel, auto, can_install } => {
+                let can_install = *can_install;
                 let notes = rel.notes.trim();
                 card = card
                     .child(title(format!("Skyleaf {} is here", rel.version)))
