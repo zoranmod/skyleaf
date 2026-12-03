@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Skyleaf"
       VALUE "FileDescription", "Skyleaf PDF reader"
-      VALUE "FileVersion", "0.8.0"
+      VALUE "FileVersion", "0.9.0"
       VALUE "InternalName", "skyleaf"
       VALUE "OriginalFilename", "skyleaf.exe"
       VALUE "ProductName", "Skyleaf"
-      VALUE "ProductVersion", "0.8.0"
+      VALUE "ProductVersion", "0.9.0"
     END
   END
   BLOCK "VarFileInfo"
