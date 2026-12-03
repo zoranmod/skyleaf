@@ -7,6 +7,8 @@
 use super::*;
 use crate::pdf::PreviewReq;
 use crate::printers::{Paper, Printer, Setup};
+use crate::print::batch::{self, Layout as PhotoLayout, Plan, Source};
+use std::sync::atomic::{AtomicBool,Ordering};
 
 pub(super) enum Printers {
     Loading,
@@ -42,6 +44,23 @@ pub(super) enum Range {
     Incomplete,
     Format,
     Beyond,
+    TooMany,
+}
+
+struct Selection {
+    files: Option<Arc<Vec<Source>>>,
+    count: usize,
+    photos: bool,
+    layout: PhotoLayout,
+    crop: bool,
+    plan: Option<Arc<Plan>>,
+    key: Option<(Paper, PhotoLayout, bool, u32)>,
+    revision: u64,
+    loading_preview: bool,
+    source_error: Option<String>,
+    layout_error: Option<String>,
+    cancel: Arc<AtomicBool>,
+    spooling: bool,
 }
 
 /// Numbers for the dialog's questions to printers, unique across every dialog opened (a late
@@ -77,6 +96,8 @@ pub(super) struct PrintDialog {
     list_closed: Option<Instant>,
     /// The driver's dialog is open, or the printer is being reached to print.
     busy: bool,
+    batch: Option<Selection>,
+    submit_error: Option<String>,
     wheel: f32,
 }
 
@@ -102,9 +123,19 @@ pub(super) fn parse_range(text: &str, count: u32) -> Range {
         return Range::Format;
     }
     // dashes as '-', no spaces around them, then items between commas, semicolons or spaces
-    let mut norm = t.replace(['–', '—'], "-");
-    while norm.contains(" -") || norm.contains("- ") {
-        norm = norm.replace(" -", "-").replace("- ", "-");
+    let normal = t.replace(['–', '—'], "-");
+    let mut norm = String::with_capacity(normal.len());
+    let mut space = false;
+    for c in normal.chars() {
+        if c == ' ' {
+            space = true;
+            continue;
+        }
+        if space && c != '-' && !norm.ends_with('-') {
+            norm.push(' ');
+        }
+        norm.push(c);
+        space = false;
     }
     let mut out = vec![];
     for item in norm.split([',', ';', ' ']).filter(|s| !s.is_empty()) {
@@ -121,6 +152,9 @@ pub(super) fn parse_range(text: &str, count: u32) -> Range {
         if a == 0 || b == 0 || a > count || b > count {
             return Range::Beyond;
         }
+        if usize::try_from(a.abs_diff(b)).unwrap_or(usize::MAX).saturating_add(1) > 1_000_000usize.saturating_sub(out.len()) {
+            return Range::TooMany;
+        }
         out.extend((a.min(b)..=a.max(b)).map(|p| p - 1));
     }
     if out.is_empty() { Range::Incomplete } else { Range::Ok(out) }
@@ -128,8 +162,20 @@ pub(super) fn parse_range(text: &str, count: u32) -> Range {
 
 fn summary(setup: &Setup, paper: &Paper) -> String {
     let (form, two_sided) = setup.form();
-    let orient = if paper.size.0 > paper.size.1 { "Landscape" } else { "Portrait" };
-    let mut s = if form.is_empty() { orient.to_string() } else { format!("{form} · {orient}") };
+    let orient = if i64::from(paper.size.0) * i64::from(paper.dpi.1) > i64::from(paper.size.1) * i64::from(paper.dpi.0) {
+        "Landscape"
+    } else {
+        "Portrait"
+    };
+    let mut s = if form.is_empty() {
+        format!(
+            "{:.0} × {:.0} mm · {orient}",
+            25.4 * f64::from(paper.size.0) / f64::from(paper.dpi.0),
+            25.4 * f64::from(paper.size.1) / f64::from(paper.dpi.1)
+        )
+    } else {
+        format!("{form} · {orient}")
+    };
     if two_sided {
         s.push_str(" · Two-sided");
     }
@@ -145,6 +191,46 @@ fn caps_of(setup: Setup) -> Option<Caps> {
 }
 
 impl PrintDialog {
+    fn page_count(&self) -> usize {
+        match (&self.mode, &self.range) {
+            (PagesMode::All, _) => self.count as usize,
+            (PagesMode::Current, _) => usize::from(self.count > 0),
+            (PagesMode::Custom, Range::Ok(v)) => v.len(),
+            _ => 0,
+        }
+    }
+    fn page_at(&self, n: usize) -> Option<u32> {
+        match (&self.mode, &self.range) {
+            (PagesMode::All, _) if n < self.count as usize => Some(n as u32),
+            (PagesMode::Current, _) if n == 0 && self.count > 0 => Some(self.current),
+            (PagesMode::Custom, Range::Ok(v)) => v.get(n).copied(),
+            _ => None,
+        }
+    }
+    fn replan(&mut self) {
+        let Some(paper) = self.caps().map(|c| c.paper) else { return };
+        let Some(b) = &mut self.batch else { return };
+        let Some(files) = &b.files else { return };
+        let key = (paper, b.layout, b.crop, self.copies);
+        if b.key == Some(key) {
+            return;
+        }
+        b.key = Some(key);
+        b.revision = next_seq();
+        self.asked = None;
+        self.failed = None;
+        self.submit_error = None;
+        b.layout_error = None;
+        b.plan = match Plan::new(files.clone(), paper, b.layout, b.crop, self.copies) {
+            Ok(plan) => Some(Arc::new(plan)),
+            Err(e) => {
+                b.layout_error = Some(e);
+                None
+            }
+        };
+        self.count = b.plan.as_ref().map_or(0, |p| p.sheets as u32);
+        self.shown = self.shown.min(self.count.saturating_sub(1) as usize);
+    }
     fn pages(&self) -> Vec<u32> {
         match (&self.mode, &self.range) {
             (PagesMode::All, _) => (0..self.count).collect(),
@@ -166,17 +252,69 @@ impl PrintDialog {
     }
 
     fn can_print(&self) -> bool {
-        self.caps().is_some() && !self.pages().is_empty() && !self.busy
+        self.caps().is_some() && self.page_count()!=0 && !self.busy
     }
 }
 
 impl Reader {
     /// Ctrl+P, the print button: the dialog for the document shown.
     pub(super) fn open_print(&mut self, cx: &mut Context<Self>) {
-        let count = if self.t.photo.is_some() { 1 } else if let Some(doc) = &self.t.doc {
+        if let Some(photo)=&self.t.photo { self.open_selection(vec![photo.path.clone()],self.t.rot,cx);return }
+        let count = if let Some(doc) = &self.t.doc {
             doc.pages.len() as u32
         } else { return };
         let current = (self.current_page() as u32).min(count.saturating_sub(1));
+        self.begin_print(count,current,None,cx);
+    }
+
+    pub(super) fn open_print_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.open_selection(paths, 0, cx);
+    }
+
+    fn open_selection(&mut self, paths: Vec<PathBuf>, turns: u8, cx: &mut Context<Self>) {
+        let count = paths.len();
+        let pdf = paths.iter().any(|p| !crate::photo::is_photo(p));
+        let photos = paths.iter().any(|p| crate::photo::is_photo(p));
+        let batch = Selection {
+            files: None,
+            count,
+            photos,
+            layout: PhotoLayout::Full,
+            crop: false,
+            plan: None,
+            key: None,
+            revision: next_seq(),
+            loading_preview: false,
+            source_error: None,
+            layout_error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            spooling: false,
+        };
+        self.begin_print(0, 0, Some(batch), cx);
+        let dialog = self.print.as_ref().unwrap().dialog;
+        let rx = self.worker.print_work(pdf, move |api| batch::inspect(api, paths, turns));
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("The print worker stopped.".into()));
+            let _ = this.update(cx, |r, cx| {
+                if let Some(d) = r.print.as_mut().filter(|d| d.dialog == dialog)
+                    && let Some(b) = &mut d.batch
+                {
+                    match result {
+                        Ok(v) => b.files = Some(v),
+                        Err(e) => b.source_error = Some(e),
+                    }
+                    d.replan();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn begin_print(&mut self,count:u32,current:u32,batch:Option<Selection>,cx:&mut Context<Self>) {
         self.range_input.update(cx, |i, cx| i.set_text(&(current + 1).to_string(), cx));
         self.print = Some(PrintDialog {
             doc_id: self.t.doc_id,
@@ -200,18 +338,21 @@ impl Reader {
             failed: None,
             list_closed: None,
             busy: false,
+            batch,
+            submit_error: None,
             wheel: 0.0,
         });
         self.menu = None;
         self.focus_print = true;
         let (tx, rx) = flume::bounded(1);
+        let dialog=self.print.as_ref().unwrap().dialog;
         std::thread::spawn(move || {
             let _ = tx.send(crate::printers::list());
         });
         cx.spawn(async move |this, cx| {
             let list = rx.recv_async().await.ok();
             let _ = this.update(cx, |r, cx| {
-                let Some(d) = &mut r.print else { return };
+                let Some(d) = r.print.as_mut().filter(|d|d.dialog==dialog) else { return };
                 d.printers = match list {
                     Some(l) if !l.is_empty() => Printers::Ready(l),
                     Some(_) => Printers::Ready(vec![]),
@@ -225,11 +366,15 @@ impl Reader {
     }
 
     pub(super) fn close_print(&mut self, cx: &mut Context<Self>) {
+        if let Some(b)=self.print.as_ref().and_then(|d|d.batch.as_ref()).filter(|b|b.spooling) {
+            b.cancel.store(true,Ordering::Release);cx.notify();return;
+        }
         if let Some(d) = self.print.take() {
             if let Some((_, img)) = d.preview {
                 self.to_drop.push(img);
             }
             self.focus_doc = true;
+            if self.print_only {cx.quit();}
             cx.notify();
         }
     }
@@ -268,6 +413,7 @@ impl Reader {
             let _ = this.update(cx, |r, cx| {
                 let Some(d) = &mut r.print else { return };
                 if d.seq == seq {
+                    if let Some(c)=&caps { d.color=c.setup.preferred_color(); }
                     d.caps = caps.map_or(CapsState::Failed, CapsState::Ready);
                     cx.notify();
                 }
@@ -282,6 +428,7 @@ impl Reader {
         let Some(owner) = backdrop::hwnd(window).map(|h| h.0 as isize) else { return };
         let Some(d) = &mut self.print else { return };
         let Some(setup) = d.caps().map(|c| c.setup.clone()) else { return };
+        let color=d.color_on();
         if d.busy {
             return;
         }
@@ -291,16 +438,17 @@ impl Reader {
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(setup.edit(owner).and_then(caps_of));
+            let _ = tx.send(setup.edit(owner,color).and_then(caps_of));
         });
         cx.spawn(async move |this, cx| {
             let caps = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
                 let Some(d) = &mut r.print else { return };
-                d.busy = false;
                 if d.seq == seq {
+                    d.busy = false;
                     if let Some(c) = caps {
+                        d.color=c.setup.preferred_color();
                         d.caps = CapsState::Ready(c);
                     }
                 }
@@ -322,10 +470,13 @@ impl Reader {
 
     fn set_pages_mode(&mut self, mode: PagesMode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.print else { return };
-        let before = d.pages().get(d.shown).copied();
+        let before = d.page_at(d.shown);
         d.mode = mode;
-        let pages = d.pages();
-        d.shown = before.and_then(|p| pages.iter().position(|&q| q == p)).unwrap_or(0);
+        d.shown = match (before,mode,&d.range) {
+            (Some(n),PagesMode::All,_)=>n as usize,
+            (Some(n),PagesMode::Custom,Range::Ok(v))=>v.iter().position(|&p|p==n).unwrap_or(0),
+            _=>0,
+        };
         if mode == PagesMode::Custom {
             let handle = gpui::Focusable::focus_handle(self.range_input.read(cx), cx);
             window.focus(&handle);
@@ -336,9 +487,9 @@ impl Reader {
 
     pub(super) fn print_step(&mut self, by: i64, cx: &mut Context<Self>) {
         let Some(d) = &mut self.print else { return };
-        let n = d.pages().len() as i64;
+        let n = d.page_count() as i64;
         if n > 0 {
-            d.shown = (d.shown as i64 + by).clamp(0, n - 1) as usize;
+            d.shown = (d.shown as i64).saturating_add(by).clamp(0, n - 1) as usize;
             cx.notify();
         }
     }
@@ -346,10 +497,11 @@ impl Reader {
     /// Print: reaches the printer on a thread, then hands the job to the PDF thread.
     pub(super) fn print_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.print else { return };
+        d.replan();
         if d.list_open {
             return;
         }
-        if d.mode == PagesMode::Custom && d.range != Range::Format && d.range != Range::Beyond && d.pages().is_empty() {
+        if d.mode == PagesMode::Custom && d.range == Range::Incomplete {
             d.empty_error = true;
             let handle = gpui::Focusable::focus_handle(self.range_input.read(cx), cx);
             window.focus(&handle);
@@ -359,16 +511,19 @@ impl Reader {
         if !d.can_print() || self.printing {
             return;
         }
+        if d.batch.is_some() {self.print_selection(cx);return;}
         let Some(caps) = d.caps() else { return };
         let setup = caps.setup.clone();
         let printer = setup.name.clone();
         let color = d.color_on();
+        if d.page_count().saturating_mul(d.copies as usize)>1_000_000 {
+            d.submit_error=Some("Choose at most one million printed pages per job.".into());cx.notify();return;
+        }
         let once = d.pages();
         let pages: Vec<u32> = (0..d.copies).flat_map(|_| once.iter().copied()).collect();
         let (doc_id, dialog) = (d.doc_id, d.dialog);
         d.busy = true;
         let name = Self::tab_name(&self.t);
-        let photo = self.t.photo.as_ref().map(|p| (p.path.clone(), p.size, self.t.rot));
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(setup.dc(color));
@@ -382,26 +537,71 @@ impl Reader {
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
-                        if let Some((path,size,rot)) = photo {
-                            cx.spawn(async move |reader,cx| {
-                                let result = cx.background_executor().spawn(async move { print::photo_job(&path,size,rot,job) }).await;
-                                let _ = reader.update(cx, |r,cx| r.on_msg(Msg::Printed { result }, cx));
-                            }).detach();
-                        } else {
-                            r.worker.print(job);
-                        }
+                        r.worker.print(job);
                         r.printing = true;
                         r.close_print(cx);
                         r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
                     }
                     Some(job) => drop(job),
                     None => {
-                        if let Some(d) = &mut r.print {
+                        if let Some(d) = r.print.as_mut().filter(|d|d.dialog==dialog) {
                             d.busy = false;
+                            d.submit_error=Some(format!("Couldn't reach {printer}"));
                         }
-                        r.show_toast(format!("Couldn't reach {printer}"), cx);
+                        cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn print_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.print else { return };
+        let Some(setup) = d.caps().map(|c| c.setup.clone()) else {
+            return;
+        };
+        let color = d.color_on();
+        let Some(b) = &mut d.batch else { return };
+        let Some(plan) = b.plan.clone() else { return };
+        let id = d.dialog;
+        let cancel = b.cancel.clone();
+        cancel.store(false, Ordering::Release);
+        b.spooling = true;
+        d.busy = true;
+        d.submit_error = None;
+        self.printing = true;
+        let rx = self.worker.print_work(plan.needs_pdf(), move |api| {
+            batch::spool(api, &plan, &setup, color, None, &cancel)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("The print worker stopped.".into()));
+            let _ = this.update(cx, |r, cx| {
+                r.printing = false;
+                if let Some(d) = r.print.as_mut().filter(|d| d.dialog == id)
+                    && let Some(b) = &mut d.batch
+                {
+                    d.busy = false;
+                    b.spooling = false;
+                    if b.cancel.load(Ordering::Acquire) {
+                        r.close_print(cx);
+                    } else {
+                        match result {
+                            Ok(n) => {
+                                r.close_print(cx);
+                                if !r.print_only {
+                                    r.show_toast(format!("Sent {n} sheet{} to the printer", if n == 1 { "" } else { "s" }), cx);
+                                }
+                            }
+                            Err(e) => d.submit_error = Some(e),
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -435,7 +635,7 @@ impl Reader {
         let compact = self.clean && (ww < 312.0 || wh < 182.0);
         let color_row = d.caps().is_some_and(|c| c.color_device);
         let custom = d.mode == PagesMode::Custom;
-        let error = custom && (matches!(d.range, Range::Format | Range::Beyond) || d.empty_error);
+        let error = custom && (matches!(d.range, Range::Format | Range::Beyond | Range::TooMany) || d.empty_error);
         let content: f32 = 24.0 + 14.0 + 32.0 + 4.0 + 20.0 + 8.0 + 32.0 + if custom { 6.0 + 32.0 } else { 0.0 }
             + if error { 2.0 + 16.0 } else { 0.0 } + 8.0 + 32.0 + if color_row { 8.0 + 32.0 } else { 0.0 } + 16.0 + 32.0;
         let (cw, ch) = if wide {
@@ -448,12 +648,13 @@ impl Reader {
             let cw = (well_w + COL_W + 48.0).max(720.0).min(ww - if ww - 48.0 > 720.0 { 48.0 } else { 32.0 });
             (cw.round(), ch.round())
         } else {
-            ((ww - 16.0).min(328.0), (content + 32.0).min(wh - 16.0))
+            ((ww - 16.0).min(328.0), (content + 32.0 + if d.batch.is_some() { 250.0 } else { 0.0 }).min(wh - 16.0))
         };
         let (cx_, cy_) = (((ww - cw) / 2.0).round(), ((wh - ch) / 2.0).round());
         let well = (cw - COL_W - 48.0, ch - 32.0);
         let col_x = if wide { cx_ + 16.0 + well.0 + 16.0 } else { cx_ + 16.0 };
-        let picker = (col_x + LABEL_W, cy_ + 16.0 + 24.0 + 14.0, (if wide { COL_W } else { cw - 32.0 }) - LABEL_W, 32.0);
+        let preview_above = if !wide && !compact && d.batch.is_some() { (ch*0.36).clamp(145.,220.)+8. } else {0.};
+        let picker = (col_x + LABEL_W, cy_ + 16.0 + 24.0 + 14.0 + preview_above, (if wide { COL_W } else { cw - 32.0 }) - LABEL_W, 32.0);
         Some(Geo { wide, compact, card: (cx_, cy_, cw, ch), well, picker })
     }
 
@@ -473,10 +674,14 @@ impl Reader {
         let (px_, py_) = (snap((well.0 - pw) / 2.0), snap(20.0 + (ah - ph) / 2.0));
         let sheet = (px_, py_, snap(pw), snap(ph));
         let Some(paper) = paper else { return Some((sheet, None)) };
-        let pages = d.pages();
-        let Some(&page) = pages.get(d.shown) else { return Some((sheet, None)) };
-        let pt = if let Some(p) = &self.t.photo { print::photo_points(p.size, self.t.rot) }
-            else { self.t.doc.as_ref()?.pages.get(page as usize).copied()? };
+        let Some(page) = d.page_at(d.shown) else { return Some((sheet, None)) };
+        if let Some(b)=&d.batch {
+            b.plan.as_ref()?;
+            let k=s.min(1600. / sheet.2.max(sheet.3));
+            let req=PreviewReq{doc:b.revision,page,w:(sheet.2*k).round().max(1.) as i32,h:(sheet.3*k).round().max(1.) as i32,rotate:0,gray:!d.color_on()};
+            return Some((sheet,Some((sheet,req))));
+        }
+        let pt = self.t.doc.as_ref()?.pages.get(page as usize).copied()?;
         let (x, y, w, h, rotate) = print::place(pt, (paper.printable.2, paper.printable.3), paper.dpi);
         // (each axis its own scale: a printer's x and y resolutions can differ)
         let (kx, ky) = (sheet.2 / paper.size.0 as f32, sheet.3 / paper.size.1 as f32);
@@ -492,13 +697,13 @@ impl Reader {
             dw = (dw * 1600.0 / long).round().max(1.0);
             dh = (dh * 1600.0 / long).round().max(1.0);
         }
-        let rotate = if self.t.photo.is_some() { (rotate + i32::from(self.t.rot)) % 4 } else { rotate };
         let req = PreviewReq { doc: d.doc_id, page, w: dw as i32, h: dh as i32, rotate, gray: !d.color_on() };
         Some((sheet, Some((r, req))))
     }
 
     /// The overlay, when the dialog is open.
     pub(super) fn print_overlay(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.print.as_mut()?.replan();
         let geo = self.print_geo()?;
         let d = self.print.as_ref()?;
         // fade and rise in (120 ms, ease-out)
@@ -514,28 +719,12 @@ impl Reader {
         };
 
         // the preview: ask for the page as it will print, if not asked yet
-        let sheet = if geo.wide { self.sheet(geo.well) } else { None };
+        let inline = !geo.wide && self.print.as_ref()?.batch.is_some() && !geo.compact;
+        let well = if inline { (geo.card.2-32.,(geo.card.3*0.36).clamp(145.,220.)) } else { geo.well };
+        let sheet = if geo.wide || inline { self.sheet(well) } else { None };
         if let Some((_, Some((_, req)))) = &sheet {
             let req = *req;
-            if let Some(d) = &mut self.print {
-                if d.asked != Some(req) {
-                    d.asked = Some(req);
-                    if let Some(p) = &self.t.photo {
-                        let path = p.path.clone();
-                        cx.spawn(async move |this,cx| {
-                            let image = cx.background_executor().spawn(async move {
-                                let (w,h,data) = print::photo_pixels(&path, req.rotate as u8, (req.w,req.h), req.gray).ok()?;
-                                let pixels = image::RgbaImage::from_raw(w,h,data)?;
-                                Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])))
-                            }).await;
-                            let _ = this.update(cx, |r,cx| {
-                                if let Some(image) = image { r.got_preview(req,image); } else { r.preview_failed(req); }
-                                cx.notify();
-                            });
-                        }).detach();
-                    } else { self.worker.preview(req); }
-                }
-            }
+            self.request_print_preview(req, cx);
         }
         let d = self.print.as_ref()?;
 
@@ -553,6 +742,7 @@ impl Reader {
             .p(px(if geo.compact { 6.0 } else { 16.0 }))
             .flex()
             .gap(px(16.0))
+            .when(inline,|c|c.flex_col().gap(px(8.)))
             .rounded(px(8.0))
             .bg(t.pill)
             .border_1()
@@ -564,9 +754,9 @@ impl Reader {
             .on_action(cx.listener(|this, _: &PrintGo, w, cx| this.print_go(w, cx)))
             .on_action(cx.listener(|this, _: &PrintPrev, _, cx| this.print_step(-1, cx)))
             .on_action(cx.listener(|this, _: &PrintNext, _, cx| this.print_step(1, cx)))
-            .on_action(cx.listener(|this, _: &PrintFirst, _, cx| this.print_step(-1_000_000, cx)))
-            .on_action(cx.listener(|this, _: &PrintLast, _, cx| this.print_step(1_000_000, cx)))
-            .when(geo.wide, |c| c.child(self.print_well(t, geo.well, sheet, cx)))
+            .on_action(cx.listener(|this, _: &PrintFirst, _, cx| this.print_step(i64::MIN, cx)))
+            .on_action(cx.listener(|this, _: &PrintLast, _, cx| this.print_step(i64::MAX, cx)))
+            .when(geo.wide || inline, |c| c.child(self.print_well(t, well, sheet, cx)))
             .child(self.print_settings(t, &geo, cx));
 
         let list = d.list_open.then(|| self.printer_list(t, &geo, cx));
@@ -575,7 +765,7 @@ impl Reader {
                 .id("print-overlay")
                 .occlude()
                 .absolute()
-                .top(px(self.top_h()))
+                .top(px(if self.print_only { 0. } else { self.top_h() }))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -586,6 +776,48 @@ impl Reader {
         )
     }
 
+    fn request_print_preview(&mut self, req: PreviewReq, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.print else { return };
+        if dialog.asked == Some(req) || dialog.batch.as_ref().is_some_and(|b| b.loading_preview) {
+            return;
+        }
+        dialog.asked = Some(req);
+        let Some(batch) = &mut dialog.batch else {
+            self.worker.preview(req);
+            return;
+        };
+        let Some(plan) = batch.plan.clone() else { return };
+        let id = dialog.dialog;
+        batch.loading_preview = true;
+        let (w, h) = (req.w as u32, req.h as u32);
+        let result = self.worker.print_work(plan.needs_pdf(), move |api| {
+            let bytes = batch::preview(api, &plan, req.page as usize, w, h, req.gray)?;
+            let pixels = image::RgbaImage::from_raw(w, h, bytes).ok_or("Invalid print preview.")?;
+            Ok(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])))
+        });
+        cx.spawn(async move |this, cx| {
+            let image = result.recv_async().await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |reader, cx| {
+                let Some(batch) = reader
+                    .print
+                    .as_mut()
+                    .filter(|d| d.dialog == id)
+                    .and_then(|d| d.batch.as_mut())
+                else {
+                    return;
+                };
+                batch.loading_preview = false;
+                if let Some(image) = image {
+                    reader.got_preview(req, image);
+                } else {
+                    reader.preview_failed(req);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn print_well(&self, t: &Theme, well: (f32, f32), sheet: Option<((f32, f32, f32, f32), Option<((f32, f32, f32, f32), PreviewReq)>)>, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.print.as_ref().unwrap();
         let fill = match t.kind {
@@ -593,9 +825,9 @@ impl Reader {
             theme::Kind::Dark => with_alpha(gpui::black(), 0.28),
             theme::Kind::Oled => gpui::black(),
         };
-        let pages = d.pages();
+        let n = d.page_count();
         let image = match (&sheet, &d.preview) {
-            (Some((_, Some((r, req)))), Some((have, img))) if have.page == req.page && have.rotate == req.rotate && have.gray == req.gray => Some((*r, img.clone())),
+            (Some((_, Some((r, req)))), Some((have, img))) if have.doc==req.doc && have.page == req.page && have.rotate == req.rotate && have.gray == req.gray => Some((*r, img.clone())),
             _ => None,
         };
         let (page_shadow, page_edge) = (t.page_shadow, t.page_edge);
@@ -628,13 +860,12 @@ impl Reader {
         )
         .size_full();
 
-        let n = pages.len();
         let counter = if n == 0 {
             "No pages".to_string()
         } else {
             format!("Page {} of {n}", d.shown + 1)
         };
-        let doc_page = pages.get(d.shown).filter(|_| d.mode != PagesMode::All).map(|p| format!(" · p. {}", p + 1));
+        let doc_page = d.page_at(d.shown).filter(|_| d.mode != PagesMode::All).map(|p| format!(" · p. {}", p + 1));
         let nav = div()
             .id("print-nav")
             .occlude()
@@ -694,6 +925,9 @@ impl Reader {
                 }
             }))
             .child(drawing)
+            .when_some(d.batch.as_ref().and_then(|b|b.plan.as_ref()).and_then(|p|p.low_ppi(d.shown)),|w,ppi|w.child(
+                div().absolute().top(px(6.)).left(px(6.)).px(px(7.)).py(px(3.)).rounded(px(5.)).bg(t.pill)
+                    .text_size(px(11.)).text_color(t.text2).child(format!("Low resolution · {ppi} ppi"))))
             .when(d.failed.is_some() && d.failed == d.asked, |w| {
                 w.child(
                     div()
@@ -748,7 +982,7 @@ impl Reader {
                         })
                         .when(!on_, move |s| s.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
                         .child(*l)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| f(this, i, w, cx)))
+                        .when(!d.busy, |s| s.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| f(this, i, w, cx))))
                 }))
         };
 
@@ -821,7 +1055,7 @@ impl Reader {
                 })))
             })
             .when(!none && !matches!(d.printers, Printers::Loading), |r| {
-                r.child(link("print-settings", "Printer settings…", "Paper, quality and two-sided printing", link_on).when(link_on, |l| {
+                r.child(link("driver-properties", "Paper & quality…", "Open this printer's paper, quality and two-sided settings", link_on).when(link_on, |l| {
                     l.on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.printer_settings(w, cx)))
                 }))
             });
@@ -840,6 +1074,7 @@ impl Reader {
             Rc::new(|this, i, w, cx| this.set_pages_mode([PagesMode::All, PagesMode::Current, PagesMode::Custom][i], w, cx)),
         ));
         let error = match (&d.range, d.empty_error) {
+            (Range::TooMany, _) => Some("Choose at most one million pages per job.".into()),
             (Range::Format, _) => Some("Use page numbers and ranges, like 1-3, 5".to_string()),
             (Range::Beyond, _) if d.count == 1 => Some("There is only one page".to_string()),
             (Range::Beyond, _) => Some(format!("This PDF has pages 1 to {}", d.count)),
@@ -888,17 +1123,17 @@ impl Reader {
             .border_color(t.stroke2)
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(LINE)).y);
-                if let Some(d) = &mut this.print {
+                if let Some(d) = this.print.as_mut().filter(|d| !d.busy) {
                     d.copies = if dy > 0.0 { (d.copies + 1).min(99) } else if dy < 0.0 { d.copies.saturating_sub(1).max(1) } else { d.copies };
                     cx.notify();
                 }
             }))
-            .child(self.ghost("print-fewer", t, 28.0, 28.0, copies > 1, false, "Fewer copies".into(),
+            .child(self.ghost("print-fewer", t, 28.0, 28.0, !d.busy && copies > 1, false, "Fewer copies".into(),
                 |c| icon("minus", 14.0, c).into_any_element(), cx, |this, _, cx| {
                     if let Some(d) = &mut this.print { d.copies = d.copies.saturating_sub(1).max(1); cx.notify(); }
                 }))
             .child(div().flex_1().flex().justify_center().font_family(NUM_FONT).text_size(px(13.0)).text_color(t.text).child(copies.to_string()))
-            .child(self.ghost("print-more", t, 28.0, 28.0, copies < 99, false, "More copies".into(),
+            .child(self.ghost("print-more", t, 28.0, 28.0, !d.busy && copies < 99, false, "More copies".into(),
                 |c| icon("plus", 14.0, c).into_any_element(), cx, |this, _, cx| {
                     if let Some(d) = &mut this.print { d.copies = (d.copies + 1).min(99); cx.notify(); }
                 }));
@@ -921,8 +1156,8 @@ impl Reader {
         });
 
         // footer
-        let n = d.pages().len();
-        let count = match (n, copies) {
+        let n = d.page_count();
+        let count = match (n,if d.batch.is_some(){1}else{copies}) {
             (0, _) => String::new(),
             (1, 1) => "1 page".into(),
             (n, 1) => format!("{n} pages"),
@@ -967,12 +1202,73 @@ impl Reader {
                 |this, _, cx| this.close_print(cx)).when(stacked, |b| b.min_w_0()))
             .child(print_btn);
 
+        let layout = d.batch.as_ref().filter(|b| b.photos).map(|b| {
+            let selected = PhotoLayout::ALL.iter().position(|l| *l == b.layout).unwrap_or(0);
+            let choose = |offset: usize| {
+                Rc::new(move |r: &mut Reader, i: usize, _: &mut Window, cx: &mut Context<Reader>| {
+                    if let Some(b) = r.print.as_mut().and_then(|d| d.batch.as_mut()).filter(|b| !b.spooling) {
+                        b.layout = PhotoLayout::ALL[offset + i];
+                        cx.notify();
+                    }
+                }) as Rc<dyn Fn(&mut Reader, usize, &mut Window, &mut Context<Reader>)>
+            };
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .child(row().mt(px(8.)).child(label("Layout")).child(segmented(
+                    "photo-grid",
+                    &["Full page", "2-up", "4-up", "9-up"],
+                    selected,
+                    cx,
+                    choose(0),
+                )))
+                .child(row().mt(px(4.)).child(label("Size (cm)")).child(segmented(
+                    "photo-cm",
+                    &["10 × 15", "13 × 18", "20 × 25"],
+                    selected.checked_sub(4).unwrap_or(usize::MAX),
+                    cx,
+                    choose(4),
+                )))
+                .child(row().mt(px(8.)).child(label("Framing")).child(segmented(
+                    "photo-crop",
+                    &["Fit whole", "Crop to fill"],
+                    usize::from(b.crop),
+                    cx,
+                    Rc::new(|r, i, _, cx| {
+                        if let Some(b) = r.print.as_mut().and_then(|d| d.batch.as_mut()).filter(|b| !b.spooling) {
+                            b.crop = i == 1;
+                            cx.notify();
+                        }
+                    }),
+                )))
+        });
+        let note = d
+            .submit_error
+            .as_ref()
+            .or_else(|| d.batch.as_ref()?.source_error.as_ref())
+            .or_else(|| d.batch.as_ref()?.layout_error.as_ref());
+        let selection = d.batch.as_ref().map(|b| {
+            if b.spooling {
+                if b.cancel.load(Ordering::Acquire) {
+                    "Cancelling…".to_owned()
+                } else {
+                    "Printing…".to_owned()
+                }
+            } else if b.files.is_none() && b.source_error.is_none() {
+                "Reading selected files…".to_owned()
+            } else {
+                format!("{} selected file{}", b.count, if b.count == 1 { "" } else { "s" })
+            }
+        });
+
         div()
             .id("print-settings")
             .when(geo.wide, |c| c.w(px(COL_W)).flex_none())
             .when(!geo.wide, |c| c.flex_1().min_w_0())
             .when(geo.compact, |c| c.overflow_y_scroll())
             .h_full()
+            .when(!geo.wide && d.batch.is_some() && !geo.compact,|s|s.h_auto().flex_1().min_h_0())
             .flex()
             .flex_col()
             .child(
@@ -995,10 +1291,16 @@ impl Reader {
                     .flex_col()
                     .child(row().child(label("Printer")).child(picker))
                     .child(summary_row)
-                    .child(pages_row)
+                    .when(d.batch.is_none(),|v|v.child(pages_row))
+                    .when_some(selection,|v,s|v.child(div().mt(px(6.)).text_size(px(12.)).text_color(t.text2).child(s)))
+                    .children(layout)
                     .children(field)
                     .child(copies_row)
-                    .children(color_row),
+                    .when_some(geo.compact.then(|| d.batch.as_ref()?.plan.as_ref()?.low_ppi(d.shown)).flatten(), |v, ppi| {
+                        v.child(div().mt(px(5.)).text_size(px(11.)).text_color(t.text2).child(format!("Low resolution · {ppi} ppi")))
+                    })
+                    .children(color_row)
+                    .when_some(note,|v,s|v.child(div().mt(px(7.)).text_size(px(12.)).text_color(t.err).child(s.clone()))),
             )
             .child(div().mt(px(16.0)).when(geo.compact, |r| r.flex_none()).child(footer))
     }
@@ -1082,5 +1384,7 @@ mod tests {
         assert_eq!(parse_range("1-2-3", 10), Range::Format);
         assert_eq!(parse_range("0", 10), Range::Beyond);
         assert_eq!(parse_range("11", 10), Range::Beyond);
+        assert_eq!(parse_range("1-4294967295", u32::MAX), Range::TooMany);
+        assert_eq!(parse_range(&format!("1-{}2", " ".repeat(100_000)), 2), Range::Ok(vec![0, 1]));
     }
 }

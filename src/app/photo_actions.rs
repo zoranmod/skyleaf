@@ -8,7 +8,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::UI::Shell::*;
 use windows::core::HSTRING;
 
-fn recycle(path: &Path) -> Result<(), String> {
+fn recycle(path: &Path, expected: Option<crate::forms::FileStamp>) -> Result<(), String> {
     // A directory replacing the displayed file must never be recycled recursively.
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return Err("This photo is no longer available as a regular file.".into());
@@ -19,11 +19,16 @@ fn recycle(path: &Path) -> Result<(), String> {
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
             let source: ITransferSource = item.GetParent()?.BindToHandler(None, &BHID_Transfer)?;
             let bin: IShellItem = SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)?;
+            if expected.is_none() || crate::forms::stamp(path) != expected {
+                return Err(windows::Win32::Foundation::ERROR_FILE_INVALID.into());
+            }
             source.RecycleItem(&item, &bin, 0)?;
             Ok(())
         }
     };
-    perform().map_err(|_| "Windows couldn't move this photo to the Recycle Bin.".to_string())
+    perform().map_err(|e| if e.code() == windows::Win32::Foundation::ERROR_FILE_INVALID.to_hresult() {
+        "The photo on disk changed. Reopen it before moving it to the Recycle Bin.".to_string()
+    } else { "Windows couldn't move this photo to the Recycle Bin.".to_string() })
 }
 
 fn show_folder(path: &Path) -> Result<(), String> {
@@ -168,8 +173,9 @@ impl Reader {
         }
         self.asking = true;
         let file = path.clone();
+        let expected = self.t.photo.as_ref().and_then(|p| p.stamp);
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { recycle(&file) }).await;
+            let result = cx.background_executor().spawn(async move { recycle(&file, expected) }).await;
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
                 if let Err(e) = result {

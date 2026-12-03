@@ -397,7 +397,7 @@ struct PaintTile {
 /// Map the edges of a cached tile to the resized page. Neighbours share the same rounded edge.
 fn preview_rect(k: &TileKey, p: layout::PageBox) -> [i32; 4] {
     let (w, h) = (k.page_w as i32, k.page_h as i32);
-    let (x, y, tw, th) = layout::grid(w, h).rect(w, h, k.tx.into(), k.ty.into());
+    let (x, y, tw, th) = layout::grid(w, h).rect(w, h, k.tx, k.ty);
     let edge = |n: i32, from: i32, to: i32| ((i64::from(n) * i64::from(to) + i64::from(from / 2)) / i64::from(from)) as i32;
     [edge(x, w, p.w), edge(y, h, p.h), edge(x + tw, w, p.w), edge(y + th, h, p.h)]
 }
@@ -531,6 +531,7 @@ impl TabState {
 }
 
 pub struct Reader {
+    print_only: bool,
     focus: FocusHandle,
     worker: Worker,
     photo_worker: Option<crate::photo::Worker>,
@@ -659,8 +660,9 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings) -> Self {
-        let clean_start = settings.clean_start;
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Self {
+        let print_only = print_paths.is_some();
+        let clean_start = settings.clean_start && !print_only;
         let focus = cx.focus_handle();
         window.focus(&focus);
 
@@ -691,7 +693,11 @@ impl Reader {
             cx.notify();
         })
         .detach();
-        cx.observe_window_activation(window, |this, _, cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.t.photo.is_some() && this.t.opening.is_none()
+                && let Some(worker) = &this.photo_worker {
+                worker.refresh_folder(this.t.doc_id);
+            }
             let glass = backdrop::glass_supported();
             if glass != this.glass {
                 this.glass = glass;
@@ -701,7 +707,7 @@ impl Reader {
         })
         .detach();
         let this = cx.entity().downgrade();
-        Self::start_update_timer(cx);
+        if !print_only { Self::start_update_timer(cx); }
         window.on_window_should_close(cx, move |window, cx| match this.upgrade() {
             Some(this) => this.update(cx, |r, cx| r.request_close_window(window, cx)),
             None => true,
@@ -738,6 +744,7 @@ impl Reader {
 
         let opening = path.clone();
         let mut reader = Reader {
+            print_only,
             focus,
             worker,
             photo_worker: None,
@@ -821,7 +828,7 @@ impl Reader {
             focus_print: false,
             range_input,
             focus_doc: false,
-            positions: Positions::load(),
+            positions: if print_only { Positions::default() } else { Positions::load() },
             t: TabState::new(fit, zoom, if path.is_some() { 1 } else { 0 }, opening),
             tabs: vec![TabState::new(Fit::Width, 1.0, 0, None)],
             cur: 0,
@@ -837,6 +844,7 @@ impl Reader {
             reader.t.photo = Some(photo_files::PhotoTab::new(path));
             reader.attach_photo_worker(worker, cx);
         }
+        if let Some(paths) = print_paths { reader.open_print_paths(paths, cx); }
         reader
     }
 
@@ -2960,8 +2968,8 @@ impl Reader {
                         page: i as u32,
                         page_w: p.w as u32,
                         page_h: p.h as u32,
-                        tx: tx as u16,
-                        ty: ty as u16,
+                        tx,
+                        ty,
                         look,
                     };
                     if let Some(t) = self.tiles.get_mut(&key) {
@@ -3620,6 +3628,25 @@ impl Render for Reader {
             backdrop::apply(window, t.dark(), t.glass);
             self.applied = Some((t.dark(), t.glass));
         }
+        if self.print_only {
+            self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
+            self.scale = window.scale_factor();
+            let vp = window.viewport_size();
+            self.win = (vp.width.into(), vp.height.into());
+            self.view = self.win;
+            if self.focus_print {
+                self.focus_print = false;
+                window.focus(&self.print_focus);
+            }
+            for image in self.to_drop.drain(..) { let _ = window.drop_image(image); }
+            return div().id("print-window").key_context("Reader").relative().size_full()
+                .font_family(UI_FONT).text_size(px(13.)).text_color(t.text).bg(t.bg)
+                .on_action(cx.listener(|r, _: &CloseFind, _, cx| r.print_escape(cx)))
+                .on_action(cx.listener(|r, _: &CloseTab, _, cx| r.close_print(cx)))
+                .on_action(cx.listener(|r, _: &CloseWindow, _, cx| r.close_print(cx)))
+                .on_action(cx.listener(|r, _: &input::Submit, w, cx| r.on_submit(false, w, cx)))
+                .children(self.print_overlay(&t, window, cx));
+        }
         if self.title_dirty {
             self.title_dirty = false;
             let title = match &self.t.doc {
@@ -4204,22 +4231,23 @@ pub fn open_more(window: gpui::WindowHandle<Reader>, paths: Vec<PathBuf>, cx: &m
     });
 }
 
-pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings) -> Option<gpui::WindowHandle<Reader>> {
+pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
-    let size_ = size(px(settings.width), px(settings.height));
+    let print_only = print_paths.is_some();
+    let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
     let bounds = Bounds::centered(None, size_, cx);
-    let maximized = settings.maximized;
+    let maximized = settings.maximized && !print_only;
     let handle = cx
         .open_window(
             WindowOptions {
                 windows_wait_for_content: settings.clean_start && path.is_some(),
                 window_bounds: Some(if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
-                titlebar: Some(TitlebarOptions { title: Some("Skyleaf".into()), appears_transparent: true, ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: !print_only, ..Default::default() }),
                 window_min_size: Some(size(px(420.0), px(320.0))),
                 app_id: Some("Skyleaf".into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, first_photo, path, settings)),
+            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, first_photo, path, settings, print_paths)),
         )
         .ok()?;
     Some(handle)
@@ -4227,6 +4255,17 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tall_clean_sheet_keeps_distant_tile_rows_distinct() {
+        let page = layout::paper_layout(&[(0.125, 14_400.)], false, 1024, 1.).pages[0];
+        let grid = layout::grid(page.w, page.h);
+        let row = 65_536;
+        assert!(row < grid.ny);
+        let first = TileKey { doc: 1, page: 0, page_w: page.w as u32, page_h: page.h as u32, tx: 0, ty: 0, look: 0 };
+        let lower = TileKey { ty: row, ..first };
+        assert_ne!(first, lower);
+        assert_eq!(preview_rect(&lower, page)[1], grid.rect(page.w, page.h, 0, row).1);
+    }
     #[test]
     fn clean_open_can_present_after_tile_retries_are_exhausted() {
         use super::VisibleTiles;

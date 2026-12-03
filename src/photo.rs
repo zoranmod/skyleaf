@@ -3,6 +3,7 @@
 mod tests;
 mod wic;
 
+use crate::forms::{FileStamp, file_stamp, stamp};
 use gpui::RenderImage;
 use std::{
     cmp::Ordering,
@@ -12,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread,
-    time::SystemTime,
+
 };
 use windows::{
     Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -43,11 +44,11 @@ impl Region {
     }
 }
 pub enum Msg {
-    Opened { id: u64, path: PathBuf, size: (u32, u32), image: Arc<RenderImage> },
+    Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, size: (u32, u32), image: Arc<RenderImage> },
     Folder { id: u64, path: PathBuf, paths: Arc<Vec<PathBuf>>, index: usize },
     Detail { id: u64, path: PathBuf, region: Region, image: Arc<RenderImage> },
     Thumb { id: u64, path: PathBuf, image: Arc<RenderImage> },
-    Failed { id: u64, path: PathBuf, message: String },
+    Failed { id: u64, path: PathBuf, stamp: Option<FileStamp>, message: String },
     ThumbFailed { id: u64, path: PathBuf },
 }
 
@@ -66,10 +67,27 @@ impl Pixels {
 /// Straight-alpha BGRA for clipboard or printing. Call on a background thread.
 /// The optional bound and clockwise turns apply in displayed (EXIF-corrected) space.
 pub fn decode_bgra(path: &Path, quarter_turns: u8, max_size: Option<(u32, u32)>) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_print_region(path, quarter_turns, None, max_size)
+}
+
+pub(crate) fn print_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    (|| {
+        let codec = wic::Codec::new()?;
+        Ok(codec.open(path)?.size())
+    })()
+    .map_err(|e| wic::message(path, e))
+}
+
+pub(crate) fn decode_print_region(
+    path: &Path,
+    quarter_turns: u8,
+    region: Option<Region>,
+    max_size: Option<(u32, u32)>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let run = || {
         let codec = wic::Codec::new()?;
         let frame = codec.open(path)?;
-        codec.decode(&frame, None, max_size, quarter_turns)
+        codec.decode(&frame, region, max_size, quarter_turns)
     };
     let p = run().map_err(|e| wic::message(path, e))?;
     Ok((p.width, p.height, p.bytes))
@@ -92,6 +110,12 @@ fn explorer_order(a: &[u16], b: &[u16]) -> Ordering {
 }
 fn natural(a: &[u16], b: &[u16]) -> Ordering {
     explorer_order(a, b).then_with(|| a.cmp(b))
+}
+/// Explorer orders a print selection by display name, including numeric parts of the name.
+pub(crate) fn sort_print_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut names: Vec<_> = paths.into_iter().map(|p| (wide_name(&p), p)).collect();
+    names.sort_by(|a, b| natural(&a.0, &b.0));
+    names.into_iter().map(|(_, p)| p).collect()
 }
 fn folder(path: &Path) -> (Arc<Vec<PathBuf>>, usize) {
     let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -128,15 +152,10 @@ struct Job {
 #[derive(Clone)]
 struct Preview {
     path: PathBuf,
-    stamp: (u64, SystemTime),
+    stamp: FileStamp,
     size: (u32, u32),
     pixels: (u32, u32),
     image: Arc<RenderImage>,
-}
-type Stamp = (u64, SystemTime);
-fn stamp(p: &Path) -> Option<Stamp> {
-    let m = fs::metadata(p).ok()?;
-    Some((m.len(), m.modified().ok()?))
 }
 const PREVIEW_BUDGET: usize = 64 * 1024 * 1024;
 const NATIVE_BUDGET: u64 = 224 * 1024 * 1024;
@@ -333,6 +352,13 @@ impl Worker {
             self.shared.fg.notify_one();
         }
     }
+    pub fn refresh_folder(&self, id: u64) {
+        let mut s = self.shared.state();
+        if let Some(job) = s.live.get(&id).cloned() && !s.folders.iter().any(|j| j.id == id) {
+            s.folders.push_back(job);
+            self.shared.bg.notify_one();
+        }
+    }
     pub fn thumbnails(&self, id: u64, paths: Vec<PathBuf>, edge: u32) {
         let mut s = self.shared.state();
         s.thumbs.retain(|(j, _, _)| j.id != id);
@@ -359,7 +385,7 @@ fn preview(
     codec: &Result<wic::Codec, windows::core::Error>,
     path: &Path,
     view: (u32, u32),
-) -> Result<((u32, u32), Arc<RenderImage>), String> {
+) -> Result<((u32, u32), Arc<RenderImage>, Option<FileStamp>), String> {
     let stamp = stamp(path);
     if let Some(stamp) = stamp {
         let s = shared.state();
@@ -367,40 +393,41 @@ fn preview(
             let target = wic::fit(p.size, view);
             p.path == path && p.stamp == stamp && p.pixels.0 >= target.0 && p.pixels.1 >= target.1
         }) {
-            return Ok((p.size, p.image.clone()));
+            return Ok((p.size, p.image.clone(), Some(stamp)));
         }
     }
     let codec = codec.as_ref().map_err(|e| wic::message(path, e.clone()))?;
     let f = codec.open(path).map_err(|e| wic::message(path, e))?;
     let pixels = codec.decode(&f, None, Some(view), 0).map_err(|e| wic::message(path, e))?;
+    let stamp = file_stamp(&f.file);
     let dimensions = (pixels.width, pixels.height);
     let image = pixels.image();
     if let Some(stamp) = stamp {
         shared.state().cache(Preview { path: path.to_owned(), stamp, size: f.size(), pixels: dimensions, image: image.clone() });
     }
-    Ok((f.size(), image))
+    Ok((f.size(), image, stamp))
 }
 fn run_foreground(shared: &Shared) {
     let codec = wic::Codec::new();
     while let Some(work) = shared.foreground() {
         match work {
             Foreground::Open(j) => {
-                let result = preview(shared, &codec, &j.path, j.viewport);
+                let result = preview(shared, &codec, &j.path, j.viewport).map_err(|e| (e, stamp(&j.path)));
                 let mut s = shared.state();
                 if !s.matches(&j) {
                     continue;
                 }
                 let msg = match result {
-                    Ok((size, image)) => {
+                    Ok((size, image, stamp)) => {
                         if s.latest == Some((j.id, j.epoch))
                             && wic::fit(size, j.viewport) != size
                             && u64::from(size.0) * u64::from(size.1) <= NATIVE_BUDGET / 4
                         {
                             s.natives.push_back(j.clone());
                         }
-                        Msg::Opened { id: j.id, path: j.path.clone(), size, image }
+                        Msg::Opened { id: j.id, path: j.path.clone(), size, image, stamp }
                     }
-                    Err(message) => Msg::Failed { id: j.id, path: j.path.clone(), message },
+                    Err((message, stamp)) => Msg::Failed { id: j.id, path: j.path.clone(), message, stamp },
                 };
                 let _ = shared.tx.send(msg);
                 s.folders.push_back(j);

@@ -118,6 +118,23 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
 - **Theme:** the half-circle button cycles System → Light → Dark → OLED. Remembered, with the
   window size and zoom, in `%APPDATA%\Skyleaf\settings.txt`.
 
+## Explorer thumbnails and printing
+
+To enable the shell features for your Windows account, run the following command with
+the path to your portable copy. Keep the executable, PDFium, thumbnail DLL and worker together.
+
+```powershell
+.\tools\register.ps1 -ShellOnly -Exe C:\Apps\Skyleaf\skyleaf.exe
+```
+
+Explorer can show the first page of a PDF and thumbnails for additional image formats
+supported by the installed WIC codecs. Select PDFs or photos, then choose **Print with Skyleaf**
+(under **Show more options** on Windows 11). The dialog accepts a mixed selection and offers
+contact sheets, standard photo sizes, crop or fit, and a preview of each sheet. Use
+**Printer settings** for the paper and quality options supplied by the driver.
+
+Run `.\tools\register.ps1 -ShellOnly -Remove` to remove these two integrations.
+
 ## Build and run
 
 Needs Rust (MSVC toolchain), Visual Studio 2022 Build Tools and the Windows 10/11 SDK.
@@ -127,7 +144,7 @@ cargo build --release
 .\target\release\skyleaf.exe some.pdf
 ```
 
-The build copies `vendor\pdfium\pdfium.dll` next to the exe; the two files are the whole app.
+The build copies `vendor\pdfium\pdfium.dll` next to the exe; Explorer support also uses the generated `skyleaf_thumbnail.dll` and `skyleaf-thumbnail-worker.exe`.
 `pdfium.dll` is not in git (7.8 MB): get `pdfium-win-x64.tgz` from
 [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) (chromium/8179,
 the build without V8/XFA) and put `bin\pdfium.dll` into `vendor\pdfium\`.

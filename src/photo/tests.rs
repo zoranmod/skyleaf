@@ -1,3 +1,4 @@
+use std::time::SystemTime;
 use super::*;
 
 #[test]
@@ -23,6 +24,12 @@ fn explorer_names_sort_by_numeric_value() {
     assert_eq!(names, ["Frame1.JPG", "frame3.jpg", "frame12.jpg", "Frame20.JPG", "Frame100.jpg"]);
     assert!(is_photo(Path::new("𝓟hoto.HEIC")));
     assert!(!is_photo(Path::new("image.png.pdf")));
+}
+
+#[test]
+fn mixed_print_selection_sorts_by_filename_and_keeps_ties_in_shell_order() {
+    let paths = ["b/Photo 10.pdf", "z/Photo 2.png", "a/Photo 3.pdf", "a/Photo 2.png"].map(PathBuf::from);
+    assert_eq!(sort_print_paths(paths.to_vec()), [paths[1].clone(), paths[3].clone(), paths[2].clone(), paths[0].clone()]);
 }
 
 fn tiff(tag: u16) -> Vec<u8> {

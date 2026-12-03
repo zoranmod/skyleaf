@@ -218,8 +218,12 @@ pub struct Writer {
 
 unsafe extern "C" fn write_block(this: *mut Writer, data: *const c_void, size: u32) -> i32 {
     use std::io::Write;
-    let w = unsafe { &mut *this };
-    if size > 0 && !data.is_null() {
+    let Some(w) = (unsafe { this.as_mut() }) else { return 0 };
+    if w.failed || (size != 0 && data.is_null()) {
+        w.failed = true;
+        return 0;
+    }
+    if size > 0 {
         let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
         if w.file.write_all(bytes).is_err() {
             w.failed = true;
@@ -271,19 +275,25 @@ pub struct MemWriter {
     version: i32,
     write_block: unsafe extern "C" fn(*mut MemWriter, *const c_void, u32) -> i32,
     pub out: Vec<u8>,
+    pub failed: bool,
 }
 
 unsafe extern "C" fn mem_block(this: *mut MemWriter, data: *const c_void, size: u32) -> i32 {
-    if size > 0 && !data.is_null() {
-        let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
-        unsafe { (*this).out.extend_from_slice(bytes) };
+    if size == 0 { return 1; }
+    if this.is_null() { return 0; }
+    let writer = unsafe { &mut *this };
+    if data.is_null() || writer.failed || writer.out.try_reserve(size as usize).is_err() {
+        writer.failed = true;
+        return 0;
     }
+    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) };
+    writer.out.extend_from_slice(bytes);
     1
 }
 
 impl MemWriter {
     pub fn new() -> MemWriter {
-        MemWriter { version: 1, write_block: mem_block, out: Vec::new() }
+        MemWriter { version: 1, write_block: mem_block, out: Vec::new(), failed: false }
     }
 }
 
@@ -300,10 +310,38 @@ fn temp_for(path: &std::path::Path, n: u32) -> std::path::PathBuf {
     path.with_extension(format!("skyleaf-{}-{n}.tmp", std::process::id()))
 }
 
-/// A file's size and last change, to tell whether someone else changed it.
-pub fn stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()?))
+/// Windows file identity also detects replacement by an equal-size, equal-timestamp copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileStamp {
+    volume: u32,
+    index: u64,
+    modified: u64,
+    len: u64,
+}
+
+pub fn file_stamp(file: &std::fs::File) -> Option<FileStamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    let pair = |hi: u32, lo: u32| u64::from(hi) << 32 | u64::from(lo);
+    Some(FileStamp { volume: info.dwVolumeSerialNumber, index: pair(info.nFileIndexHigh, info.nFileIndexLow),
+        modified: pair(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+        len: pair(info.nFileSizeHigh, info.nFileSizeLow) })
+}
+
+pub fn stamp(path: &std::path::Path) -> Option<FileStamp> {
+    file_stamp(&std::fs::File::open(path).ok()?)
+}
+
+/// Capture the destination before serializing, including absence for a new Save As file.
+pub fn destination_stamp(path: &std::path::Path) -> Result<Option<FileStamp>, SaveError> {
+    match std::fs::File::open(path) {
+        Ok(file) => file_stamp(&file).map(Some).ok_or(SaveError::Changed),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(map_io(err)),
+    }
 }
 
 /// Before writing: a file marked read-only can't be saved over.
@@ -317,16 +355,44 @@ pub fn check_writable(path: &std::path::Path) -> Result<(), SaveError> {
 /// Puts the written temporary file in the place of `path` (removed if that fails). An existing
 /// file is replaced the way Windows does it for documents (its permissions, attributes and
 /// other streams are kept); a new one is simply renamed into place.
-pub fn replace(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), SaveError> {
-    use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
-    use windows::core::{HSTRING, PCWSTR};
-    if path.exists() {
-        let r = unsafe { ReplaceFileW(&HSTRING::from(path.as_os_str()), &HSTRING::from(tmp.as_os_str()), PCWSTR::null(), REPLACEFILE_IGNORE_MERGE_ERRORS, None, None) };
-        if r.is_ok() {
-            return Ok(());
-        }
+pub fn replace(tmp: &std::path::Path, path: &std::path::Path, expected: Option<FileStamp>) -> Result<(), SaveError> {
+    use windows::Win32::Storage::FileSystem::{MoveFileW, ReplaceFileW, REPLACE_FILE_FLAGS};
+    use windows::core::HSTRING;
+    let (source, destination) = (HSTRING::from(tmp.as_os_str()), HSTRING::from(path.as_os_str()));
+    let mut recovery = tmp.as_os_str().to_owned();
+    recovery.push(".recovery");
+    let recovery = std::path::PathBuf::from(recovery);
+    let backup = recovery.join("original.pdf");
+    let current = destination_stamp(path).inspect_err(|_| { let _ = std::fs::remove_file(tmp); })?;
+    if current != expected {
+        let _ = std::fs::remove_file(tmp);
+        return Err(SaveError::Changed);
     }
-    std::fs::rename(tmp, path).map_err(|e| {
+    let existing = expected.is_some();
+    let result = if existing {
+        if let Err(e) = std::fs::create_dir(&recovery) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(map_io(e));
+        }
+        unsafe { ReplaceFileW(&destination, &source, &HSTRING::from(backup.as_os_str()), REPLACE_FILE_FLAGS(0), None, None) }
+    } else {
+        unsafe { MoveFileW(&source, &destination) }
+    };
+    if existing {
+        if result.is_ok() {
+            let _ = std::fs::remove_file(&backup);
+        } else if backup.exists() {
+            // A partially completed ReplaceFile can have moved the original already.
+            // MoveFile cannot overwrite a file another program just put back.
+            let _ = unsafe { MoveFileW(&HSTRING::from(backup.as_os_str()), &destination) };
+        }
+        let _ = std::fs::remove_dir(&recovery);
+    }
+    result.map_err(|err| {
+        let e = std::io::Error::from_raw_os_error(err.code().0 & 0xffff);
+        if backup.exists() {
+            return SaveError::Other(format!("Windows interrupted the save. Original: {}. Edited copy: {}", backup.display(), tmp.display()));
+        }
         let _ = std::fs::remove_file(tmp);
         // (access denied on a file that isn't read-only: another app holds it open)
         match map_io(e) {
@@ -341,11 +407,12 @@ pub fn replace(tmp: &std::path::Path, path: &std::path::Path) -> Result<(), Save
 pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError> {
     use std::io::Write;
     check_writable(path)?;
+    let expected = destination_stamp(path)?;
     let (w, tmp) = Writer::create(path)?;
     let mut file = w.file;
     file.write_all(bytes).map_err(map_io)?;
     drop(file);
-    replace(&tmp, path)
+    replace(&tmp, path, expected)
 }
 
 #[cfg(test)]
@@ -359,6 +426,32 @@ mod tests {
         let before_state = std::mem::offset_of!(FormInfo, state);
         assert_eq!(std::mem::offset_of!(FormInfo, js_platform), p * 16);
         assert_eq!(before_state, p * 16 + p + p + 17 * p);
+    }
+
+    #[test]
+    fn equal_size_and_time_do_not_identify_a_replaced_file() {
+        let path = std::env::temp_dir().join(format!("skyleaf-stamp-{}.pdf", std::process::id()));
+        let other = path.with_extension("replacement");
+        std::fs::write(&path, b"one").unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let before = file_stamp(&original).unwrap();
+        std::fs::write(&other, b"two").unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(original.metadata().unwrap().modified().unwrap()).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_ne!(stamp(&path), Some(before));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_as_preserves_a_destination_created_while_writing() {
+        let dest = std::env::temp_dir().join(format!("skyleaf-save-race-{}.pdf", std::process::id()));
+        let (writer, tmp) = Writer::create(&dest).unwrap();
+        drop(writer);
+        std::fs::write(&dest, b"another document").unwrap();
+        assert!(matches!(replace(&tmp, &dest, None), Err(SaveError::Changed)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"another document");
+        assert!(!tmp.exists());
+        std::fs::remove_file(dest).unwrap();
     }
 
     #[test]

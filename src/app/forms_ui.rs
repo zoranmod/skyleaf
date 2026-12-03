@@ -145,7 +145,7 @@ impl Reader {
         for k in keys {
             let (pw, ph) = (k.page_w as i32, k.page_h as i32);
             let g = layout::grid(pw, ph);
-            let (x, y, w, h) = g.rect(pw, ph, k.tx as i32, k.ty as i32);
+            let (x, y, w, h) = g.rect(pw, ph, k.tx, k.ty);
             let tile = [x as f32 / pw as f32, y as f32 / ph as f32, (x + w) as f32 / pw as f32, (y + h) as f32 / ph as f32];
             if rects.iter().any(|(p, r)| *p == k.page && hits(tile, rot_rect(k.look & 3, *r))) {
                 self.stale.insert(k);
@@ -279,7 +279,7 @@ impl Reader {
                         self.ask_save_as(p, cx);
                         format!("{name} was changed by another app. Save under another name to keep both")
                     }
-                    SaveError::Other(_) => format!("Couldn't save {name}"),
+                    SaveError::Other(reason) => format!("Couldn't save {name}. {reason}"),
                 };
                 match &mut self.ask_save {
                     Some(a) if a.doc_id == self.t.doc_id => a.error = Some(text),
@@ -315,6 +315,8 @@ impl Reader {
 
     /// Closing the window: asks about each tab with changes first; true when it may close now.
     pub(super) fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Explorer print sessions never save reader settings or interrupt a spooler job.
+        if self.print_only { return !self.printing }
         if self.ask_save.is_some() {
             return false;
         }

@@ -32,7 +32,9 @@ fn work_area(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(mon, &mut info).as_bool().then_some(info.rcWork)
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return None }
+        let work = info.rcWork;
+        (work.right > work.left && work.bottom > work.top).then_some(work)
     }
 }
 
@@ -58,6 +60,31 @@ pub(super) struct OpeningPaper {
     doc: u64,
     target: RECT,
     requested: bool,
+    placement_started: Option<Instant>,
+}
+
+impl OpeningPaper {
+    fn use_actual_bounds(&self, positioning: bool, now: Instant) -> bool {
+        (self.requested && !positioning)
+            || self.placement_started.is_some_and(|started| now.duration_since(started) >= Duration::from_millis(500))
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_and_delayed_placements_reveal_at_actual_bounds() {
+        let start = Instant::now();
+        let mut paper = OpeningPaper { doc: 1, target: RECT::default(), requested: false, placement_started: None };
+        assert!(!paper.use_actual_bounds(true, start + Duration::from_secs(3)));
+        paper.placement_started = Some(start);
+        assert!(!paper.use_actual_bounds(true, start + Duration::from_millis(100)));
+        assert!(paper.use_actual_bounds(true, start + Duration::from_millis(500)));
+        paper.requested = true;
+        assert!(paper.use_actual_bounds(false, start + Duration::from_millis(5)));
+    }
 }
 
 /// The regular window's exact restore bounds and normal/maximized placement, kept across
@@ -122,6 +149,7 @@ fn set_border(hwnd: HWND, on: bool) {
 impl Reader {
     /// How tall the title bar is: none in clean view.
     pub(super) fn top_h(&self) -> f32 {
+        if self.print_only { return 0.0 }
         if self.clean && (self.paper_window.is_some() || self.paper_unavailable || (self.t.doc.is_none() && self.photo_native_size().is_none())) { 0.0 } else { TITLE_H }
     }
 
@@ -213,7 +241,7 @@ impl Reader {
         } else if !animate {
             self.clean_zone = false;
             self.clean_anim = None;
-            self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: to, requested: false });
+            self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: to, requested: false, placement_started: None });
             self.t.anchor = Some(Anchor { page, fx: 0.0, fy: 0.0, view_x: 0.0, view_y: f64::from(final_y - to.top) });
         } else {
             self.clean_zone = false;
@@ -441,14 +469,15 @@ impl Reader {
             if let (Some((_, sheet)), Some(c), Some(work)) = (self.paper_geometry(page), client_rect(hwnd), work_area(hwnd)) {
                 self.clean_padding = (0, 0);
                 let width = self.photo_native_size().map_or(width(c), |(w, _)| width(c).min(w as i32));
-                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width, work), requested: false });
+                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width, work),
+                    requested: false, placement_started: None });
                 self.clean_work_height = height(work);
             }
         }
         if let Some(p) = &mut self.opening_paper {
-            if p.requested && !native.positioning() && let Some(actual) = client_rect(hwnd) {
-                // Windows may constrain a placement or reject it. Prepare at the size it
-                // actually accepted instead of posting the same command on every frame.
+            if p.use_actual_bounds(native.positioning(), Instant::now()) && let Some(actual) = client_rect(hwnd) {
+                // A constrained or delayed placement must not keep a fully loaded window
+                // cloaked. Prepare at the physical size Windows currently gives us.
                 p.target = actual;
             }
             let r = p.target;
@@ -462,6 +491,7 @@ impl Reader {
             let hwnd = HWND(self.hwnd as *mut _);
             if let (Some(p), Some(native)) = (&mut self.opening_paper, &self.paper_window)
                 && client_rect(hwnd).is_some_and(|c| c != p.target) && !native.moving() {
+                p.placement_started.get_or_insert_with(Instant::now);
                 if !p.requested && !native.positioning() {
                     p.requested = true;
                     native.post(Command::Client(p.target));

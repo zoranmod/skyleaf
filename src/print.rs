@@ -9,6 +9,8 @@ use windows::core::PCWSTR;
 
 use crate::pdf::{Api, Document, PrintJob};
 
+pub mod batch;
+
 /// Where a page of `pt` points goes on paper of `paper` device pixels at `dpi`: turned a quarter
 /// when its orientation differs from the paper's, shrunk (never enlarged) to the printable area,
 /// centred. Returns x, y, w, h, rotate.
@@ -62,7 +64,7 @@ fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result
     // (a document with a form prints from its copy with the fields flattened in: vector output,
     // and fields marked not to print stay off paper)
     let ok = unsafe { StartPage(dc) } > 0
-        && doc.printable(api).render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray)
+        && doc.printable(api).is_some_and(|d|d.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray))
         && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
@@ -88,20 +90,8 @@ pub fn release(job: &mut PrintJob) {
     }
 }
 
-pub fn photo_points((w, h): (u32, u32), turns: u8) -> (f32, f32) {
-    let (w, h) = if turns % 2 == 0 { (w, h) } else { (h, w) };
-    (w as f32 * 0.75, h as f32 * 0.75)
-}
 
-/// Composite straight-alpha WIC pixels onto the same white paper used by the preview.
-pub fn photo_pixels(
-    path: &std::path::Path,
-    turns: u8,
-    target: (i32, i32),
-    gray: bool,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h, mut pixels) =
-        crate::photo::decode_bgra(path, turns, Some((target.0.max(1) as u32, target.1.max(1) as u32)))?;
+fn white_pixels(pixels: &mut [u8], gray: bool) {
     for p in pixels.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         if a < 255 {
@@ -115,83 +105,8 @@ pub fn photo_pixels(
             p[..3].fill(y);
         }
     }
-    Ok((w, h, pixels))
 }
 
-pub fn photo_job(path: &std::path::Path, source: (u32, u32), turns: u8, job: PrintJob) -> Result<usize, String> {
-    photo_job_to(path, source, turns, job, PCWSTR::null())
-}
-
-fn photo_job_to(
-    path: &std::path::Path,
-    source: (u32, u32),
-    turns: u8,
-    mut job: PrintJob,
-    output: PCWSTR,
-) -> Result<usize, String> {
-    use windows::Win32::Graphics::Gdi::*;
-    let dc = HDC(job.dc as *mut _);
-    unsafe {
-        let paper = (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES));
-        let dpi = (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY));
-        let (x, y, w, h, turn) = place(photo_points(source, turns), paper, dpi);
-        let (pw, ph, pixels) = photo_pixels(path, (turns + turn as u8) % 4, (w, h), job.gray)?;
-        let bitmap = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: pw as i32,
-                biHeight: -(ph as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
-        let info = DOCINFOW {
-            cbSize: size_of::<DOCINFOW>() as i32,
-            lpszDocName: PCWSTR(name.as_ptr()),
-            lpszOutput: output,
-            ..Default::default()
-        };
-        if StartDocW(dc, &info) <= 0 {
-            return Err("The printer didn't accept the photo.".into());
-        }
-        job.started = true;
-        for _ in &job.pages {
-            if StartPage(dc) <= 0 {
-                return Err("The printer couldn't start the page.".into());
-            }
-            SetStretchBltMode(dc, HALFTONE);
-            let _ = SetBrushOrgEx(dc, 0, 0, None);
-            if StretchDIBits(
-                dc,
-                x,
-                y,
-                w,
-                h,
-                0,
-                0,
-                pw as i32,
-                ph as i32,
-                Some(pixels.as_ptr().cast()),
-                &bitmap,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            ) <= 0
-                || EndPage(dc) <= 0
-            {
-                return Err("The photo couldn't be printed.".into());
-            }
-            job.printed += 1;
-        }
-        if EndDoc(dc) <= 0 {
-            return Err("The printer didn't finish the job.".into());
-        }
-        job.finished = true;
-    }
-    Ok(job.printed)
-}
 
 #[cfg(test)]
 mod tests {
@@ -201,19 +116,19 @@ mod tests {
     #[test]
     #[ignore = "requires Microsoft Print to PDF and an explicit test output path"]
     fn photo_print_to_pdf() {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Graphics::Gdi::CreateDCW;
-        use windows::core::w;
-
-        let Some(output) = std::env::var_os("SKYLEAF_PHOTO_PRINT_OUTPUT") else { return };
+        let Some(output) = std::env::var_os("SKYLEAF_PHOTO_PRINT_OUTPUT") else {
+            return;
+        };
         let path = std::path::PathBuf::from(std::env::var_os("SKYLEAF_PHOTO_PRINT_SOURCE").unwrap());
-        assert!(!std::path::Path::new(&output).exists());
-        let output: Vec<_> = output.encode_wide().chain(Some(0)).collect();
-        let dc = unsafe { CreateDCW(w!("WINSPOOL"), w!("Microsoft Print to PDF"), PCWSTR::null(), None) };
-        assert!(!dc.is_invalid());
-        let job = PrintJob { doc: 0, dc: dc.0 as isize, pages: vec![0], name: "Skyleaf photo test".into(),
-            next: 0, printed: 0, started: false, finished: false, gray: false };
-        assert_eq!(photo_job_to(&path, (640, 400), 0, job, PCWSTR(output.as_ptr())).unwrap(), 1);
+        let output = std::path::Path::new(&output);
+        assert!(!output.exists());
+        let files = batch::inspect(None, vec![path], 0).unwrap();
+        let setup = crate::printers::Setup::load("Microsoft Print to PDF").unwrap();
+        let plan = batch::Plan::new(files, setup.paper().unwrap(), batch::Layout::Full, false, 1).unwrap();
+        assert_eq!(
+            batch::spool(None, &plan, &setup, true, Some(output), &false.into()).unwrap(),
+            1
+        );
     }
 
     /// PDFium draws into a GDI device context exactly as into a printer's: here a bitmap's.

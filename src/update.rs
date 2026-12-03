@@ -225,6 +225,11 @@ pub fn app_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn is_redirect(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
 /// The marker doubles as an exclusive lock for update and cleanup, including across processes.
 fn maintenance(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
     use std::io::{Read, Write};
@@ -235,6 +240,9 @@ fn maintenance(dir: &Path, create: bool) -> std::io::Result<std::fs::File> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
     };
+    if is_redirect(&std::fs::symlink_metadata(&stage)?) {
+        return Err(std::io::Error::other("redirected update directory"));
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).share_mode(0);
     let mut file = opts.create_new(fresh).open(stage.join("owner"))?;
@@ -321,7 +329,9 @@ fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         for e in std::fs::read_dir(dir.join(&rel))? {
             let e = e?;
             let r = rel.join(e.file_name());
-            if e.file_type()?.is_dir() {
+            let metadata = std::fs::symlink_metadata(e.path())?;
+            if is_redirect(&metadata) { return Err(std::io::Error::other("redirected file in update")); }
+            if metadata.is_dir() {
                 todo.push(r);
             } else {
                 out.push(r);
@@ -343,6 +353,17 @@ pub fn install(mut download: Download, dir: &Path) -> Result<(), String> {
 
 fn swap(new: &Path, dir: &Path, backup: &Path) -> Result<(), String> {
     let list = files(new).map_err(|e| format!("Couldn't install the update ({e})"))?;
+    // A portable installation can contain junctions into an unrelated folder.
+    for rel in &list {
+        for component in rel.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match std::fs::symlink_metadata(dir.join(component)) {
+                Ok(m) if is_redirect(&m) => return Err(format!("Update path is redirected: {}", component.display())),
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("Cannot inspect update destination: {e}")),
+            }
+        }
+    }
     // the program itself last: if anything before it fails, the old one still runs as it was
     let mut list = list;
     list.sort_by_key(|p| p.as_os_str().eq_ignore_ascii_case("skyleaf.exe"));
@@ -403,7 +424,7 @@ fn cleanup_in(dir: &Path) {
     if let Ok(list) = std::fs::read_dir(dir.join(STAGE)) {
         for entry in list.flatten() {
             if entry.file_name().to_string_lossy().starts_with("update-")
-                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && !is_redirect(&m))
                 && std::fs::read(entry.path().join("complete")).is_ok_and(|s| s == OWNER)
             {
                 let path = entry.path();

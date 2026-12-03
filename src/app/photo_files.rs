@@ -5,6 +5,7 @@ use crate::photo::{self, Msg, Region};
 
 pub(super) struct PhotoTab {
     pub(super) path: PathBuf,
+    pub(super) stamp: Option<crate::forms::FileStamp>,
     pub(super) size: (u32, u32),
     pub(super) image: Option<Arc<RenderImage>>,
     pub(super) folder: Arc<Vec<PathBuf>>,
@@ -23,6 +24,7 @@ impl PhotoTab {
             folder: Arc::new(vec![path.clone()]),
             path,
             index: 0,
+            stamp: None,
             size: (0, 0),
             image: None,
             view: Default::default(),
@@ -153,8 +155,8 @@ impl Reader {
         let Some(i) = self.tab_of(id, true) else { return };
         self.with_tab(i, |r| {
             match msg {
-                Msg::Opened { path, size, image, .. } => r.set_photo(id, path, size, Some(image), None),
-                Msg::Failed { path, message, .. } => r.set_photo(id, path, (0, 0), None, Some(message)),
+                Msg::Opened { path, size, image, stamp, .. } => r.set_photo(id, path, size, Some(image), None, stamp),
+                Msg::Failed { path, message, stamp, .. } => r.set_photo(id, path, (0, 0), None, Some(message), stamp),
                 Msg::Folder { path, paths, index, .. } => {
                     if let Some(p) = r.t.photo.as_mut().filter(|p| p.path == path) {
                         p.folder = paths;
@@ -198,6 +200,7 @@ impl Reader {
         size: (u32, u32),
         image: Option<Arc<RenderImage>>,
         error: Option<String>,
+        stamp: Option<crate::forms::FileStamp>,
     ) {
         if self.t.opening.as_ref() != Some(&path) {
             return;
@@ -210,6 +213,7 @@ impl Reader {
             p.index = 0;
         }
         p.path = path;
+        p.stamp = stamp;
         p.size = size;
         p.image = image;
         p.error = error;

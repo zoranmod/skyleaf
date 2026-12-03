@@ -34,15 +34,24 @@ pub fn list() -> Vec<Printer> {
     unsafe {
         let (mut need, mut count) = (0u32, 0u32);
         let _ = EnumPrintersW(flags, PCWSTR::null(), 4, None, &mut need, &mut count);
-        if need > 0 {
+        if need > 0 && need <= 64 * 1024 * 1024 {
             // (u64s: the records hold pointers, so the buffer is aligned for them)
             let mut buf = vec![0u64; (need as usize).div_ceil(8)];
             let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 8);
-            if EnumPrintersW(flags, PCWSTR::null(), 4, Some(bytes), &mut need, &mut count).is_ok() {
+            if EnumPrintersW(flags, PCWSTR::null(), 4, Some(bytes), &mut need, &mut count).is_ok()
+                && count as usize <= buf.len() * 8 / size_of::<PRINTER_INFO_4W>()
+            {
                 let infos = std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_4W, count as usize);
                 for info in infos {
-                    if !info.pPrinterName.is_null() {
-                        names.push(info.pPrinterName.to_string().unwrap_or_default());
+                    let base = buf.as_ptr() as usize;
+                    if let Some(offset) = (info.pPrinterName.0 as usize)
+                        .checked_sub(base)
+                        .filter(|n| n % 2 == 0 && *n < buf.len() * 8)
+                    {
+                        let tail = std::slice::from_raw_parts(info.pPrinterName.0, (buf.len() * 8 - offset) / 2);
+                        if let Some(end) = tail.iter().position(|&unit| unit == 0) {
+                            names.push(String::from_utf16_lossy(&tail[..end]));
+                        }
                     }
                 }
             }
@@ -51,7 +60,13 @@ pub fn list() -> Vec<Printer> {
     names.retain(|n| !n.is_empty());
     names.sort_by_key(|n| (Some(n) != default.as_ref(), n.to_lowercase()));
     names.dedup();
-    names.into_iter().map(|name| Printer { default: Some(&name) == default.as_ref(), name }).collect()
+    names
+        .into_iter()
+        .map(|name| Printer {
+            default: Some(&name) == default.as_ref(),
+            name,
+        })
+        .collect()
 }
 
 fn default_name() -> Option<String> {
@@ -115,13 +130,13 @@ impl Setup {
             }
             let mut mode = alloc(size as usize);
             let r = DocumentPropertiesW(None, h.0, &wname, Some(mode.as_mut_ptr() as *mut DEVMODEW), None, DM_OUT_BUFFER.0);
-            (r > 0).then(|| Setup { name: name.to_string(), mode, bytes: size as usize })
+            (r == 1).then(|| Setup { name: name.to_string(), mode, bytes: size as usize }).filter(Setup::valid)
         }
     }
 
     /// Opens the driver's own properties dialog (paper, quality, two-sided…) on these settings;
     /// the changed settings, or None if it was cancelled. Blocks until it closes.
-    pub fn edit(&self, owner: isize) -> Option<Setup> {
+    pub fn edit(&self, owner: isize, color:bool) -> Option<Setup> {
         let wname = HSTRING::from(self.name.as_str());
         let h = Handle::open(&wname)?;
         // (the driver may want more room now than when these settings were read: asked again)
@@ -130,17 +145,18 @@ impl Setup {
             return None;
         }
         let mut out = Setup { name: self.name.clone(), mode: alloc(size as usize), bytes: size as usize };
+        let selected=self.with(color);
         let r = unsafe {
             DocumentPropertiesW(
                 Some(HWND(owner as *mut _)),
                 h.0,
                 &wname,
                 Some(out.mode.as_mut_ptr() as *mut DEVMODEW),
-                Some(self.mode.as_ptr() as *const DEVMODEW),
+                Some(selected.mode()),
                 (DM_IN_BUFFER | DM_OUT_BUFFER | DM_IN_PROMPT).0,
             )
         };
-        (r == 1).then_some(out) // (IDOK)
+        (r == 1 && out.valid()).then_some(out) // (IDOK)
     }
 
     /// These settings with one copy (Skyleaf repeats the pages itself, which every driver
@@ -175,6 +191,16 @@ impl Setup {
         (dm.dmSize as usize).min(self.bytes)
     }
 
+    fn valid(&self) -> bool {
+        let dm = unsafe { &*self.mode() };
+        usize::from(dm.dmSize) >= 72 && usize::from(dm.dmSize) + usize::from(dm.dmDriverExtra) <= self.bytes
+    }
+
+    pub fn preferred_color(&self) -> bool {
+        let mode = unsafe { &*self.mode() };
+        self.public_size() < 104 || mode.dmFields.0 & DM_COLOR.0 == 0 || mode.dmColor != DMCOLOR_MONOCHROME
+    }
+
     fn mode(&self) -> *const DEVMODEW {
         self.mode.as_ptr() as *const DEVMODEW
     }
@@ -193,14 +219,9 @@ impl Setup {
             if ic.is_invalid() {
                 return None;
             }
-            let cap = |i| GetDeviceCaps(Some(ic), i);
-            let p = Paper {
-                size: (cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT)),
-                printable: (cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY), cap(HORZRES), cap(VERTRES)),
-                dpi: (cap(LOGPIXELSX), cap(LOGPIXELSY)),
-            };
+            let p = Paper::from_dc(ic);
             let _ = DeleteDC(ic);
-            (p.size.0 > 0 && p.size.1 > 0 && p.printable.2 > 0 && p.printable.3 > 0 && p.dpi.0 > 0 && p.dpi.1 > 0).then_some(p)
+            p
         }
     }
 
@@ -220,6 +241,27 @@ pub struct Paper {
     pub size: (i32, i32),
     pub printable: (i32, i32, i32, i32),
     pub dpi: (i32, i32),
+}
+
+impl Paper {
+    pub fn from_dc(dc: windows::Win32::Graphics::Gdi::HDC) -> Option<Self> {
+        let cap = |i| unsafe { GetDeviceCaps(Some(dc), i) };
+        let p = Self {
+            size: (cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT)),
+            printable: (cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY), cap(HORZRES), cap(VERTRES)),
+            dpi: (cap(LOGPIXELSX), cap(LOGPIXELSY)),
+        };
+        let (x, y, w, h) = p.printable;
+        (x >= 0
+            && y >= 0
+            && w > 0
+            && h > 0
+            && i64::from(x) + i64::from(w) <= i64::from(p.size.0) + 1
+            && i64::from(y) + i64::from(h) <= i64::from(p.size.1) + 1
+            && p.dpi.0 > 0
+            && p.dpi.1 > 0)
+            .then_some(p)
+    }
 }
 
 #[cfg(test)]

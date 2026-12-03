@@ -293,6 +293,8 @@ struct Reader {
 }
 
 unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size: u32) -> i32 {
+    if size == 0 { return 1; }
+    if param.is_null() || buf.is_null() { return 0; }
     let reader = unsafe { &*(param as *const Reader) };
     let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
     let mut done = 0usize;
@@ -320,6 +322,7 @@ pub struct Document {
     /// Each page's text as search compares it (see search.rs), read the first time it's searched.
     texts: Vec<Option<Box<[char]>>>,
     pub can_print: bool,
+    can_fill: bool,
     pub can_copy: bool,
     /// The form engine (null without an AcroForm), and its callbacks' table (alive as long).
     form: FForm,
@@ -333,7 +336,7 @@ pub struct Document {
     /// The file (and its size and time when opened or last saved: a save checks nobody else
     /// changed it meanwhile), and the password it opened with (a copy to print is opened with it).
     path: PathBuf,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Option<crate::forms::FileStamp>,
     password: Option<std::ffi::CString>,
     /// A document with a form prints from a copy of itself in memory, its fields flattened into
     /// the pages as a printer gets them (fields marked not to print stay off paper). `mem` holds
@@ -357,6 +360,7 @@ impl Document {
         if len > u32::MAX as u64 {
             return Err(OpenError::TooLarge);
         }
+        let stamp = crate::forms::file_stamp(&file);
         let reader = Box::into_raw(Box::new(Reader { file }));
         let access = Box::into_raw(Box::new(FileAccess { len: len as u32, get_block, param: reader as *mut c_void }));
         let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
@@ -375,7 +379,7 @@ impl Document {
         }
         let mut doc = Document::from_raw(api, raw, reader, access, None);
         doc.path = path.to_path_buf();
-        doc.stamp = crate::forms::stamp(path);
+        doc.stamp = stamp;
         doc.password = pw;
         match unsafe { (api.form_type)(raw) } {
             1 | 3 => {
@@ -409,6 +413,7 @@ impl Document {
             pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w.min(14400.0), s.h.min(14400.0)) } else { (612.0, 792.0) });
         }
         let texts = vec![None; pages.len()];
+        let permissions = unsafe { (api.permissions)(raw) };
         Document {
             raw,
             reader,
@@ -417,8 +422,9 @@ impl Document {
             open_pages: HashMap::new(),
             recent_pages: VecDeque::new(),
             texts,
-            can_print: true,
-            can_copy: true,
+            can_print: permissions & (1 << 2) != 0,
+            can_copy: permissions & (1 << 4) != 0,
+            can_fill: permissions & ((1 << 5) | (1 << 8)) != 0,
             form: std::ptr::null_mut(),
             form_info: None,
             focus_page: None,
@@ -435,9 +441,9 @@ impl Document {
 
     /// The document to print (and preview) from: itself, or for a document with a form a copy
     /// with the fields as filled in, made again after any change.
-    pub fn printable(&mut self, api: &Api) -> &mut Document {
+    pub fn printable(&mut self, api: &Api) -> Option<&mut Document> {
         if self.form.is_null() {
-            return self;
+            return Some(self);
         }
         if self.print_copy.is_none() || self.copy_stale {
             if let Some(old) = self.print_copy.take() {
@@ -448,7 +454,7 @@ impl Document {
             self.focus_page = None;
             let mut w = MemWriter::new();
             let ok = unsafe { (api.save_copy)(self.raw, &mut w as *mut MemWriter as *mut c_void, 1) } != 0;
-            if ok && !w.out.is_empty() {
+            if ok && !w.failed && !w.out.is_empty() {
                 let data = w.out;
                 let pw = self.password.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
                 let raw = unsafe { (api.load_mem)(data.as_ptr() as *const c_void, data.len(), pw) };
@@ -457,11 +463,7 @@ impl Document {
                 }
             }
         }
-        if self.print_copy.is_some() {
-            self.print_copy.as_deref_mut().unwrap()
-        } else {
-            self
-        }
+        self.print_copy.as_deref_mut()
     }
 
     /// Done printing: the copy goes.
@@ -472,9 +474,9 @@ impl Document {
     }
 
     /// In a copy to print from: page `index` with its fields flattened into it, as printed.
-    fn flatten_for_print(&mut self, api: &Api, index: u32) {
-        if self.mem.is_none() || !self.flattened.insert(index) {
-            return;
+    fn flatten_for_print(&mut self, api: &Api, index: u32) -> bool {
+        if self.mem.is_none() || self.flattened.contains(&index) {
+            return true;
         }
         if let Some(p) = self.open_pages.remove(&(index as i32)) {
             self.recent_pages.retain(|&i| i != index as i32);
@@ -482,11 +484,13 @@ impl Document {
         }
         unsafe {
             let p = (api.load_page)(self.raw, index as i32);
-            if !p.is_null() {
-                (api.flatten)(p, 1); // FLAT_PRINT
-                (api.close_page)(p);
-            }
+            if p.is_null() { return false; }
+            let result = (api.flatten)(p, 1); // FLAT_PRINT
+            (api.close_page)(p);
+            if result == 0 { return false; }
         }
+        self.flattened.insert(index);
+        true
     }
 
     pub fn title(&self, api: &Api) -> Option<String> {
@@ -576,7 +580,7 @@ impl Document {
     /// A whole page drawn `w` × `h` pixels, turned `rotate` quarters clockwise (1: a landscape page
     /// on portrait paper), in grey if asked (the print preview).
     pub fn render_page(&mut self, api: &Api, index: u32, w: i32, h: i32, rotate: i32, gray: bool) -> Option<Vec<u8>> {
-        self.flatten_for_print(api, index);
+        if !self.flatten_for_print(api, index) { return None; }
         let page = self.page(api, index as i32)?;
         let mut buf = vec![0u8; (w * h * 4) as usize];
         unsafe {
@@ -1118,7 +1122,9 @@ impl Document {
         let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
         // (the document still reads its file as it was when opened: if another app has changed or
         // replaced it since, writing it back would undo that)
-        if same(path, &self.path) && crate::forms::stamp(path) != self.stamp {
+        let overwriting_source = same(path, &self.path);
+        let expected = crate::forms::destination_stamp(path)?;
+        if overwriting_source && (self.stamp.is_none() || expected != self.stamp) {
             return Err(SaveError::Changed);
         }
         let (mut w, tmp) = Writer::create(path)?;
@@ -1128,7 +1134,7 @@ impl Document {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        crate::forms::replace(&tmp, path)?;
+        crate::forms::replace(&tmp, path, expected)?;
         self.path = path.to_path_buf();
         self.stamp = crate::forms::stamp(path);
         Ok(())
@@ -1137,7 +1143,7 @@ impl Document {
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
     pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
-        self.flatten_for_print(api, index);
+        if !self.flatten_for_print(api, index) { return false; }
         let Some(page) = self.page(api, index as i32) else { return false };
         let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
         unsafe { (api.render_dc)(dc, page, x, y, w, h, rotate, flags) != 0 }
@@ -1241,8 +1247,8 @@ pub struct TileKey {
     pub page: u32,
     pub page_w: u32,
     pub page_h: u32,
-    pub tx: u16,
-    pub ty: u16,
+    pub tx: i32,
+    pub ty: i32,
     /// How the page is drawn: quarter turns clockwise (bits 0-1) and night pages (bits 2-3: 0
     /// off, else the theme's paper and ink, see NIGHT).
     pub look: u8,
@@ -1451,6 +1457,7 @@ pub struct CopyJob {
 
 #[derive(Default)]
 struct State {
+    batch_print: VecDeque<Box<dyn FnOnce(Option<&Api>) + Send>>,
     /// Files to open, in the order asked (one per tab).
     open: VecDeque<(u64, PathBuf, Option<String>)>,
     layers: Vec<(u64, u32)>,
@@ -1489,7 +1496,7 @@ impl Worker {
             .spawn(move || {
                 if photo_start {
                     let (lock, signal) = &*s;
-                    let pending = signal.wait_while(lock.lock().unwrap(), |s| s.open.is_empty() && !s.quit).unwrap();
+                    let pending = signal.wait_while(lock.lock().unwrap(), |s| s.open.is_empty() && s.batch_print.is_empty() && !s.quit).unwrap();
                     if pending.quit { return }
                 }
                 run(dll_dir, s, tx)
@@ -1506,6 +1513,26 @@ impl Worker {
 
     pub fn open(&self, doc: u64, path: PathBuf, password: Option<String>) {
         self.with(|s| s.open.push_back((doc, path, password)));
+    }
+
+    /// PDFium stays on its single owning thread. Photo-only print work does not wake it.
+    pub fn print_work<T: Send + 'static>(
+        &self,
+        pdf: bool,
+        f: impl FnOnce(Option<&Api>) -> Result<T, String> + Send + 'static,
+    ) -> flume::Receiver<Result<T, String>> {
+        let (tx, rx) = flume::bounded(1);
+        let task: Box<dyn FnOnce(Option<&Api>) + Send> = Box::new(move |api| {
+            if !tx.is_disconnected() {
+                let _ = tx.send(f(api));
+            }
+        });
+        if pdf {
+            self.with(|s| s.batch_print.push_back(task));
+        } else {
+            std::thread::spawn(move || task(None));
+        }
+        rx
     }
 
     /// Closes document `doc` (its tab closed, or another file opened in it).
@@ -1618,6 +1645,7 @@ impl Drop for Worker {
 }
 
 enum Task {
+    BatchPrint(Box<dyn FnOnce(Option<&Api>) + Send>),
     Close(u64),
     Open(u64, PathBuf, Option<String>),
     Thumb(u64, u32, i32, i32, u8),
@@ -1725,6 +1753,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some(job) = s.print.take() {
                     break Task::Print(job);
                 }
+                if let Some(task) = s.batch_print.pop_front() { break Task::BatchPrint(task) }
                 if let Some(job) = s.search.take() {
                     break Task::Search(job);
                 }
@@ -1735,6 +1764,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             }
         };
         match task {
+            Task::BatchPrint(task) => task(api.as_ref().ok()),
             Task::Close(id) => {
                 if let (Ok(api), Some(d)) = (&api, docs.remove(&id)) {
                     d.close(api);
@@ -1751,11 +1781,8 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 };
 
                 match Document::open(api, &path, password.as_deref()) {
-                    Ok(mut d) => {
+                    Ok(d) => {
                         trace::mark("document parsed");
-                        // (PDF permission bits: 3 print, 5 copy; all set when unprotected or opened
-                        // with the owner's password)
-                        let perms = unsafe { (api.permissions)(d.raw) };
                         let info = DocInfo {
                             path,
                             pages: d.pages.clone(),
@@ -1764,14 +1791,12 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                             tallest: d.pages.iter().map(|p| p.1).fold(1.0, f32::max),
                             wide_sum: d.pages.iter().map(|p| p.0).sum(),
                             title: d.title(api),
-                            can_print: perms & (1 << 2) != 0,
-                            can_copy: perms & (1 << 4) != 0,
+                            can_print: d.can_print,
+                            can_copy: d.can_copy,
                             forms: d.forms,
                             // (bit 6: annotations and forms; bit 9: filling in alone)
-                            can_fill: perms & ((1 << 5) | (1 << 8)) != 0,
+                            can_fill: d.can_fill,
                         };
-                        d.can_print = info.can_print;
-                        d.can_copy = info.can_copy;
                         docs.insert(id, d);
                         let _ = tx.send(Msg::Opened { doc: id, info });
                     }
@@ -1840,7 +1865,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if req.page as usize >= d.pages.len() || req.w <= 0 || req.h <= 0 || req.w > 4096 || req.h > 4096 {
                     continue;
                 }
-                if let Some(bytes) = d.printable(api).render_page(api, req.page, req.w, req.h, req.rotate, req.gray) {
+                if let Some(bytes) = d.printable(api).and_then(|doc| doc.render_page(api, req.page, req.w, req.h, req.rotate, req.gray)) {
                     let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("preview size");
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     let _ = tx.send(Msg::Preview { req, image });
@@ -2240,7 +2265,7 @@ mod form_tests {
             (y0 + 3..y1 - 3).flat_map(|y| (x0 + 3..x1 - 3).map(move |x| (x, y))).filter(|&(x, y)| px[(y * 595 + x) * 4] < 100).count()
         };
         let screen = layer.fields[4].rect;
-        let px = doc.printable(&api).render_page(&api, 0, 595, 842, 0, false).unwrap();
+        let px = doc.printable(&api).unwrap().render_page(&api, 0, 595, 842, 0, false).unwrap();
         assert!(dark_in(&px, name) > 20, "the typed name prints ({} dark pixels)", dark_in(&px, name));
         assert_eq!(dark_in(&px, screen), 0, "a field marked not to print stays off paper");
         doc.drop_print_copy(&api);
