@@ -1282,6 +1282,11 @@ impl Reader {
     }
 
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
+        let form_completion = match &msg {
+            Msg::FormDone { doc } => Some((*doc, true)),
+            Msg::Saved { doc, result, .. } => Some((*doc, result.is_ok())),
+            _ => None,
+        };
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
             Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
@@ -1299,6 +1304,9 @@ impl Reader {
                 _ => {}
             },
             _ => self.on_msg_live(msg, cx),
+        }
+        if let Some((doc, success)) = form_completion {
+            self.resume_form_close(doc, success, cx);
         }
     }
 
@@ -1436,7 +1444,7 @@ impl Reader {
             }
             Msg::FormFocus { focus, .. } => self.got_form_focus(focus, cx),
             Msg::FormCopied { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            Msg::FormDone { .. } => self.form_done(cx),
+            Msg::FormDone { .. } => self.t.inflight = self.t.inflight.saturating_sub(1),
             Msg::TileFailed { key } => {
                 *self.failed.entry(key).or_default() += 1;
                 // (the PDF thread took it off its list: the next frame sends the list again)

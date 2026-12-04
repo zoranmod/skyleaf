@@ -6,11 +6,11 @@ use super::*;
 use crate::forms::{FIELD_TEXT, MOD_ALT, MOD_CTRL, MOD_SHIFT, SaveError};
 use crate::pdf::{FormEvent, MouseKind};
 
-/// A close waiting for edits on their way to the PDF thread.
+/// A close waiting for this document's pending form input or save.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum CloseLater {
     Tab(u64),
-    Window,
+    Window(u64),
 }
 
 /// Closing a document with changes: which, and whether the whole window is closing.
@@ -36,17 +36,27 @@ impl Reader {
         self.worker.form(self.t.doc_id, ev);
     }
 
-    /// The PDF thread handled one edit: a close that waited for it goes on.
-    pub(super) fn form_done(&mut self, cx: &mut Context<Self>) {
-        self.t.inflight = self.t.inflight.saturating_sub(1);
-        if self.t.inflight == 0 && !self.background {
-            match self.close_later.take() {
-                Some(CloseLater::Tab(doc)) if doc == self.t.doc_id => self.request_close_tab(self.cur, cx),
-                Some(CloseLater::Window) => self.close_window_pending = true,
-                other => self.close_later = other,
+    /// Called after restoring the live tab. A background completion can close its
+    /// own tab without accidentally operating on the tab the user switched to.
+    pub(super) fn resume_form_close(&mut self, doc: u64, success: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.close_later else { return };
+        let (CloseLater::Tab(waiting) | CloseLater::Window(waiting)) = pending;
+        if waiting != doc { return }
+        let Some(i) = self.tab_of(doc, false) else { self.close_later = None; return };
+        if success && self.tab_has_pending_form_work(i) { return }
+        self.close_later = None;
+        if success {
+            match pending {
+                CloseLater::Tab(_) => self.request_close_tab(i, cx),
+                CloseLater::Window(_) => self.close_window_pending = true,
             }
-            cx.notify();
         }
+        cx.notify();
+    }
+
+    fn tab_has_pending_form_work(&self, i: usize) -> bool {
+        let tab = if i == self.cur { &self.t } else { &self.tabs[i] };
+        tab.inflight > 0 || tab.saving
     }
 
     fn fillable(&self) -> bool {
@@ -225,6 +235,7 @@ impl Reader {
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Document".into());
         let name = format!("{stem} (filled).pdf");
         let doc_id = self.t.doc_id;
+        self.t.saving = true;
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
@@ -234,11 +245,13 @@ impl Reader {
             let chosen = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
-                if let (Some(p), Some(i)) = (chosen, r.tab_of(doc_id, false)) {
-                    r.with_tab(i, |r| {
-                        r.t.saving = true;
-                        r.worker.save(doc_id, p);
-                    });
+                if let Some(i) = r.tab_of(doc_id, false) {
+                    if let Some(path) = chosen {
+                        r.worker.save(doc_id, path);
+                    } else {
+                        r.with_tab(i, |r| r.t.saving = false);
+                        r.resume_form_close(doc_id, false, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -292,12 +305,10 @@ impl Reader {
 
     /// Closing tab `i`: asks first if it has changes.
     pub(super) fn request_close_tab(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.ask_save.is_some() {
+        if self.ask_save.is_some() || i >= self.tabs.len() {
             return;
         }
-        // edits typed a moment ago may not have reached the document yet: wait for them
-        let inflight = if i == self.cur { self.t.inflight } else { self.tabs.get(i).map_or(0, |t| t.inflight) };
-        if inflight > 0 {
+        if self.tab_has_pending_form_work(i) {
             self.switch_to(i, cx);
             self.close_later = Some(CloseLater::Tab(self.t.doc_id));
             return;
@@ -320,9 +331,9 @@ impl Reader {
         if self.ask_save.is_some() {
             return false;
         }
-        if let Some(i) = (0..self.tabs.len()).find(|&i| if i == self.cur { self.t.inflight > 0 } else { self.tabs[i].inflight > 0 }) {
+        if let Some(i) = (0..self.tabs.len()).find(|&i| self.tab_has_pending_form_work(i)) {
             self.switch_to(i, cx);
-            self.close_later = Some(CloseLater::Window);
+            self.close_later = Some(CloseLater::Window(self.t.doc_id));
             return false;
         }
         let first = if self.t.dirty { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].dirty) };
@@ -364,6 +375,7 @@ impl Reader {
                 self.save(false, window, cx);
             }
             // don't save
+            1 if self.t.saving => return,
             1 => self.finish_close(cx),
             // cancel
             _ => {
