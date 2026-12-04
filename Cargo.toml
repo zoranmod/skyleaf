@@ -6,7 +6,7 @@ resolver = "3"
 
 [package]
 name = "skyleaf"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 description = "Skyleaf: a small, fast PDF reader and photo viewer for Windows"
 license = "Apache-2.0"
