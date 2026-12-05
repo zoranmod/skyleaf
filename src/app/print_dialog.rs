@@ -54,7 +54,7 @@ struct Selection {
     layout: PhotoLayout,
     crop: bool,
     plan: Option<Arc<Plan>>,
-    key: Option<(Paper, PhotoLayout, bool, u32)>,
+    key: Option<(Paper, PhotoLayout, bool, u32, u8)>,
     revision: u64,
     loading_preview: bool,
     source_error: Option<String>,
@@ -87,6 +87,8 @@ pub(super) struct PrintDialog {
     empty_error: bool,
     copies: u32,
     color: bool,
+    /// Sheet orientation: 0 each page its own way, 1 portrait, 2 landscape.
+    orient: u8,
     shown: usize,
     asked: Option<PreviewReq>,
     preview: Option<(PreviewReq, Arc<RenderImage>)>,
@@ -99,6 +101,11 @@ pub(super) struct PrintDialog {
     batch: Option<Selection>,
     submit_error: Option<String>,
     wheel: f32,
+    /// The preview enlarged (1 = the whole sheet), moved by (x, y) logical px, and a drag of it
+    /// under way (where the pointer and the offset were when it started).
+    zoom: f32,
+    pan: (f32, f32),
+    pan_drag: Option<((f32, f32), (f32, f32))>,
 }
 
 /// Where things are, in the overlay's coordinates (the document area below the title bar).
@@ -197,6 +204,15 @@ fn caps_of(setup: Setup) -> Option<Caps> {
 }
 
 impl PrintDialog {
+    /// The orientation chosen for every sheet (None: Auto, each its own way).
+    fn orient_choice(&self) -> Option<bool> {
+        match self.orient {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
     fn page_count(&self) -> usize {
         match (&self.mode, &self.range) {
             (PagesMode::All, _) => self.count as usize,
@@ -217,7 +233,7 @@ impl PrintDialog {
         let Some(paper) = self.caps().map(|c| c.paper) else { return };
         let Some(b) = &mut self.batch else { return };
         let Some(files) = &b.files else { return };
-        let key = (paper, b.layout, b.crop, self.copies);
+        let key = (paper, b.layout, b.crop, self.copies, self.orient);
         if b.key == Some(key) {
             return;
         }
@@ -227,8 +243,12 @@ impl PrintDialog {
         self.failed = None;
         self.submit_error = None;
         b.layout_error = None;
+        let orient = match self.orient { 1 => Some(false), 2 => Some(true), _ => None };
         b.plan = match Plan::new(files.clone(), paper, b.layout, b.crop, self.copies) {
-            Ok(plan) => Some(Arc::new(plan)),
+            Ok(mut plan) => {
+                plan.orient = orient;
+                Some(Arc::new(plan))
+            }
             Err(e) => {
                 b.layout_error = Some(e);
                 None
@@ -337,6 +357,7 @@ impl Reader {
             empty_error: false,
             copies: 1,
             color: true,
+            orient: 0,
             shown: 0,
             asked: None,
             preview: None,
@@ -347,6 +368,9 @@ impl Reader {
             batch,
             submit_error: None,
             wheel: 0.0,
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            pan_drag: None,
         });
         self.menu = None;
         self.focus_print = true;
@@ -496,8 +520,23 @@ impl Reader {
         let n = d.page_count() as i64;
         if n > 0 {
             d.shown = (d.shown as i64).saturating_add(by).clamp(0, n - 1) as usize;
+            d.zoom = 1.0;
+            d.pan = (0.0, 0.0);
             cx.notify();
         }
+    }
+
+    /// The preview a step larger (1) or smaller (-1): whole sheet, 150, 200, 300, 400, 600 %.
+    pub(super) fn print_zoom(&mut self, by: i32, cx: &mut Context<Self>) {
+        const STEPS: [f32; 6] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let Some(d) = &mut self.print else { return };
+        let i = STEPS.iter().position(|&s| s >= d.zoom - 0.01).unwrap_or(0) as i32;
+        let next = STEPS[(i + by).clamp(0, STEPS.len() as i32 - 1) as usize];
+        // (the middle of the well stays where it is)
+        let k = next / d.zoom;
+        d.pan = if next <= 1.0 { (0.0, 0.0) } else { (d.pan.0 * k, d.pan.1 * k) };
+        d.zoom = next;
+        cx.notify();
     }
 
     /// Print: reaches the printer on a thread, then hands the job to the PDF thread.
@@ -521,6 +560,7 @@ impl Reader {
         let Some(caps) = d.caps() else { return };
         let setup = caps.setup.clone();
         let job_setup = setup.clone();
+        let job_orient = d.orient_choice();
         let printer = setup.name.clone();
         let color = d.color_on();
         if d.page_count().saturating_mul(d.copies as usize)>1_000_000 {
@@ -540,7 +580,7 @@ impl Reader {
             let _ = this.update(cx, |r, cx| {
                 let n = pages.len();
                 // (a job not used deletes its device context when dropped)
-                let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color, setup: Some(job_setup.clone()) });
+                let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color, setup: Some(job_setup.clone()), orient: job_orient });
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
@@ -644,12 +684,12 @@ impl Reader {
         let custom = d.mode == PagesMode::Custom;
         let error = custom && (matches!(d.range, Range::Format | Range::Beyond | Range::TooMany) || d.empty_error);
         let content: f32 = 24.0 + 14.0 + 32.0 + 4.0 + 20.0 + 8.0 + 32.0 + if custom { 6.0 + 32.0 } else { 0.0 }
-            + if error { 2.0 + 16.0 } else { 0.0 } + 8.0 + 32.0 + if color_row { 8.0 + 32.0 } else { 0.0 } + 16.0 + 32.0;
+            + if error { 2.0 + 16.0 } else { 0.0 } + 8.0 + 32.0 + if color_row { 8.0 + 32.0 } else { 0.0 } + 8.0 + 32.0 + 16.0 + 32.0;
         let (cw, ch) = if wide {
             // as tall as the window allows (up to 1000), as wide as the paper at that height needs
             // (the preview fills its well), never under the 720 × 480 it starts from
             let ch = if wh - 48.0 > 480.0 { (wh - 48.0).min(1000.0) } else { (wh - 32.0).min(480.0) };
-            let p = d.caps().map(|c| c.paper);
+            let p = self.shown_paper();
             let aspect = p.map_or(210.0 / 297.0, |p| (p.size.0 as f32 / p.dpi.0 as f32) / (p.size.1 as f32 / p.dpi.1 as f32));
             let well_w = (ch - 32.0 - 20.0 - 60.0) * aspect + 40.0;
             let cw = (well_w + COL_W + 48.0).max(720.0).min(ww - if ww - 48.0 > 720.0 { 48.0 } else { 32.0 });
@@ -675,7 +715,10 @@ impl Reader {
             return Some(b.plan.as_ref().map_or(paper, |p| p.paper_for(page as usize)));
         }
         let pt = self.t.doc.as_ref().and_then(|doc| doc.pages.get(page as usize).copied());
-        Some(pt.map_or(paper, |pt| paper.oriented(pt.0 > pt.1)))
+        Some(match d.orient_choice() {
+            Some(o) => paper.oriented(o),
+            None => pt.map_or(paper, |pt| paper.oriented(pt.0 > pt.1)),
+        })
     }
 
     /// The sheet and the page on it, in the well (logical px, snapped to device pixels), and
@@ -691,13 +734,16 @@ impl Reader {
             return None;
         }
         let (pw, ph) = if aw / ah > aspect { (ah * aspect, ah) } else { (aw, aw / aspect) };
-        let (px_, py_) = (snap((well.0 - pw) / 2.0), snap(20.0 + (ah - ph) / 2.0));
-        let sheet = (px_, py_, snap(pw), snap(ph));
+        let (px_, py_) = ((well.0 - pw) / 2.0, 20.0 + (ah - ph) / 2.0);
+        // (enlarged: around the well's middle, moved by the pan)
+        let (z, (ox, oy)) = (d.zoom.max(1.0), d.pan);
+        let (mx, my) = (well.0 / 2.0, 20.0 + ah / 2.0);
+        let sheet = (snap(mx + (px_ - mx) * z + ox), snap(my + (py_ - my) * z + oy), snap(pw * z), snap(ph * z));
         let Some(paper) = paper else { return Some((sheet, None)) };
         let Some(page) = d.page_at(d.shown) else { return Some((sheet, None)) };
         if let Some(b)=&d.batch {
             b.plan.as_ref()?;
-            let k=s.min(1600. / sheet.2.max(sheet.3));
+            let k=s.min(3200. / sheet.2.max(sheet.3));
             let req=PreviewReq{doc:b.revision,page,w:(sheet.2*k).round().max(1.) as i32,h:(sheet.3*k).round().max(1.) as i32,rotate:0,gray:!d.color_on()};
             return Some((sheet,Some((sheet,req))));
         }
@@ -713,9 +759,9 @@ impl Reader {
         );
         let (mut dw, mut dh) = ((r.2 * s).round().max(1.0), (r.3 * s).round().max(1.0));
         let long = dw.max(dh);
-        if long > 1600.0 {
-            dw = (dw * 1600.0 / long).round().max(1.0);
-            dh = (dh * 1600.0 / long).round().max(1.0);
+        if long > 3200.0 {
+            dw = (dw * 3200.0 / long).round().max(1.0);
+            dh = (dh * 3200.0 / long).round().max(1.0);
         }
         let req = PreviewReq { doc: d.doc_id, page, w: dw as i32, h: dh as i32, rotate, gray: !d.color_on() };
         Some((sheet, Some((r, req))))
@@ -785,7 +831,7 @@ impl Reader {
                 .id("print-overlay")
                 .occlude()
                 .absolute()
-                .top(px(if self.print_only { 0. } else { self.top_h() }))
+                .top(px(if self.print_only { TITLE_H } else { self.top_h() }))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -921,6 +967,16 @@ impl Reader {
             .when(n > 1, |p| {
                 p.child(self.ghost("print-next", t, 28.0, 28.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
                     |c| icon("right", 16.0, c).into_any_element(), cx, |this, _, cx| this.print_step(1, cx)))
+            })
+            .when(n > 0, |p| {
+                let z = d.zoom;
+                p.child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(t.stroke2))
+                    .child(self.ghost("print-zoom-out", t, 28.0, 28.0, z > 1.0, false, "Smaller (Ctrl + wheel)".into(),
+                        |c| icon("minus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(-1, cx)))
+                    .child(div().min_w(px(40.0)).flex().justify_center().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2)
+                        .child(format!("{:.0}%", z * 100.0)))
+                    .child(self.ghost("print-zoom-in", t, 28.0, 28.0, z < 6.0, false, "Larger (Ctrl + wheel; drag to move)".into(),
+                        |c| icon("plus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(1, cx)))
             });
 
         div()
@@ -934,7 +990,20 @@ impl Reader {
             .overflow_hidden()
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 let dy = f32::from(ev.delta.pixel_delta(px(LINE)).y);
+                let dx = f32::from(ev.delta.pixel_delta(px(LINE)).x);
+                if ev.modifiers.control {
+                    if dy != 0.0 {
+                        this.print_zoom(if dy > 0.0 { 1 } else { -1 }, cx);
+                    }
+                    return;
+                }
                 let Some(d) = &mut this.print else { return };
+                if d.zoom > 1.0 {
+                    // enlarged: the wheel moves the sheet
+                    d.pan = (d.pan.0 + dx, d.pan.1 + dy);
+                    cx.notify();
+                    return;
+                }
                 let lines = matches!(ev.delta, ScrollDelta::Lines(_));
                 d.wheel += dy;
                 let notch = if lines { 1.0 } else { 40.0 };
@@ -942,6 +1011,36 @@ impl Reader {
                     let by = if d.wheel < 0.0 { 1 } else { -1 };
                     d.wheel = 0.0;
                     this.print_step(by, cx);
+                }
+            }))
+            .when(d.zoom > 1.0, |w| w.cursor(if d.pan_drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                let Some(d) = &mut this.print else { return };
+                if ev.click_count >= 2 {
+                    d.zoom = 1.0;
+                    d.pan = (0.0, 0.0);
+                    d.pan_drag = None;
+                } else if d.zoom > 1.0 {
+                    d.pan_drag = Some(((ev.position.x.into(), ev.position.y.into()), d.pan));
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(d) = &mut this.print else { return };
+                let Some((from, pan)) = d.pan_drag else { return };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    d.pan_drag = None;
+                    cx.notify();
+                    return;
+                }
+                let (x, y): (f32, f32) = (ev.position.x.into(), ev.position.y.into());
+                d.pan = (pan.0 + x - from.0, pan.1 + y - from.1);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                if let Some(d) = &mut this.print {
+                    d.pan_drag = None;
+                    cx.notify();
                 }
             }))
             .child(drawing)
@@ -1175,6 +1274,24 @@ impl Reader {
             ))
         });
 
+        // orientation: each sheet its own way (Auto), or all portrait / landscape
+        let orient_row = row().mt(px(8.0)).child(label("Orientation")).child(segmented(
+            "print-orient",
+            &["Auto", "Portrait", "Landscape"],
+            d.orient as usize,
+            cx,
+            Rc::new(|this, i, _, cx| {
+                if let Some(d) = &mut this.print {
+                    d.orient = i as u8;
+                    d.asked = None;
+                    d.zoom = 1.0;
+                    d.pan = (0.0, 0.0);
+                    d.replan();
+                    cx.notify();
+                }
+            }),
+        ));
+
         // footer
         let n = d.page_count();
         let count = match (n,if d.batch.is_some(){1}else{copies}) {
@@ -1320,6 +1437,7 @@ impl Reader {
                         v.child(div().mt(px(5.)).text_size(px(11.)).text_color(t.text2).child(format!("Low resolution · {ppi} ppi")))
                     })
                     .children(color_row)
+                    .child(orient_row)
                     .when_some(note,|v,s|v.child(div().mt(px(7.)).text_size(px(12.)).text_color(t.err).child(s.clone()))),
             )
             .child(div().mt(px(16.0)).when(geo.compact, |r| r.flex_none()).child(footer))

@@ -1441,6 +1441,8 @@ pub struct PrintJob {
     /// The printer's settings the device context was made from: each page then goes on a
     /// sheet turned its own way (a landscape page on a landscape sheet). None: as the printer is.
     pub setup: Option<crate::printers::Setup>,
+    /// The orientation chosen for every page (None: each page its own way).
+    pub orient: Option<bool>,
 }
 
 impl Drop for PrintJob {

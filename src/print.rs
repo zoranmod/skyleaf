@@ -60,7 +60,7 @@ fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result
     // the sheet turned the page's way (between pages; a driver that won't turns the page instead)
     if let Some(setup) = &job.setup {
         let now = crate::printers::Paper::from_dc(dc);
-        let want = pt.0 > pt.1;
+        let want = job.orient.unwrap_or(pt.0 > pt.1);
         if now.is_some_and(|n| n.landscape() != want) {
             setup.reset_dc(job.dc, !job.gray, want);
         }

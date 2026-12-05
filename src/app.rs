@@ -3324,6 +3324,32 @@ impl Reader {
                 // was drawn with the UI font for a moment, and the × showed as a box)
                 .child(div().font_family(CAPTION_FONT).text_size(px(10.0)).child(glyph))
         };
+        if self.print_only {
+            // the print window: its name to move it by, and Windows' three buttons
+            return div()
+                .h(px(TITLE_H))
+                .w_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .child(
+                    div()
+                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .pl(px(12.0))
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(icon("print", 16.0, t.accent_fg))
+                        .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child("Print with Skyleaf")),
+                )
+                .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
+                .child(caption("max", max_glyph, WindowControlArea::Max, false))
+                .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
+                .into_any_element();
+        }
         div()
             .h(px(TITLE_H))
             .w_full()
@@ -3399,6 +3425,7 @@ impl Reader {
             .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
             .child(caption("max", max_glyph, WindowControlArea::Max, false))
             .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
+            .into_any_element()
     }
 
     /// The tabs, in the title bar: the one shown raised on the glass, the others quiet; a close
@@ -3640,7 +3667,8 @@ impl Render for Reader {
             self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
             self.scale = window.scale_factor();
             let vp = window.viewport_size();
-            self.win = (vp.width.into(), vp.height.into());
+            // (under Skyleaf's own title bar, as the reader's)
+            self.win = (vp.width.into(), (f32::from(vp.height) - TITLE_H).max(1.0));
             self.view = self.win;
             if self.focus_print {
                 self.focus_print = false;
@@ -3653,6 +3681,7 @@ impl Render for Reader {
                 .on_action(cx.listener(|r, _: &CloseTab, _, cx| r.close_print(cx)))
                 .on_action(cx.listener(|r, _: &CloseWindow, _, cx| r.close_print(cx)))
                 .on_action(cx.listener(|r, _: &input::Submit, w, cx| r.on_submit(false, w, cx)))
+                .child(self.title_bar(&t, window, cx))
                 .children(self.print_overlay(&t, window, cx));
         }
         if self.title_dirty {
@@ -4250,7 +4279,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
             WindowOptions {
                 windows_wait_for_content: settings.clean_start && path.is_some(),
                 window_bounds: Some(if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
-                titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: !print_only, ..Default::default() }),
+                titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: true, ..Default::default() }),
                 window_min_size: Some(size(px(420.0), px(320.0))),
                 app_id: Some("Skyleaf".into()),
                 ..Default::default()

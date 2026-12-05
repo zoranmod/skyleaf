@@ -220,6 +220,8 @@ pub struct Plan {
     pub paper: Paper,
     pub layout: Layout,
     pub crop: bool,
+    /// The orientation chosen for every sheet (None: each sheet its own way).
+    pub orient: Option<bool>,
     pub copies: u32,
     slots: Vec<Rect>,
     runs: Vec<Run>,
@@ -282,6 +284,7 @@ impl Plan {
             paper,
             layout,
             crop,
+            orient: None,
             copies,
             slots,
             runs,
@@ -291,6 +294,9 @@ impl Plan {
     /// Whether sheet `n` goes on a landscape sheet: a PDF page its own way, a photo alone on a
     /// full page its own way; several photos to a sheet keep the printer's orientation.
     pub fn landscape_for(&self, n: usize) -> bool {
+        if let Some(o) = self.orient {
+            return o;
+        }
         let base = self.paper.landscape();
         let Some(run) = self.runs.get(self.runs.partition_point(|r| r.end <= n)) else { return base };
         let local = n - run.start;
@@ -462,7 +468,7 @@ pub fn preview(
     h: u32,
     gray: bool,
 ) -> Result<Vec<u8>, String> {
-    if w == 0 || h == 0 || w > 1600 || h > 1600 {
+    if w == 0 || h == 0 || w > 3200 || h > 3200 {
         return Err("Invalid preview size.".into());
     }
     let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
