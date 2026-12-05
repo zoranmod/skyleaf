@@ -532,6 +532,8 @@ impl TabState {
 
 pub struct Reader {
     print_only: bool,
+    /// The print window was brought up normal and in front (once).
+    print_shown: bool,
     focus: FocusHandle,
     worker: Worker,
     photo_worker: Option<crate::photo::Worker>,
@@ -745,6 +747,7 @@ impl Reader {
         let opening = path.clone();
         let mut reader = Reader {
             print_only,
+            print_shown: false,
             focus,
             worker,
             photo_worker: None,
@@ -3665,6 +3668,20 @@ impl Render for Reader {
         }
         if self.print_only {
             self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
+            // Explorer starts the print window minimized: once, it comes up normal and in front
+            // (from a thread of its own: shown from inside GPUI's handling, the new size is lost)
+            if !self.print_shown && self.hwnd != 0 {
+                self.print_shown = true;
+                let h = self.hwnd;
+                std::thread::spawn(move || unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+                    let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                });
+            }
             self.scale = window.scale_factor();
             let vp = window.viewport_size();
             // (under Skyleaf's own title bar, as the reader's)
