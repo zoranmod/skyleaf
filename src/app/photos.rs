@@ -358,6 +358,20 @@ impl Reader {
         let (ax, ay) = at.unwrap_or((vw / 2., vh / 2.));
         self.t.anchor = Anchor::at(l, self.t.scroll, ax, ay);
         let zoom = zoom.clamp(0.0001, 16.0);
+        // clean view, as for a PDF: the window grows and shrinks with the photo while it fits on
+        // the screen; past that the window stays at its largest and the photo zooms inside it
+        if self.clean && !self.clean_zone {
+            if let Some(fits) = self.photo_fits_window(zoom) {
+                if self.zoom_paper(Some(zoom)) && fits {
+                    self.t.photo.as_mut().unwrap().view.clean_zoom = None;
+                    self.t.fit = Fit::Free;
+                    self.t.zoom = zoom;
+                    self.t.target = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         if self.clean {
             self.t.photo.as_mut().unwrap().view.clean_zoom = Some(zoom);
         }

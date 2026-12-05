@@ -162,6 +162,16 @@ impl Reader {
         if self.clean && self.paper_window.is_some() { 0.0 } else { layout::BOTTOM }
     }
 
+    /// Whether the photo at `zoom` fits a window on this screen (None: not in a paper window).
+    pub(super) fn photo_fits_window(&self, zoom: f32) -> Option<bool> {
+        self.paper_window.as_ref()?;
+        self.photo_native_size()?;
+        let work = work_area(HWND(self.hwnd as *mut _))?;
+        let (unit, sheet) = self.paper_geometry(0)?;
+        let (_, max) = sheet.limits(work);
+        Some((unit * zoom).round() as i32 <= max)
+    }
+
     fn paper_geometry(&self, page: usize) -> Option<(f32, Paper)> {
         if let Some((w, h)) = self.photo_native_size() {
             return Some((w, Paper { ratio: f64::from(h) / f64::from(w), min_width: 1, max_width: (w * 16.0).round() as i32, fit_height: true }));

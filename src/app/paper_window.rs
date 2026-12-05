@@ -94,7 +94,7 @@ pub(super) struct Paper {
 }
 
 impl Paper {
-    fn limits(self, work: RECT) -> (i32, i32) {
+    pub(in crate::app) fn limits(self, work: RECT) -> (i32, i32) {
         let width_limit = self.max_width.min(width(work));
         let max = if self.fit_height {
             width_limit.min((f64::from(height(work)) / self.ratio).round() as i32)
