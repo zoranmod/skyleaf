@@ -160,6 +160,12 @@ pub(super) fn parse_range(text: &str, count: u32) -> Range {
     if out.is_empty() { Range::Incomplete } else { Range::Ok(out) }
 }
 
+/// The printer's summary with the orientation of the sheet shown ("A4 · Landscape").
+fn oriented_summary(s: &str, landscape: bool) -> String {
+    let (from, to) = if landscape { (" · Portrait", " · Landscape") } else { (" · Landscape", " · Portrait") };
+    s.replacen(from, to, 1)
+}
+
 fn summary(setup: &Setup, paper: &Paper) -> String {
     let (form, two_sided) = setup.form();
     let orient = if i64::from(paper.size.0) * i64::from(paper.dpi.1) > i64::from(paper.size.1) * i64::from(paper.dpi.0) {
@@ -514,6 +520,7 @@ impl Reader {
         if d.batch.is_some() {self.print_selection(cx);return;}
         let Some(caps) = d.caps() else { return };
         let setup = caps.setup.clone();
+        let job_setup = setup.clone();
         let printer = setup.name.clone();
         let color = d.color_on();
         if d.page_count().saturating_mul(d.copies as usize)>1_000_000 {
@@ -533,7 +540,7 @@ impl Reader {
             let _ = this.update(cx, |r, cx| {
                 let n = pages.len();
                 // (a job not used deletes its device context when dropped)
-                let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color });
+                let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color, setup: Some(job_setup.clone()) });
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
@@ -658,13 +665,26 @@ impl Reader {
         Some(Geo { wide, compact, card: (cx_, cy_, cw, ch), well, picker })
     }
 
+    /// The sheet the shown page goes on: the printer's, turned the page's way (a landscape page
+    /// or photo on a landscape sheet).
+    fn shown_paper(&self) -> Option<Paper> {
+        let d = self.print.as_ref()?;
+        let paper = d.caps()?.paper;
+        let Some(page) = d.page_at(d.shown) else { return Some(paper) };
+        if let Some(b) = &d.batch {
+            return Some(b.plan.as_ref().map_or(paper, |p| p.paper_for(page as usize)));
+        }
+        let pt = self.t.doc.as_ref().and_then(|doc| doc.pages.get(page as usize).copied());
+        Some(pt.map_or(paper, |pt| paper.oriented(pt.0 > pt.1)))
+    }
+
     /// The sheet and the page on it, in the well (logical px, snapped to device pixels), and
     /// what to render for it.
     fn sheet(&self, well: (f32, f32)) -> Option<((f32, f32, f32, f32), Option<((f32, f32, f32, f32), PreviewReq)>)> {
         let d = self.print.as_ref()?;
         let s = self.scale;
         let snap = |v: f32| (v * s).round() / s;
-        let paper = d.caps().map(|c| c.paper);
+        let paper = self.shown_paper();
         let aspect = paper.map_or(210.0 / 297.0, |p| (p.size.0 as f32 / p.dpi.0 as f32) / (p.size.1 as f32 / p.dpi.1 as f32));
         let (aw, ah) = (well.0 - 40.0, well.1 - 20.0 - 60.0);
         if aw < 40.0 || ah < 40.0 {
@@ -1027,7 +1047,7 @@ impl Reader {
             _ if none => (String::new(), t.text3),
             (_, CapsState::Loading) => ("Checking printer…".to_string(), t.text3),
             (_, CapsState::Failed) => ("This printer isn't responding".to_string(), t.err),
-            (_, CapsState::Ready(c)) => (c.summary.clone(), t.text3),
+            (_, CapsState::Ready(c)) => (oriented_summary(&c.summary, self.shown_paper().is_some_and(|p| p.landscape())), t.text3),
         };
         let link_on = d.caps().is_some() && !d.busy;
         let accent = t.accent_fg;

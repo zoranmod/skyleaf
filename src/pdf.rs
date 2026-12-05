@@ -1438,6 +1438,9 @@ pub struct PrintJob {
     pub finished: bool,
     /// Black and white (drawn in grey).
     pub gray: bool,
+    /// The printer's settings the device context was made from: each page then goes on a
+    /// sheet turned its own way (a landscape page on a landscape sheet). None: as the printer is.
+    pub setup: Option<crate::printers::Setup>,
 }
 
 impl Drop for PrintJob {

@@ -57,6 +57,14 @@ fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result
     };
     job.next += 1;
     let Some(&pt) = doc.pages.get(p as usize) else { return None };
+    // the sheet turned the page's way (between pages; a driver that won't turns the page instead)
+    if let Some(setup) = &job.setup {
+        let now = crate::printers::Paper::from_dc(dc);
+        let want = pt.0 > pt.1;
+        if now.is_some_and(|n| n.landscape() != want) {
+            setup.reset_dc(job.dc, !job.gray, want);
+        }
+    }
     let paper = unsafe { (GetDeviceCaps(Some(dc), HORZRES), GetDeviceCaps(Some(dc), VERTRES)) };
     let dpi = unsafe { (GetDeviceCaps(Some(dc), LOGPIXELSX), GetDeviceCaps(Some(dc), LOGPIXELSY)) };
     let (x, y, w, h, rotate) = place(pt, paper, dpi);

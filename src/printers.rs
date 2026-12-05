@@ -8,7 +8,8 @@ use std::os::windows::ffi::OsStringExt;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
-    CreateDCW, CreateICW, DeleteDC, GetDeviceCaps, DEVMODEW, DMCOLOR_COLOR, DMCOLOR_MONOCHROME, DM_COLOR, DM_COPIES,
+    CreateDCW, CreateICW, DeleteDC, GetDeviceCaps, ResetDCW, DEVMODEW, DMCOLOR_COLOR, DMCOLOR_MONOCHROME, DMORIENT_LANDSCAPE,
+    DMORIENT_PORTRAIT, DM_COLOR, DM_COPIES, DM_ORIENTATION, HDC,
     DM_DUPLEX, DM_IN_BUFFER, DM_IN_PROMPT, DM_OUT_BUFFER, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX,
     PHYSICALOFFSETY, PHYSICALWIDTH, VERTRES,
 };
@@ -172,6 +173,24 @@ impl Setup {
         s
     }
 
+    /// These settings on a portrait or a landscape sheet.
+    fn oriented(&self, landscape: bool) -> Setup {
+        let mut s = self.clone();
+        if s.public_size() >= 104 {
+            let dm = unsafe { &mut *(s.mode.as_mut_ptr() as *mut DEVMODEW) };
+            dm.Anonymous1.Anonymous1.dmOrientation = if landscape { DMORIENT_LANDSCAPE } else { DMORIENT_PORTRAIT } as i16;
+            dm.dmFields |= DM_ORIENTATION;
+        }
+        s
+    }
+
+    /// Turns a printer's device context made from these settings to a portrait or landscape
+    /// sheet (between pages); whether the driver took it.
+    pub fn reset_dc(&self, dc: isize, color: bool, landscape: bool) -> bool {
+        let s = self.with(color).oriented(landscape);
+        unsafe { !ResetDCW(HDC(dc as *mut _), s.mode()).is_invalid() }
+    }
+
     /// The paper's name as the driver calls it ("A4"), and whether it prints on both sides.
     pub fn form(&self) -> (String, bool) {
         if self.public_size() < 168 {
@@ -244,6 +263,27 @@ pub struct Paper {
 }
 
 impl Paper {
+    /// Wider than tall.
+    pub fn landscape(&self) -> bool {
+        i64::from(self.size.0) * i64::from(self.dpi.1) > i64::from(self.size.1) * i64::from(self.dpi.0)
+    }
+
+    /// The same sheet turned a quarter (as the driver lays it out in the other orientation: the
+    /// top margin becomes the left one).
+    pub fn turned(self) -> Paper {
+        let (x, y, w, h) = self.printable;
+        Paper {
+            size: (self.size.1, self.size.0),
+            printable: (y, (self.size.0 - x - w).max(0), h, w),
+            dpi: (self.dpi.1, self.dpi.0),
+        }
+    }
+
+    /// This sheet in the orientation asked for.
+    pub fn oriented(self, landscape: bool) -> Paper {
+        if self.landscape() == landscape { self } else { self.turned() }
+    }
+
     pub fn from_dc(dc: windows::Win32::Graphics::Gdi::HDC) -> Option<Self> {
         let cap = |i| unsafe { GetDeviceCaps(Some(dc), i) };
         let p = Self {

@@ -288,19 +288,61 @@ impl Plan {
             sheets,
         })
     }
+    /// Whether sheet `n` goes on a landscape sheet: a PDF page its own way, a photo alone on a
+    /// full page its own way; several photos to a sheet keep the printer's orientation.
+    pub fn landscape_for(&self, n: usize) -> bool {
+        let base = self.paper.landscape();
+        let Some(run) = self.runs.get(self.runs.partition_point(|r| r.end <= n)) else { return base };
+        let local = n - run.start;
+        match &self.files[run.file].kind {
+            Kind::Pdf(pages) => {
+                let pt = pages[local % pages.len()];
+                pt.0 > pt.1
+            }
+            Kind::Photo { .. } if self.layout == Layout::Full && self.slots.len() == 1 => {
+                let index = local / self.copies as usize;
+                match self.files.get(run.file + index).map(|f| &f.kind) {
+                    Some(Kind::Photo { size, turns }) => {
+                        let (w, h) = if turns % 2 == 0 { *size } else { (size.1, size.0) };
+                        if w == h { base } else { w > h }
+                    }
+                    _ => base,
+                }
+            }
+            _ => base,
+        }
+    }
+
+    /// The sheet `n` is laid out on: the printer's paper, turned its way.
+    pub fn paper_for(&self, n: usize) -> Paper {
+        self.paper.oriented(self.landscape_for(n))
+    }
+
     fn sheet(&self, n: usize) -> Option<Sheet> {
+        self.sheet_on(n, self.paper_for(n))
+    }
+
+    /// Sheet `n` laid out on `paper` (the printer's own measure of it while printing).
+    fn sheet_on(&self, n: usize, paper: Paper) -> Option<Sheet> {
         let run = self.runs.get(self.runs.partition_point(|r| r.end <= n))?;
         let local = n - run.start;
         match &self.files[run.file].kind {
             Kind::Pdf(pages) => {
                 let page = local % pages.len();
-                let (_, _, w, h) = self.paper.printable;
-                let (x, y, w, h, rot) = super::place(pages[page], (w, h), self.paper.dpi);
+                let (_, _, w, h) = paper.printable;
+                let (x, y, w, h, rot) = super::place(pages[page], (w, h), paper.dpi);
                 Some(Sheet::Pdf(run.file, page, Rect { x, y, w, h }, rot))
             }
             Kind::Photo { .. } => {
-                let mut out = Vec::with_capacity(self.slots.len());
-                for (j, &slot) in self.slots.iter().enumerate() {
+                let turned;
+                let slots = if paper == self.paper {
+                    &self.slots
+                } else {
+                    turned = frames(self.layout, paper).ok()?;
+                    &turned
+                };
+                let mut out = Vec::with_capacity(slots.len());
+                for (j, &slot) in slots.iter().enumerate() {
                     let index = (local * self.slots.len() + j) / self.copies as usize;
                     if index >= run.count {
                         break;
@@ -309,7 +351,7 @@ impl Plan {
                     let Kind::Photo { size, turns } = self.files[file].kind else {
                         return None;
                     };
-                    out.push(picture(file, size, turns, slot, self.paper.dpi, self.crop));
+                    out.push(picture(file, size, turns, slot, paper.dpi, self.crop));
                 }
                 Some(Sheet::Photos(out))
             }
@@ -424,7 +466,7 @@ pub fn preview(
         return Err("Invalid preview size.".into());
     }
     let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
-    let paper = plan.paper;
+    let paper = plan.paper_for(n);
     let rect = |r: Rect| {
         let x = |v: i32| (f64::from(v) * f64::from(w) / f64::from(paper.size.0)).round() as i64;
         let y = |v: i32| (f64::from(v) * f64::from(h) / f64::from(paper.size.1)).round() as i64;
@@ -618,7 +660,13 @@ pub fn spool(
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Printing was cancelled.".into());
         }
-        let sheet = plan.sheet(number).ok_or("This sheet is unavailable.")?;
+        // the printer's sheet turned this sheet's way (between pages), measured as it now is
+        let want = plan.landscape_for(number);
+        let mut on = Paper::from_dc(spool.dc).ok_or("The printer returned an invalid printable area.")?;
+        if on.landscape() != want && setup.reset_dc(spool.dc.0 as isize, color, want) {
+            on = Paper::from_dc(spool.dc).ok_or("The printer returned an invalid printable area.")?;
+        }
+        let sheet = plan.sheet_on(number, on).ok_or("This sheet is unavailable.")?;
         if unsafe { StartPage(spool.dc) } <= 0 {
             return Err("The printer couldn't start a page.".into());
         }
@@ -803,6 +851,26 @@ mod tests {
 
     /// Dedicated synthetic inputs, with explicit output filenames for the Windows virtual printer.
     #[test]
+    #[ignore = "requires Microsoft Print to PDF and SKYLEAF_BATCH_INPUT/OUTPUT_DIR"]
+    fn landscape_pages_print_on_landscape_sheets() {
+        // SKYLEAF_ORIENT_INPUT: a PDF whose first page is landscape and second portrait
+        let input = PathBuf::from(std::env::var_os("SKYLEAF_ORIENT_INPUT").unwrap());
+        let output = PathBuf::from(std::env::var_os("SKYLEAF_BATCH_OUTPUT_DIR").unwrap()).join("orient.pdf");
+        let _one = crate::pdf::tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let setup = Setup::load("Microsoft Print to PDF").unwrap();
+        let paper = setup.paper().unwrap().oriented(false);
+        let files = inspect(Some(&api), vec![input], 0).unwrap();
+        let plan = Plan::new(files, paper, Layout::Full, false, 1).unwrap();
+        assert!(plan.landscape_for(0) && !plan.landscape_for(1));
+        assert!(plan.paper_for(0).landscape() && !plan.paper_for(1).landscape());
+        assert_eq!(spool(Some(&api), &plan, &setup, true, Some(&output), &false.into()).unwrap(), 2);
+        let doc = crate::pdf::Document::open(&api, &output, None).unwrap();
+        assert!(doc.pages[0].0 > doc.pages[0].1, "first sheet landscape: {:?}", doc.pages[0]);
+        assert!(doc.pages[1].0 < doc.pages[1].1, "second sheet portrait: {:?}", doc.pages[1]);
+    }
+
+#[test]
     #[ignore = "requires Microsoft Print to PDF and SKYLEAF_BATCH_INPUT/OUTPUT_DIR"]
     fn mixed_selection_to_microsoft_pdf() {
         let input = PathBuf::from(std::env::var_os("SKYLEAF_BATCH_INPUT").unwrap());
