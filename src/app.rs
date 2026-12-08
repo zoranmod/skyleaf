@@ -4297,7 +4297,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     let print_only = print_paths.is_some();
     // until the user sizes the window: two thirds of the screen's height, about a page wide
     let mut settings = settings;
-    if !print_only && !settings.sized && !settings.maximized {
+    if !print_only && !settings.sized {
         if let Some(screen) = cx.primary_display().map(|d| d.bounds().size) {
             let (sw, sh): (f32, f32) = (screen.width.into(), screen.height.into());
             let h = (sh * 0.66).round().max(320.0);
@@ -4308,7 +4308,9 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
     let bounds = Bounds::centered(None, size_, cx);
-    let maximized = settings.maximized && !print_only;
+    // (it opens as a window, never maximized: a maximized window showed pages full-screen and
+    // enlarged; the user maximizes it when they want to)
+    let maximized = false;
     let handle = cx
         .open_window(
             WindowOptions {
