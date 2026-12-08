@@ -26,6 +26,18 @@ impl PhotoView {
     }
 }
 
+/// How long a photo's zoom takes to glide to its new size (seconds).
+const GLIDE: f32 = 0.16;
+
+pub(super) struct ZoomGlide {
+    from: f32,
+    to: f32,
+    at: Option<(f64, f64)>,
+    start: Instant,
+    /// Ends fitted to the window.
+    fit: bool,
+}
+
 fn photo_box(native: (f32, f32), viewport: (i32, i32), zoom: f32) -> layout::PageBox {
     let w = (native.0 * zoom).round().clamp(1.0, (1 << 29) as f32) as i32;
     let h = (native.1 * zoom).round().clamp(1.0, (1 << 29) as f32) as i32;
@@ -299,6 +311,9 @@ impl Reader {
             );
         }
         self.t.anchor = None;
+        if self.zoom_glide.is_some() {
+            return;
+        }
         let p = self.t.photo.as_mut().unwrap();
         let Some(im) = &p.image else { return };
         let preview = im.size(0);
@@ -352,7 +367,73 @@ impl Reader {
         })
     }
 
+    /// Where the zoom is going: the end of a glide, or the zoom now.
+    pub(super) fn zoom_goal(&self) -> f32 {
+        self.zoom_glide.as_ref().map_or(self.t.zoom, |g| g.to)
+    }
+
+    /// Whether a photo's zoom glides here (not while a clean window grows with it).
+    fn glides(&self) -> bool {
+        self.t.photo.is_some() && !(self.clean && !self.clean_zone) && self.t.layout.is_some()
+    }
+
+    fn start_glide(&mut self, to: f32, at: Option<(f64, f64)>, fit: bool, cx: &mut Context<Self>) {
+        let from = self.t.zoom;
+        if (to / from.max(0.0001) - 1.0).abs() < 0.002 {
+            self.zoom_glide = None;
+            if fit {
+                self.photo_fit_now(cx);
+            }
+            return;
+        }
+        self.zoom_glide = Some(ZoomGlide { from, to, at, start: Instant::now(), fit });
+        cx.notify();
+    }
+
+    /// Moves a gliding zoom on by this frame (eased out, even in proportion).
+    pub(super) fn step_zoom_glide(&mut self, window: &mut Window) {
+        let Some(g) = &self.zoom_glide else { return };
+        let (from, to, at, fit) = (g.from, g.to, g.at, g.fit);
+        let e = (g.start.elapsed().as_secs_f32() / GLIDE).min(1.0);
+        let k = 1.0 - (1.0 - e).powi(3);
+        let z = from * (to / from).powf(k);
+        if e >= 1.0 {
+            self.zoom_glide = None;
+        } else {
+            window.request_animation_frame();
+        }
+        if e >= 1.0 && fit {
+            let p = self.t.photo.as_mut().unwrap();
+            p.view.clean_zoom = None;
+            self.t.fit = Fit::Page;
+            self.t.scroll = (0., 0.);
+            self.t.target = None;
+            self.t.anchor = None;
+            return;
+        }
+        self.zoom_now(z, at);
+    }
+
+    /// The zoom set at once, keeping the point `at` (or the middle) where it is.
+    fn zoom_now(&mut self, zoom: f32, at: Option<(f64, f64)>) {
+        let Some((_, l)) = &self.t.layout else { return };
+        let (vw, vh) = self.view_dev();
+        let (ax, ay) = at.unwrap_or((vw / 2., vh / 2.));
+        self.t.anchor = Anchor::at(l, self.t.scroll, ax, ay);
+        if self.clean {
+            self.t.photo.as_mut().unwrap().view.clean_zoom = Some(zoom);
+        }
+        self.t.fit = Fit::Free;
+        self.t.zoom = zoom.clamp(0.0001, 16.0);
+        self.t.target = None;
+    }
+
     pub(super) fn photo_zoom(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
+        if self.glides() {
+            self.start_glide(zoom.clamp(0.0001, 16.0), at, false, cx);
+            return;
+        }
+        self.zoom_glide = None;
         let Some((_, l)) = &self.t.layout else { return };
         let (vw, vh) = self.view_dev();
         let (ax, ay) = at.unwrap_or((vw / 2., vh / 2.));
@@ -390,6 +471,17 @@ impl Reader {
     }
 
     pub(super) fn photo_fit(&mut self, cx: &mut Context<Self>) {
+        if self.glides() && let Some(native) = self.photo_native_size() {
+            let (w, h) = self.view_dev();
+            let fit = fit_zoom(native, ((w.round() as i32).max(1), (h.round() as i32).max(1)));
+            self.start_glide(fit, None, true, cx);
+            return;
+        }
+        self.photo_fit_now(cx);
+    }
+
+    fn photo_fit_now(&mut self, cx: &mut Context<Self>) {
+        self.zoom_glide = None;
         self.t.photo.as_mut().unwrap().view.clean_zoom = None;
         self.t.fit = Fit::Page;
         self.t.scroll = (0., 0.);
@@ -455,7 +547,7 @@ impl Reader {
     /// own (landing on it stays fitted as the window changes).
     pub(super) fn zoom_step(&mut self, direction: i32, cx: &mut Context<Self>) {
         let fit = self.fit_level();
-        let (z, is_fit) = layout::ladder_step(self.t.zoom, direction, fit);
+        let (z, is_fit) = layout::ladder_step(self.zoom_goal(), direction, fit);
         if is_fit {
             self.set_fit(Fit::Page, cx);
         } else {

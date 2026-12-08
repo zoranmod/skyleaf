@@ -584,6 +584,8 @@ pub struct Reader {
     /// Clean view's way in and out: the window wrapping round the paper (or letting go), the
     /// page held in place meanwhile, and how far the pages are drawn off their place for it.
     clean_anim: Option<clean::CleanAnim>,
+    /// A photo's zoom gliding from one size to the next.
+    zoom_glide: Option<photos::ZoomGlide>,
     paper_window: Option<clean::PaperWindow>,
     presented_file: Option<u64>,
     opening_paper: Option<clean::OpeningPaper>,
@@ -779,6 +781,7 @@ impl Reader {
             toast_id: 0,
             wheel_run: None,
             clean_anim: None,
+            zoom_glide: None,
             paper_window: None,
             presented_file: None,
             opening_paper: None,
@@ -2565,7 +2568,7 @@ impl Reader {
         if self.clean_open_pending() { return }
         if self.t.photo.is_some() {
             let dy = f32::from(ev.delta.pixel_delta(px(LINE)).y);
-            if dy != 0.0 { self.photo_zoom(self.t.zoom * 2.0_f32.powf(dy / 400.0), Some(self.photo_pointer(ev.position)), cx); }
+            if dy != 0.0 { self.photo_zoom(self.zoom_goal() * 2.0_f32.powf(dy / 400.0), Some(self.photo_pointer(ev.position)), cx); }
             return;
         }
         if self.t.doc.is_none() {
@@ -2872,6 +2875,7 @@ impl Reader {
     /// thread for the missing ones and returns what to paint.
     fn prepare(&mut self, window: &mut Window, want_all: &mut Vec<(i64, TileReq)>) -> (Vec<PaintPage>, Option<Bar>, VisibleTiles) {
         if self.t.photo.is_some() {
+            self.step_zoom_glide(window);
             self.prepare_photo();
             let ready = self.t.photo.as_ref().is_some_and(|p| p.image.is_some()) && self.t.layout.is_some()
                 && (!self.clean || self.paper_window.is_some() || self.paper_unavailable);

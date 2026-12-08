@@ -225,6 +225,7 @@ impl Reader {
             self.positions.set(&p.path, 0, 0., self.t.rot);
         }
         self.t.first_page_shown = false;
+        self.zoom_glide = None;
         self.t.fit = Fit::Page;
         self.t.anchor = None;
         self.t.layout = None;
