@@ -23,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::*;
 
 /// How far a pinned window fades while the pointer is elsewhere (of 255).
-const GHOST: u8 = 96;
+// (about four fifths: the work beneath shows through a little, the page stays readable)
+const GHOST: u8 = 200;
 /// The grip shows while the pointer is this close to the top (logical px).
 const GRIP_ZONE: f32 = 56.0;
 /// The scroll line shows this long after a scroll, in clean view.
@@ -563,7 +564,11 @@ impl Reader {
             let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
                 |z| (unit * z).round() as i32);
             let w = if self.t.photo.is_some() && new_zoom.is_none() { w.min(unit as i32) } else { w };
-            let to = sheet.at(c.left + (width(c) - w) / 2, c.top, w, work);
+            // (grown or shrunk round its middle, so the paper stays where it was on the screen)
+            let (min, max) = sheet.limits(work);
+            let w = w.clamp(min, max);
+            let h = sheet.height(w, work);
+            let to = sheet.at(c.left + (width(c) - w) / 2, c.top + (height(c) - h) / 2, w, work);
             if to != c { native.post(Command::Client(to)); }
         }
         true

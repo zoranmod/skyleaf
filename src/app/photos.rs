@@ -381,6 +381,14 @@ impl Reader {
         cx.notify();
     }
 
+    /// Whether the whole photo is in view (nothing to move it by).
+    pub(super) fn photo_fits_view(&self) -> bool {
+        let Some((_, l)) = &self.t.layout else { return true };
+        let (vw, vh) = self.view_dev();
+        let (mx, my) = l.max_scroll(vw as i32, vh as i32);
+        mx < 1.0 && my < 1.0
+    }
+
     pub(super) fn photo_fit(&mut self, cx: &mut Context<Self>) {
         self.t.photo.as_mut().unwrap().view.clean_zoom = None;
         self.t.fit = Fit::Page;
