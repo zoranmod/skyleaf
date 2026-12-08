@@ -456,6 +456,7 @@ impl Reader {
         let Some(p) = &self.t.photo else {
             return vec![];
         };
+        let left_shift = if self.flown_out() { 0.0 } else { self.t.side.t.clamp(0.0, 1.0) * (SIDE_W + 12.0) };
         [-1, 1]
             .into_iter()
             .filter_map(|dir| {
@@ -494,7 +495,8 @@ impl Reader {
                         .top(px(self.view.1 * 0.16))
                         .bottom(px(self.view.1 * 0.16))
                         .w(px(66.0))
-                        .when(dir < 0, |d| d.left(px(8.0)))
+                        // (beside the small pages when they are out, never under them)
+                        .when(dir < 0, |d| d.left(px(8.0 + left_shift)))
                         .when(dir > 0, |d| d.right(px(8.0)))
                         .flex()
                         .items_center()

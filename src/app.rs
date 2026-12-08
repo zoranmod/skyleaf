@@ -532,6 +532,8 @@ impl TabState {
 
 pub struct Reader {
     print_only: bool,
+    /// The window's size when it opened (a different one at closing was the user's).
+    opened_size: (f32, f32),
     /// The print window was brought up normal and in front (once).
     print_shown: bool,
     focus: FocusHandle,
@@ -725,12 +727,8 @@ impl Reader {
         })
         .detach();
 
-        // the zoom the last document was left at
-        let (fit, zoom) = match settings.zoom {
-            Zoom::Width => (Fit::Width, 1.0),
-            Zoom::Page => (Fit::Page, 1.0),
-            Zoom::Fixed(z) => (Fit::Free, z),
-        };
+        // a PDF opens with its whole page in view
+        let (fit, zoom) = (Fit::Page, 1.0);
         let page_input = cx.new(|cx| TextInput::new("", cx));
         let range_input = cx.new(|cx| TextInput::new("e.g. 1-3, 5", cx));
         cx.subscribe(&range_input, |this, input, _: &input::Changed, cx| {
@@ -747,6 +745,7 @@ impl Reader {
         let opening = path.clone();
         let mut reader = Reader {
             print_only,
+            opened_size: (settings.width, settings.height),
             print_shown: false,
             focus,
             worker,
@@ -930,8 +929,15 @@ impl Reader {
         } else {
             match window.window_bounds() {
                 WindowBounds::Windowed(b) => {
-                    self.settings.width = b.size.width.into();
-                    self.settings.height = b.size.height.into();
+                    let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
+                    // (a size other than the one it opened at is the user's)
+                    if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
+                        self.settings.sized = true;
+                    }
+                    if self.settings.sized {
+                        self.settings.width = w;
+                        self.settings.height = h;
+                    }
                     self.settings.maximized = false;
                 }
                 WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => {
@@ -1274,9 +1280,10 @@ impl Reader {
         }
         if self.t.photo.is_some() {
             self.drop_photo();
-            (self.t.fit,self.t.zoom) = match self.settings.zoom {
-                Zoom::Width => (Fit::Width,1.), Zoom::Page => (Fit::Page,1.), Zoom::Fixed(z) => (Fit::Free,z)
-            };
+        }
+        // (a PDF opens with its whole page in view)
+        if !self.clean {
+            (self.t.fit, self.t.zoom) = (Fit::Page, 1.0);
         }
         self.worker.open(self.t.opening_id, path.clone(), password);
         self.t.opening = Some(path);
@@ -4288,6 +4295,17 @@ pub fn open_more(window: gpui::WindowHandle<Reader>, paths: Vec<PathBuf>, cx: &m
 pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let print_only = print_paths.is_some();
+    // until the user sizes the window: two thirds of the screen's height, about a page wide
+    let mut settings = settings;
+    if !print_only && !settings.sized && !settings.maximized {
+        if let Some(screen) = cx.primary_display().map(|d| d.bounds().size) {
+            let (sw, sh): (f32, f32) = (screen.width.into(), screen.height.into());
+            let h = (sh * 0.66).round().max(320.0);
+            let w = (h * 0.82).round().clamp(420.0, (sw * 0.9).max(420.0));
+            settings.width = w;
+            settings.height = h;
+        }
+    }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
     let bounds = Bounds::centered(None, size_, cx);
     let maximized = settings.maximized && !print_only;
