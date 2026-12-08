@@ -32,6 +32,8 @@ const ICONS: &[(&str, &str)] = &[
     icon("pin", r#"<path d="M7.2 3h5.6l-.9 4.6 2.6 2.9H5.5l2.6-2.9z"/><path d="M10 10.5V17"/>"#),
     icon("fade", r#"<rect x="3" y="3" width="9.5" height="11" rx="1.6"/><rect x="7.5" y="6" width="9.5" height="11" rx="1.6" stroke-dasharray="1.6 2.2"/>"#),
     icon("clean", r#"<path d="M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13"/><path d="M7.5 7.5h5M7.5 10h5M7.5 12.5h3"/>"#),
+    // a window with a column on its left (the sidebar)
+    icon("sidebar", r#"<rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M7.5 4v12"/>"#),
     icon("lock", r#"<rect x="4.5" y="8.5" width="11" height="8.5" rx="2"/><path d="M7 8.5V6.5a3 3 0 0 1 6 0v2"/>"#),
     // the Skyleaf mark: a page with a turned corner, and a small cloud on it (Skyfold's family);
     // examples/make_icon.rs draws the same shapes for the app icon

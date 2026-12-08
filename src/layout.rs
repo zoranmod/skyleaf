@@ -103,6 +103,33 @@ pub fn fit_page(pt: (f32, f32), view_w: f32, view_h: f32) -> f32 {
     by_w.min(by_h).clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
+/// The zoom ladder (as macOS Preview's): what − and + step through, with the current fit level
+/// added as a stop of its own (see `ladder_step`).
+pub const LADDER: [f32; 13] = [0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+
+/// The next stop up (`dir` > 0) or down from `zoom` on the ladder with `fit` (if any) added as
+/// a stop; a ladder stop within 2 % of the fit level gives way to it. Returns the zoom and
+/// whether it is the fit stop.
+pub fn ladder_step(zoom: f32, dir: i32, fit: Option<f32>) -> (f32, bool) {
+    let mut stops: Vec<(f32, bool)> = LADDER
+        .iter()
+        .copied()
+        .filter(|&s| fit.is_none_or(|f| (s / f - 1.0).abs() > 0.02))
+        .map(|s| (s, false))
+        .collect();
+    if let Some(f) = fit {
+        stops.push((f.clamp(MIN_ZOOM, MAX_ZOOM), true));
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let eps = zoom * 0.005;
+    let next = if dir > 0 {
+        stops.iter().copied().find(|&(s, _)| s > zoom + eps)
+    } else {
+        stops.iter().rev().copied().find(|&(s, _)| s < zoom - eps)
+    };
+    next.unwrap_or(if dir > 0 { (zoom.max(MAX_ZOOM), false) } else { (zoom.min(MIN_ZOOM.max(LADDER[0])), false) })
+}
+
 /// The next step up (`dir` > 0) or down from `zoom`.
 pub fn step(zoom: f32, dir: i32) -> f32 {
     let eps = 0.004;
@@ -197,6 +224,28 @@ impl Anchor {
     pub fn scroll_in(&self, layout: &Layout) -> (f64, f64) {
         let p = layout.pages[self.page.min(layout.pages.len() - 1)];
         (p.x as f64 + self.fx * p.w as f64 - self.view_x, p.y as f64 + self.fy * p.h as f64 - self.view_y)
+    }
+}
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+
+    #[test]
+    fn the_ladder_includes_the_fit_level() {
+        // a small photo whose fit is 121.5 %: 100 → fit → 150 → 200
+        assert_eq!(ladder_step(1.0, 1, Some(1.215)), (1.215, true));
+        assert_eq!(ladder_step(1.215, 1, Some(1.215)), (1.5, false));
+        // a large photo at fit 21.3 %: up to 30, back to fit, then 20
+        assert_eq!(ladder_step(0.213, 1, Some(0.213)), (0.3, false));
+        assert_eq!(ladder_step(0.3, -1, Some(0.213)), (0.213, true));
+        assert_eq!(ladder_step(0.213, -1, Some(0.213)), (0.2, false));
+        // a ladder stop next to the fit level gives way to it
+        assert_eq!(ladder_step(0.4, 1, Some(0.505)), (0.505, true));
+        assert_eq!(ladder_step(0.505, 1, Some(0.505)), (0.75, false));
+        // no fit level: the plain ladder; off-ladder zooms go to the next stop
+        assert_eq!(ladder_step(0.87, 1, None), (1.0, false));
+        assert_eq!(ladder_step(0.87, -1, None), (0.75, false));
     }
 }
 

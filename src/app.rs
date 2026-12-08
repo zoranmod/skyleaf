@@ -34,7 +34,7 @@ actions!(
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, AskSaveYes, AskSaveNo, PrintGo, PrintPrev, PrintNext, PrintFirst,
-        PrintLast, ToggleClean, TogglePin, DeletePhoto, ConfirmRecycle
+        PrintLast, ToggleClean, TogglePin, DeletePhoto, ConfirmRecycle, ToggleSidebar
     ]
 );
 
@@ -43,6 +43,7 @@ mod menus;
 mod clean;
 mod flyout;
 mod thumbnail_strip;
+mod sidebar;
 mod print_dialog;
 mod photo_files;
 mod photos;
@@ -76,7 +77,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-+", ZoomIn, r),
         KeyBinding::new("ctrl-shift-=", ZoomIn, r),
         KeyBinding::new("ctrl--", ZoomOut, r),
-        KeyBinding::new("ctrl-0", ZoomReset, r),
+        // (as macOS Preview: Ctrl+0 actual size, Ctrl+9 the whole page; 1 and 2 as before)
+        KeyBinding::new("ctrl-0", ActualSize, r),
+        KeyBinding::new("ctrl-9", FitPage, r),
         KeyBinding::new("ctrl-1", ActualSize, r),
         KeyBinding::new("ctrl-2", FitPage, r),
         KeyBinding::new("ctrl-w", CloseTab, r),
@@ -85,6 +88,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-\\", ToggleSplit, r),
         KeyBinding::new("ctrl-shift-s", ToggleSplit, r),
         KeyBinding::new("ctrl-shift-f", ToggleClean, r),
+        KeyBinding::new("f9", ToggleSidebar, r),
         KeyBinding::new("ctrl-shift-t", TogglePin, r),
         KeyBinding::new("ctrl-shift-l", ToggleSync, r),
         KeyBinding::new("ctrl-shift-tab", PrevTab, r),
@@ -536,6 +540,8 @@ pub struct Reader {
     opened_size: (f32, f32),
     /// The print window was brought up normal and in front (once).
     print_shown: bool,
+    /// The window has not yet been fitted to the first document's page (once, until sized by the user).
+    size_to_doc: bool,
     focus: FocusHandle,
     worker: Worker,
     photo_worker: Option<crate::photo::Worker>,
@@ -564,6 +570,9 @@ pub struct Reader {
     bar_until: Option<(u64, Instant)>,
     bar_timer: Option<gpui::Task<()>>,
     side_timer: Option<gpui::Task<()>>,
+    /// The sidebar column's slide (0 closed, 1 open) and its last step.
+    sidebar_t: f32,
+    sidebar_step: Option<Instant>,
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
     /// watch running.
     pinned: bool,
@@ -747,6 +756,7 @@ impl Reader {
             print_only,
             opened_size: (settings.width, settings.height),
             print_shown: false,
+            size_to_doc: !print_only && !settings.sized,
             focus,
             worker,
             photo_worker: None,
@@ -788,6 +798,8 @@ impl Reader {
             bar_until: None,
             bar_timer: None,
             side_timer: None,
+            sidebar_t: 0.0,
+            sidebar_step: None,
             pinned: false,
             alpha: 255,
             owns_layer: false,
@@ -1365,6 +1377,7 @@ impl Reader {
                 }
                 self.t.dirty = false;
                 self.t.form_focus = None;
+                self.fit_window_to_doc();
                 self.restart_search(cx);
                 for (_, th) in self.t.side.thumbs.drain() {
                     self.to_drop.push(th.image);
@@ -2755,7 +2768,7 @@ impl Reader {
         }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if self.settings.thumbnails && pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
+            if self.settings.thumbnails && self.clean && pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
                 self.poke_side(cx);
             }
             return;
@@ -3403,6 +3416,11 @@ impl Reader {
                             if on { "Sync scroll: on (Ctrl+Shift+L)" } else { "Sync scroll: scroll both together (Ctrl+Shift+L)" }.into(),
                             |c| icon("link", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
                     })
+                    .when(self.sidebar_wanted(), |d| {
+                        d.child(self.ghost("sidebar", t, 32.0, 28.0, true, self.settings.sidebar,
+                            if self.settings.sidebar { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
+                            |c| icon("sidebar", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_sidebar(cx)))
+                    })
                     .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.t.find.open, "Find (Ctrl+F)".into(),
                         |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
@@ -3583,15 +3601,15 @@ impl Reader {
                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
-            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width (Ctrl+0)".into(),
+            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width".into(),
                 |c| icon("fit-width", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
             .child(self.ghost("fitp", t, 32.0, 28.0, true, self.t.fit == Fit::Page,
-                if photo.is_some() { "Fit photo (Ctrl+0)" } else { "Fit page (Ctrl+2)" }.into(),
+                if photo.is_some() { "Fit photo (Ctrl+9)" } else { "Fit page (Ctrl+9)" }.into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
             .child(self.ghost("smaller", t, 28.0, 28.0, self.t.zoom > if photo.is_some() { 0.0001 } else { layout::MIN_ZOOM + 0.001 }, false, "Smaller (Ctrl −)".into(),
                 sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
-            .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+1); now {pct}%"),
+            .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
             .child(self.ghost("larger", t, 28.0, 28.0, self.t.zoom < if photo.is_some() { 16.0 } else { layout::MAX_ZOOM - 0.001 }, false, "Larger (Ctrl +)".into(),
                 sign("plus"), cx, |this, _, cx| this.zoom_step(1, cx)))
@@ -3778,6 +3796,9 @@ impl Render for Reader {
         let top_this_frame = self.top_h();
         let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - top_this_frame).max(1.0));
         self.win = (ww, wh);
+        // (the sidebar's column takes its width from the left; the panes share the rest)
+        let sb = self.sidebar_width();
+        let ww = (ww - sb).max(1.0);
         if self.split.is_some_and(|s| s.other >= self.tabs.len() || s.other == self.cur) {
             self.split = None;
         }
@@ -3787,9 +3808,9 @@ impl Render for Reader {
         self.panes = match split {
             Some(s) => {
                 let lw = ((ww - DIVIDER_W) * s.ratio).round().max(1.0);
-                [(0.0, lw), (lw + DIVIDER_W, (ww - lw - DIVIDER_W).max(1.0))]
+                [(sb, lw), (sb + lw + DIVIDER_W, (ww - lw - DIVIDER_W).max(1.0))]
             }
-            None => [(0.0, ww), (ww, 0.0)],
+            None => [(sb, ww), (sb + ww, 0.0)],
         };
         (self.left, self.view.0) = self.panes[live_side];
         self.view.1 = wh;
@@ -3813,6 +3834,7 @@ impl Render for Reader {
         if self.settings.thumbnails {
             self.step_side(window);
         }
+        self.step_sidebar(window);
         if self.flyout.is_some() || (self.clean && self.t.side.t > 0.0) {
             self.sync_flyout(window, cx);
         }
@@ -3888,6 +3910,9 @@ impl Render for Reader {
                 }))
         });
         let mut panes = div().flex_1().min_h_0().w_full().flex().flex_row();
+        if sb > 0.0 {
+            panes = panes.child(self.sidebar_column(&t, sb, cx));
+        }
         match (other, divider) {
             (Some(other), Some(divider)) => {
                 panes = if live_side == 0 { panes.child(live).child(divider).child(other) } else { panes.child(other).child(divider).child(live) };
@@ -3967,6 +3992,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
             .on_action(cx.listener(|this, _: &ToggleNight, _, cx| this.toggle_night(cx)))
             .on_action(cx.listener(|this, _: &ToggleClean, _, cx| this.toggle_clean(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
@@ -4188,7 +4214,7 @@ impl Reader {
                         ),
                 )
             })
-            .when(live && (has_doc || photo) && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out(), |d| d.child(self.side_panel(t, cx)))
+            .when(live && (has_doc || photo) && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out() && !self.sidebar_docked(), |d| d.child(self.side_panel(t, cx)))
             .when((has_doc || photo) && (!self.clean || (live && self.t.page_edit)), |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(

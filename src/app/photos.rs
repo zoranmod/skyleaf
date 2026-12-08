@@ -451,13 +451,32 @@ impl Reader {
 }
 
 impl Reader {
+    /// − and +: the next stop on the zoom ladder, with "the whole page / photo" as a stop of its
+    /// own (landing on it stays fitted as the window changes).
     pub(super) fn zoom_step(&mut self, direction: i32, cx: &mut Context<Self>) {
-        let z = if self.t.photo.is_some() {
-            self.t.zoom * 2.0_f32.powf(direction as f32 / 3.0)
+        let fit = self.fit_level();
+        let (z, is_fit) = layout::ladder_step(self.t.zoom, direction, fit);
+        if is_fit {
+            self.set_fit(Fit::Page, cx);
         } else {
-            layout::step(self.t.zoom, direction)
-        };
-        self.zoom_to(z, None, cx);
+            self.zoom_to(z, None, cx);
+        }
+    }
+
+    /// The zoom at which the whole page (or photo) fits the view now, if there is one.
+    fn fit_level(&self) -> Option<f32> {
+        if self.clean {
+            return None;
+        }
+        let (vw, vh) = self.view;
+        if let Some(native) = self.photo_native_size() {
+            let (w, h) = self.view_dev();
+            return Some(fit_zoom(native, ((w.round() as i32).max(1), (h.round() as i32).max(1))));
+        }
+        let doc = self.t.doc.as_ref()?;
+        let p = *doc.pages.get(self.current_page())?;
+        let p = if self.t.rot % 2 == 1 { (p.1, p.0) } else { p };
+        Some(layout::fit_page(p, vw, vh))
     }
 
     pub(super) fn photo_arrows(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {

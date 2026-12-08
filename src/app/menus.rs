@@ -49,7 +49,7 @@ impl Reader {
             .bg(t.pill).border_1().border_color(t.stroke2)
             .on_mouse_down_out(cx.listener(|r,_,_,cx| { r.menu = None; cx.notify(); }));
         for (id,label,keys,enabled) in [
-            ("photo-fit","Fit to window","Ctrl+0",has_image), ("photo-actual","Actual pixels","Ctrl+1",has_image),
+            ("photo-fit","Fit to window","Ctrl+9",has_image), ("photo-actual","Actual pixels","Ctrl+0",has_image),
             ("photo-right","Rotate right","Ctrl+R",has_image), ("photo-left","Rotate left","Ctrl+Shift+R",has_image),
             ("photo-copy","Copy image","Ctrl+C",has_image), ("photo-print","Print…","Ctrl+P",has_image),
             ("photo-folder","Show in folder","",true), ("photo-delete","Move to Recycle Bin…","Delete",true)
