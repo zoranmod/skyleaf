@@ -82,7 +82,12 @@ impl Reader {
             return;
         }
         self.size_to_doc = false;
-        let Some(&(pw, ph)) = self.t.doc.as_ref().and_then(|d| d.pages.first()) else { return };
+        let first = match (&self.t.doc, &self.t.photo) {
+            (_, Some(p)) if p.image.is_some() => Some((p.size.0 as f32, p.size.1 as f32)),
+            (Some(d), None) => d.pages.first().copied(),
+            _ => None,
+        };
+        let Some((pw, ph)) = first else { return };
         let (pw, ph) = if self.t.rot % 2 == 1 { (ph, pw) } else { (pw, ph) };
         if pw <= 0.0 || ph <= 0.0 {
             return;

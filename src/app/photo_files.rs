@@ -236,5 +236,6 @@ impl Reader {
         }
         self.recent_dirty = true;
         self.title_dirty = true;
+        self.fit_window_to_doc();
     }
 }

@@ -2615,8 +2615,8 @@ impl Reader {
                 self.drag = None;
                 if self.t.fit == Fit::Free && (self.t.zoom - 1.0).abs() < 0.001 { self.photo_fit(cx); }
                 else { self.photo_zoom(1.0, Some(self.photo_pointer(ev.position)), cx); }
-            } else if self.clean && self.paper_window.is_some() && self.photo_fits_view() {
-                // a whole photo in clean view: holding it anywhere moves the window
+            } else if (!self.clean || self.paper_window.is_some()) && self.photo_fits_view() && !window.is_maximized() {
+                // a whole photo: holding it anywhere moves the window
                 self.start_window_move();
             } else {
                 self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()), scroll: self.t.scroll });
@@ -2638,6 +2638,12 @@ impl Reader {
         };
         self.clicks = Some((now, pos, count));
         let hit = self.page_point(pos.0, pos.1, false);
+        if hit.is_none() && count == 1 && !ev.modifiers.shift && !window.is_maximized() {
+            // the grey round the pages: holding it moves the window (as a photo's)
+            self.t.selection = None;
+            self.start_window_move();
+            return;
+        }
         let layer = hit.and_then(|(p, _, _)| self.t.layers.get(&(p as u32)).cloned());
         if let (Some((page, fx, fy)), Some((fp, 4, rect))) = (hit, self.t.form_focus) {
             if page as u32 == fp {
