@@ -35,7 +35,7 @@ or later; in a folder Skyleaf can't write to, the download page opens instead.
 Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
 
 - Use **Left / Right** or the arrows at the sides to browse the folder in Explorer name order. **Home / End** jump to the first or last photo. The size bar shows the current photo’s place in the folder.
-- Turn the wheel to zoom around the pointer and drag to pan. **Ctrl+0** fits the photo up to 100%, keeping smaller images centred at their original size. **Ctrl+1** displays one photo pixel per screen pixel. Double-click switches between the two.
+- Turn the wheel to zoom around the pointer, a tenth a notch, at once; drag to pan. The − and + buttons and **Ctrl + / Ctrl −** glide through the zoom steps. **Ctrl+9** (or Ctrl+2) fits the photo up to 100%, keeping smaller images centred at their original size. **Ctrl+0** (or Ctrl+1) displays one photo pixel per screen pixel. Double-click switches between the two.
 - **Ctrl+R / Ctrl+Shift+R** rotate the view. **Ctrl+C** copies the displayed orientation, and **Ctrl+P** opens the print preview. Right-click for **Show in folder**. **Delete** asks before moving the photo to the Recycle Bin.
 - **Ctrl+Shift+F** wraps the clean window around the photo. Pin and fade work here too. **Show page thumbnails** also controls the folder thumbnail strip.
 
@@ -99,9 +99,11 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   the theme's own shades; printing is never affected.
 - **Recent files:** the empty window lists the last PDFs opened; × takes one off the list, Clear
   empties it, ⋯ → Show recent files turns the list off (or on again).
-- **Size:** Ctrl + wheel (zooms around the pointer), Ctrl + / Ctrl −, the "− 100% +" bar at the
-  bottom (a click on the percentage = actual size). Ctrl+0 fit width, Ctrl+1 actual size, Ctrl+2
-  fit page. The next PDF opens at the zoom the last one was left at (fit width the first time).
+- **Size:** Ctrl + wheel zooms around the pointer, a tenth a notch, at once. Ctrl + / Ctrl − and
+  the "− 100% +" bar at the bottom glide through the zoom steps (a click on the percentage =
+  actual size). Ctrl+0 (or Ctrl+1) actual size, Ctrl+9 (or Ctrl+2) fit page. A PDF opens with its
+  whole first page in view, in a window sized to it the first time.
+- **Sidebar:** F9 opens the page thumbnails in a column beside the pages, which move aside for it.
 - **Find:** the magnifier or Ctrl+F. Results come as you type, all of them highlighted, the current
   one in orange; Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes. Case, accents and
   line breaks don't matter ("sta" finds "Šta", "fast reader" finds it across a line break). The
