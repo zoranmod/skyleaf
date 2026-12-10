@@ -245,6 +245,10 @@ impl DirectXRenderer {
                     // restored composition visual. Only the handoff waits.
                     let _ = unsafe { composition.comp_device.WaitForCommitCompletion() };
                     let _ = unsafe { DwmFlush() };
+                    // Skyleaf patch: DWM keeps the HWND chain's last frame under the visual
+                    // after the chain is gone, stretched to every later size. A pinned window
+                    // that fades showed that old page through itself. Leave it black instead.
+                    composition.blank_hwnd_paper(&self.devices).log_err();
                 }
                 composition.paper_chain = None;
             }
@@ -956,6 +960,20 @@ impl DirectComposition {
         Ok(())
     }
 
+    // Skyleaf patch: the HWND chain's last frame, black, before the chain is let go.
+    fn blank_hwnd_paper(&mut self, devices: &DirectXRendererDevices) -> Result<()> {
+        let Some(paper) = self.paper_chain.as_ref() else { return Ok(()) };
+        let back: ID3D11Texture2D = unsafe { paper.swap_chain.GetBuffer(0) }?;
+        let mut view = None;
+        unsafe {
+            devices.device.CreateRenderTargetView(&back, None, Some(&mut view))?;
+            let view = view.context("No view of the clean-paper buffer")?;
+            devices.device_context.ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            devices.device_context.OMSetRenderTargets(None, None);
+            paper.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        }
+        Ok(())
+    }
 }
 
 impl DirectXGlobalElements {

@@ -591,6 +591,7 @@ impl Reader {
                         cover.show(to);
                     }
                 }
+                crate::trace::zoom(|| format!("window to {}x{}", width(to), height(to)));
                 native.post(Command::Client(to));
             }
         }
@@ -602,6 +603,7 @@ impl Reader {
         let mut cover = self.zoom_cover.borrow_mut();
         let Some(c) = cover.as_mut() else { return };
         if c.done(HWND(self.hwnd as *mut _)) {
+            crate::trace::zoom(|| "cover gone".into());
             *cover = None;
         } else {
             window.request_animation_frame();
