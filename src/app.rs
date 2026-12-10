@@ -606,6 +606,8 @@ pub struct Reader {
     print_shown: bool,
     /// The window has not yet been fitted to the first document's page (once, until sized by the user).
     size_to_doc: bool,
+    /// The fitted window's real size, on its way back from the thread that sized it.
+    fitted: Option<flume::Receiver<(i32, i32)>>,
     focus: FocusHandle,
     worker: Worker,
     photo_worker: Option<crate::photo::Worker>,
@@ -837,6 +839,7 @@ impl Reader {
             opened_size: (settings.width, settings.height),
             print_shown: false,
             size_to_doc: !print_only && !settings.sized,
+            fitted: None,
             focus,
             worker,
             photo_worker: None,
@@ -1027,25 +1030,22 @@ impl Reader {
             self.settings.height = height;
             self.settings.maximized = maximized;
         } else {
-            match window.window_bounds() {
-                WindowBounds::Windowed(b) => {
-                    let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
-                    // (a size other than the one it opened at is the user's)
-                    if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
-                        self.settings.sized = true;
-                    }
-                    if self.settings.sized {
-                        self.settings.width = w;
-                        self.settings.height = h;
-                    }
-                    self.settings.maximized = false;
-                }
-                WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => {
-                    self.settings.width = b.size.width.into();
-                    self.settings.height = b.size.height.into();
-                    self.settings.maximized = true;
-                }
+            self.fit_reported();
+            // (maximized: the size it goes back to)
+            let (b, maximized) = match window.window_bounds() {
+                WindowBounds::Windowed(b) => (b, false),
+                WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+            };
+            let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
+            // (a size other than the one it opened at is the user's)
+            if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
+                self.settings.sized = true;
             }
+            if self.settings.sized {
+                self.settings.width = w;
+                self.settings.height = h;
+            }
+            self.settings.maximized = maximized;
         }
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
@@ -4145,6 +4145,9 @@ impl Render for Reader {
         let top_this_frame = self.top_h();
         let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - top_this_frame).max(1.0));
         self.win = (ww, wh);
+        self.fit_reported();
+        // (a document that arrived before the window was there is fitted now)
+        self.fit_window_to_doc();
         // (the sidebar's column takes its width from the left; the panes share the rest)
         let sb = self.sidebar_width();
         let ww = (ww - sb).max(1.0);

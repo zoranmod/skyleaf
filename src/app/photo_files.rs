@@ -9,6 +9,8 @@ pub(super) struct PhotoTab {
     pub(super) size: (u32, u32),
     pub(super) image: Option<Arc<RenderImage>>,
     pub(super) folder: Arc<Vec<PathBuf>>,
+    /// The folder has been read (until then `folder` is the photo alone).
+    pub(super) listed: bool,
     pub(super) index: usize,
     pub(super) view: photos::PhotoView,
     pub(super) error: Option<String>,
@@ -25,6 +27,7 @@ impl PhotoTab {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             folder: Arc::new(vec![path.clone()]),
+            listed: false,
             path,
             index: 0,
             stamp: None,
@@ -56,17 +59,18 @@ impl Reader {
         use windows::Win32::UI::HiDpi::GetDpiForSystem;
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
         let viewport = unsafe {
-            if settings.maximized {
-                (
-                    GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
-                    GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
-                )
-            } else {
-                let scale = GetDpiForSystem() as f32 / 96.;
+            let scale = GetDpiForSystem() as f32 / 96.;
+            if settings.sized {
                 (
                     (settings.width * scale).ceil() as u32,
                     (settings.height * scale).ceil() as u32,
                 )
+            } else {
+                // (as `new_window` and `fit_window_to_doc` will size it: two thirds of the
+                // screen's height, and as wide as the photo asks, to 1.8 times that)
+                let h = (GetSystemMetrics(SM_CYSCREEN).max(1) as f32 * 0.66).round().max(320. * scale);
+                let w = (h * 1.8).min(GetSystemMetrics(SM_CXSCREEN).max(1) as f32 * 0.92);
+                (w.ceil() as u32, h.ceil() as u32)
             }
         };
         let worker = photo::Worker::start();
@@ -173,6 +177,9 @@ impl Reader {
                     if let Some(p) = r.t.photo.as_mut().filter(|p| p.path == path) {
                         p.folder = paths;
                         p.index = index;
+                        p.listed = true;
+                        // (now it is known whether the sidebar stands beside the photo)
+                        r.fit_window_to_doc();
                     }
                 }
                 Msg::Detail {
@@ -238,6 +245,7 @@ impl Reader {
         if p.path.parent() != path.parent() {
             self.to_drop.extend(p.thumbs.drain().map(|(_, im)| im));
             p.folder = Arc::new(vec![path.clone()]);
+            p.listed = false;
             p.index = 0;
         }
         p.path = path;

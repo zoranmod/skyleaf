@@ -76,46 +76,64 @@ impl Reader {
     }
 
     /// Once, for the first document of a window the user has not sized: the window keeps its
-    /// height and takes the width that shows the whole first page (as Preview's), staying centred.
+    /// height and takes the width that shows the whole first page (as Preview's), staying
+    /// centred. A photo's window takes the photo's shape, beside the sidebar if its folder has
+    /// more photos (so only once the folder is known). Called when a document arrives and with
+    /// every frame until it has been done: nothing happens while there is nothing to fit yet.
     pub(super) fn fit_window_to_doc(&mut self) {
         if !self.size_to_doc || self.background || self.hwnd == 0 {
             return;
         }
-        self.size_to_doc = false;
-        let first = match (&self.t.doc, &self.t.photo) {
-            (_, Some(p)) if p.image.is_some() => Some((p.size.0 as f32, p.size.1 as f32)),
-            (Some(d), None) => d.pages.first().copied(),
-            _ => None,
-        };
-        let Some((pw, ph)) = first else { return };
-        let (pw, ph) = if self.t.rot % 2 == 1 { (ph, pw) } else { (pw, ph) };
-        if pw <= 0.0 || ph <= 0.0 {
-            return;
-        }
-        let (_, h) = self.opened_size;
-        let room = (h - TITLE_H - layout::TOP - layout::BOTTOM).max(100.0);
-        let page_w = room * pw / ph;
-        let column = if self.sidebar_docked() { COLUMN } else { 0.0 };
-        let w = (page_w + 2.0 * layout::SIDE + 16.0 + column).round().clamp(420.0, h * 1.8);
-        if (w - self.opened_size.0).abs() < 8.0 {
-            return;
-        }
-        self.opened_size.0 = w;
         let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
-        let (hwnd, pw) = (self.hwnd, (w * scale).round() as i32);
+        let (w0, h) = self.opened_size;
+        // (clean view shapes the window itself; a window sized by hand meanwhile stays as it is)
+        let client = (self.win.0, self.win.1 + self.top_h());
+        if self.clean || (client.0 - w0).abs() > 4.0 || (client.1 - h).abs() > 4.0 {
+            self.size_to_doc = false;
+            return;
+        }
+        let turned = |(w, h): (f32, f32)| if self.t.rot % 2 == 1 { (h, w) } else { (w, h) };
+        let content = match (&self.t.doc, &self.t.photo) {
+            (_, Some(p)) => {
+                if p.image.is_none() || !p.listed || p.size.0 == 0 || p.size.1 == 0 {
+                    return;
+                }
+                // (edge to edge under the title bar, and never wider than the photo at its own size)
+                let (pw, ph) = turned((p.size.0 as f32, p.size.1 as f32));
+                ((h - TITLE_H) * pw / ph).min(pw / scale)
+            }
+            (Some(d), None) => {
+                let Some((pw, ph)) = d.pages.first().copied().map(turned).filter(|p| p.0 > 0.0 && p.1 > 0.0) else { return };
+                let room = (h - TITLE_H - layout::TOP - layout::BOTTOM).max(100.0);
+                room * pw / ph + 2.0 * layout::SIDE + 16.0
+            }
+            _ => return,
+        };
+        self.size_to_doc = false;
+        let column = if self.sidebar_docked() { COLUMN } else { 0.0 };
+        let w = (content + column).round().clamp(420.0, h * 1.8);
+        if (w - w0).abs() < 8.0 {
+            return;
+        }
+        // The size the window really gets comes back (see `fit_reported`): it is the size it
+        // "opened at", so only one the user gives it later counts as theirs.
+        let (tx, rx) = flume::bounded(1);
+        self.fitted = Some(rx);
+        let (hwnd, client_w) = (self.hwnd, (w * scale).round() as i32);
         // (from a thread of its own: sized from inside GPUI's handling, the new size is lost)
         std::thread::spawn(move || unsafe {
             use windows::Win32::Foundation::{HWND, RECT};
             use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-            use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+            use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
             let hwnd = HWND(hwnd as *mut _);
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
+            let (mut r, mut c) = (RECT::default(), RECT::default());
+            if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut r).is_err() || GetClientRect(hwnd, &mut c).is_err() {
                 return;
             }
             let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let work = if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() { Some(m.rcWork) } else { None };
-            let mut width = pw;
+            // (the window is sized by its outside: its own edges round the pages come on top)
+            let mut width = client_w + (r.right - r.left - c.right).max(0);
             let centre = (r.left + r.right) / 2;
             let mut left = centre - width / 2;
             if let Some(wk) = work {
@@ -123,7 +141,24 @@ impl Reader {
                 left = (centre - width / 2).clamp(wk.left, (wk.right - width).max(wk.left));
             }
             let _ = SetWindowPos(hwnd, None, left, r.top, width, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            if GetClientRect(hwnd, &mut c).is_ok() {
+                let _ = tx.send((c.right, c.bottom));
+            }
         });
+    }
+
+    /// Takes the size the window got from `fit_window_to_doc` as the size it opened at.
+    pub(super) fn fit_reported(&mut self) {
+        let Some(rx) = &self.fitted else { return };
+        match rx.try_recv() {
+            Ok((w, h)) => {
+                let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+                self.opened_size = (w as f32 / scale, h as f32 / scale);
+                self.fitted = None;
+            }
+            Err(flume::TryRecvError::Disconnected) => self.fitted = None,
+            Err(flume::TryRecvError::Empty) => {}
+        }
     }
 
     /// The column itself, `width` wide this frame (it slides in from the left edge).
