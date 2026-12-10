@@ -54,6 +54,9 @@ fn native_drag(main: HWND) -> bool {
 #[path = "paper_window.rs"]
 mod paper_window;
 pub(super) use paper_window::PaperWindow;
+#[path = "zoom_cover.rs"]
+mod zoom_cover;
+pub(super) use zoom_cover::ZoomCover;
 use paper_window::{Command, Paper, client_rect, height, placement, width};
 
 #[derive(Clone, Copy)]
@@ -566,7 +569,9 @@ impl Reader {
         if !self.clean { return false }
         if self.clean_zone || native.shell_owns() || self.clean_moving() { return true }
         let hwnd = HWND(self.hwnd as *mut _);
-        if let (Some(c), Some(work), Some((unit,sheet))) = (client_rect(hwnd), work_area(hwnd), self.paper_geometry(self.current_page())) {
+        // (while a zoom's cover is up, the window is going where the cover is)
+        let base = self.zoom_cover.borrow().as_ref().map(|c| c.target).or_else(|| client_rect(hwnd));
+        if let (Some(c), Some(work), Some((unit,sheet))) = (base, work_area(hwnd), self.paper_geometry(self.current_page())) {
             let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
                 |z| (unit * z).round() as i32);
             let w = if self.t.photo.is_some() && new_zoom.is_none() { w.min(unit as i32) } else { w };
@@ -575,9 +580,32 @@ impl Reader {
             let w = w.clamp(min, max);
             let h = sheet.height(w, work);
             let to = sheet.at(c.left + (width(c) - w) / 2, c.top + (height(c) - h) / 2, w, work);
-            if to != c { native.post(Command::Client(to)); }
+            if to != c {
+                // A zoom step: the cover shows the new size at once, the window follows under it.
+                if new_zoom.is_some() {
+                    let mut cover = self.zoom_cover.borrow_mut();
+                    if cover.is_none() {
+                        *cover = ZoomCover::start(hwnd, c);
+                    }
+                    if let Some(cover) = cover.as_mut() {
+                        cover.show(to);
+                    }
+                }
+                native.post(Command::Client(to));
+            }
         }
         true
+    }
+
+    /// Takes a zoom's cover away once the window under it has been drawn at its new size.
+    pub(super) fn step_zoom_cover(&self, window: &mut Window) {
+        let mut cover = self.zoom_cover.borrow_mut();
+        let Some(c) = cover.as_mut() else { return };
+        if c.done(HWND(self.hwnd as *mut _)) {
+            *cover = None;
+        } else {
+            window.request_animation_frame();
+        }
     }
 
     pub(super) fn toggle_pin(&mut self, cx: &mut Context<Self>) {
