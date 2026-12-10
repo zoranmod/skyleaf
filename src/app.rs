@@ -2945,6 +2945,7 @@ impl Reader {
         let hit = self.page_point(pos.0, pos.1, false);
         if hit.is_none() && count == 1 && !ev.modifiers.shift && !window.is_maximized() {
             // the grey round the pages: holding it moves the window (as a photo's)
+            self.form_leave(cx);
             self.t.selection = None;
             self.start_window_move();
             return;
@@ -3098,9 +3099,11 @@ impl Reader {
         match drag {
             Drag::Field { page } => self.form_pointer(page, pos.0, pos.1, false),
             Drag::Divider => {
-                let w = (self.win.0 - DIVIDER_W).max(1.0);
+                // (the panes share what the sidebar's column leaves)
+                let column = self.sidebar_width();
+                let w = (self.win.0 - column - DIVIDER_W).max(1.0);
                 if let Some(s) = &mut self.split {
-                    s.ratio = ((pos.0 - DIVIDER_W / 2.0) / w).clamp(0.2, 0.8);
+                    s.ratio = ((pos.0 - column - DIVIDER_W / 2.0) / w).clamp(0.2, 0.8);
                 }
                 cx.notify();
             }

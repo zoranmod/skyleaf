@@ -13,7 +13,12 @@ const SLIDE: f32 = 0.22;
 impl Reader {
     /// Whether this window has something for a sidebar: several pages, contents, or several photos.
     pub(super) fn sidebar_wanted(&self) -> bool {
-        if self.clean || self.print_only || !self.settings.thumbnails {
+        !self.clean && self.sidebar_fed()
+    }
+
+    /// The same, whatever the view (clean view has no sidebar, but leaves room for it on the way out).
+    pub(super) fn sidebar_fed(&self) -> bool {
+        if self.print_only || !self.settings.thumbnails {
             return false;
         }
         if let Some(p) = &self.t.photo {
@@ -35,6 +40,8 @@ impl Reader {
         self.settings.sidebar = !self.settings.sidebar;
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
+        // (a menu opened on the page would be left where the page no longer is)
+        self.menu = None;
         cx.notify();
     }
 
@@ -47,17 +54,25 @@ impl Reader {
 
     /// Moves the column toward open or closed; while open, the pages' list is held shown.
     pub(super) fn step_sidebar(&mut self, window: &mut Window) {
+        // (clean view: the window is the paper, and the column is gone with the title bar, at once)
+        if self.clean {
+            self.sidebar_t = 0.0;
+            self.sidebar_step = None;
+            return;
+        }
+        // The contents, asked for once: the column's other list, and for a document of one page
+        // what decides whether there is a sidebar at all.
+        if self.settings.sidebar && self.settings.thumbnails && !self.print_only && !self.t.side.outline_asked && self.t.doc.is_some() {
+            self.t.side.outline_asked = true;
+            self.worker.outline(self.t.doc_id);
+        }
         let docked = self.sidebar_docked();
         if docked {
-            // (the list for the column: asked for once, shown without the hover panel's timer)
-            if !self.t.side.outline_asked && self.t.doc.is_some() {
-                self.t.side.outline_asked = true;
-                self.worker.outline(self.t.doc_id);
-            }
+            // (the list for the column: shown without the hover panel's timer)
             self.side_timer = None;
             self.t.side.target = 1.0;
             self.t.side.t = 1.0;
-        } else if self.sidebar_t > 0.0 && !self.clean {
+        } else if self.sidebar_t > 0.0 {
             self.t.side.target = 0.0;
             self.t.side.t = 0.0;
         }

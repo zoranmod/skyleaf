@@ -296,8 +296,11 @@ impl Reader {
         let screen_target = if let Some(p) = &photo_return { p.origin } else if same_doc && before.page == page {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
         } else {
-            let left = self.split.filter(|s| !s.live_left).map_or(0, |s| (width(to) as f32 * s.ratio).round() as i32);
-            let pane_w = self.split.map_or(width(to), |s| (width(to) as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);
+            // (the sidebar's column is back by the time the window is: the pages land beside it)
+            let column = if self.settings.sidebar && self.sidebar_fed() { (sidebar::COLUMN * before.scale).round() as i32 } else { 0 };
+            let room = width(to) - column;
+            let left = column + self.split.filter(|s| !s.live_left).map_or(0, |s| (room as f32 * s.ratio).round() as i32);
+            let pane_w = self.split.map_or(room, |s| (room as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);
             (to.left + left + (pane_w - last_width) / 2,
              to.top + ((TITLE_H + layout::TOP) * before.scale).round() as i32 - (depth * target_h).round() as i32)
         };
