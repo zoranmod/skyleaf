@@ -929,7 +929,12 @@ impl Reader {
     /// own (landing on it stays fitted as the window changes).
     pub(super) fn zoom_step(&mut self, direction: i32, cx: &mut Context<Self>) {
         let fit = self.fit_level();
-        let (z, is_fit) = layout::ladder_step(self.zoom_goal(), direction, fit);
+        let goal = self.zoom_goal();
+        let (z, is_fit) = layout::ladder_step(goal, direction, fit);
+        // (no stop further that way: nothing changes, and a fit stays a fit)
+        if !is_fit && (z - goal).abs() <= goal * 0.005 {
+            return;
+        }
         if is_fit {
             self.set_fit(Fit::Page, cx);
         } else {
