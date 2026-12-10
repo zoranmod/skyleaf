@@ -140,7 +140,7 @@ pub fn bind_keys(cx: &mut App) {
     input::bind_keys(cx);
 }
 
-/// Text search: the query, the hits found so far (page â†’ (first char, char count)), which one
+/// Text search: the query, the hits found so far (page → (first char, char count)), which one
 /// is current, and where the hits on the pages shown lie.
 #[derive(Default)]
 struct Finder {
@@ -385,7 +385,7 @@ enum Hover {
 /// The side panel: small pages (and the outline, if the PDF has one) that slide in from the left
 /// while you move through the document and slide away when you stop.
 struct Side {
-    /// How far it is in (0 hidden â€¦ 1 shown) and where it is heading.
+    /// How far it is in (0 hidden … 1 shown) and where it is heading.
     t: f32,
     target: f32,
     last_step: Option<Instant>,
@@ -1722,7 +1722,7 @@ impl Reader {
         let (count, count_color) = if f.query.trim().is_empty() {
             (String::new(), t.text3)
         } else if f.total == 0 {
-            (if f.searching() { "â€¦".into() } else { "No results".into() }, if f.searching() { t.text3 } else { t.err })
+            (if f.searching() { "…".into() } else { "No results".into() }, if f.searching() { t.text3 } else { t.err })
         } else {
             (format!("{} / {}{}", f.ordinal(), f.total, if f.searching() { "+" } else { "" }), t.text2)
         };
@@ -2044,11 +2044,11 @@ impl Reader {
                 this.select_all(cx);
             })))
             .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
-            .child(item("m-find", "Findâ€¦", "Ctrl+F", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+            .child(item("m-find", "Find…", "Ctrl+F", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
                 this.menu = None;
                 this.open_find(w, cx);
             })))
-            .child(item("m-page", "Go to pageâ€¦", "Ctrl+G", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+            .child(item("m-page", "Go to page…", "Ctrl+G", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
                 this.menu = None;
                 this.start_page_edit(w, cx);
             })))
@@ -3613,9 +3613,9 @@ const BAR_PAD: f32 = 4.0;
 
 // ---- drawing -------------------------------------------------------------------------------
 
-/// "Skyleaf 0.3.2 Â· 29 Nov 2026": the version and the day it was built.
+/// "Skyleaf 0.3.2 · 29 Nov 2026": the version and the day it was built.
 fn version_label() -> String {
-    format!("Skyleaf {} Â· {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
+    format!("Skyleaf {} · {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
 }
 
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
@@ -3763,7 +3763,7 @@ impl Reader {
                         .active(|s| s.bg(gpui::rgb(0xb3271a)).text_color(gpui::white()))
                 })
                 // (the glyph carries its own font: in the pressed state the button's text style
-                // was drawn with the UI font for a moment, and the Ã— showed as a box)
+                // was drawn with the UI font for a moment, and the × showed as a box)
                 .child(div().font_family(CAPTION_FONT).text_size(px(10.0)).child(glyph))
         };
         if self.print_only {
@@ -4023,7 +4023,7 @@ impl Reader {
                 if photo.is_some() { "Fit photo (Ctrl+9)" } else { "Fit page (Ctrl+9)" }.into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 28.0, 28.0, self.next_stop(-1).is_some(), false, "Smaller (Ctrl âˆ’)".into(),
+            .child(self.ghost("smaller", t, 28.0, 28.0, self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
                 sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
             .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
@@ -4055,7 +4055,7 @@ impl Reader {
             .child(div().mt(px(12.0)).font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
             .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("PDFs and photos"))
             .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a file", t, cx)))
-            .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  Â·  Ctrl+O"))
+            .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
             .children(self.recent_list(t, cx))
             .child(
                 div()
@@ -4152,11 +4152,11 @@ impl Render for Reader {
                     let name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let star = if self.t.dirty { "*" } else { "" };
                     match &d.title {
-                        Some(doc_title) if !doc_title.is_empty() => format!("{star}{name} â€“ {doc_title} â€“ Skyleaf"),
-                        _ => format!("{star}{name} â€“ Skyleaf"),
+                        Some(doc_title) if !doc_title.is_empty() => format!("{star}{name} – {doc_title} – Skyleaf"),
+                        _ => format!("{star}{name} – Skyleaf"),
                     }
                 }
-                None if self.t.photo.is_some() => format!("{} â€“ Skyleaf", Self::tab_name(&self.t)),
+                None if self.t.photo.is_some() => format!("{} – Skyleaf", Self::tab_name(&self.t)),
                 None => "Skyleaf".into(),
             };
             window.set_window_title(&title);
@@ -4871,8 +4871,8 @@ mod tests {
         let mut px = vec![255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 255];
         crate::pdf::night(&mut px, 2);
         let (paper, ink) = NIGHT[1];
-        assert_eq!(&px[0..3], &[paper[2], paper[1], paper[0]], "white paper â†’ the night paper (BGR)");
-        assert_eq!(&px[4..7], &[ink[2], ink[1], ink[0]], "black ink â†’ the night ink");
+        assert_eq!(&px[0..3], &[paper[2], paper[1], paper[0]], "white paper → the night paper (BGR)");
+        assert_eq!(&px[4..7], &[ink[2], ink[1], ink[0]], "black ink → the night ink");
         assert!(px[10] > px[8] && px[10] > px[9], "red stays red");
         let mut white = vec![255, 255, 255, 255];
         crate::pdf::night(&mut white, 3);
