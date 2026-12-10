@@ -232,7 +232,13 @@ struct Tile {
     image: Arc<RenderImage>,
     bytes: usize,
     used: u64,
+    /// Its pixels are with the GPU: it has been painted, or handed over ahead of its turn.
+    warm: bool,
 }
+
+/// Tiles handed to the GPU in a frame ahead of being shown (a zoom's new tiles come in
+/// together: handing them all over in that one frame would make it a long one).
+const WARM_PER_FRAME: usize = 2;
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -662,6 +668,8 @@ pub struct Reader {
     tiles_wait: Option<Instant>,
     /// The view's size in the last frame (to see it being sized).
     tiles_view: (f32, f32),
+    /// Tiles to hand to the GPU with this frame without drawing them (see `WARM_PER_FRAME`).
+    warm: Vec<Arc<RenderImage>>,
     /// What the last frame's painting did with the whole photo's texture.
     painted: Rc<std::cell::Cell<photos::Painted>>,
     /// When the wheel last turned by less than a notch (a touchpad, or a wheel that turns freely).
@@ -867,6 +875,7 @@ impl Reader {
             tiles_hold: None,
             tiles_wait: None,
             tiles_view: (0.0, 0.0),
+            warm: vec![],
             painted: Default::default(),
             wheel_fine: None,
             paper_window: None,
@@ -1522,7 +1531,7 @@ impl Reader {
                     trace::mark("first tile");
                 }
                 self.stale.remove(&key);
-                if let Some(old) = self.tiles.insert(key, Tile { image, bytes, used: self.frame }) {
+                if let Some(old) = self.tiles.insert(key, Tile { image, bytes, used: self.frame, warm: false }) {
                     self.tile_bytes -= old.bytes;
                     self.to_drop.push(old.image);
                 }
@@ -2790,6 +2799,10 @@ impl Reader {
                 match self.tiles.get_mut(&key) {
                     Some(t) => {
                         t.used = self.frame;
+                        if on_screen && !t.warm && self.warm.len() < WARM_PER_FRAME {
+                            t.warm = true;
+                            self.warm.push(t.image.clone());
+                        }
                         if self.stale.contains(&key) {
                             want.push((prio, TileReq { key, x, y, w, h }));
                         }
@@ -3326,13 +3339,18 @@ impl Reader {
         let mut pages = vec![];
         let mut want: Vec<(i64, TileReq)> = vec![];
         let mut visible_tiles = VisibleTiles::Complete;
+        // (a page's sharp tiles were held back this frame)
+        let mut held_back = false;
         for i in near.clone() {
             let p = l.pages[i];
             let is_visible = visible.contains(&i);
             if resizing && !is_visible { continue }
             let page_wants = want.len();
             let mut tiles = vec![];
+            let mut shown = vec![];
             let mut missing = false;
+            // (some of its sharp tiles are here but not yet with the GPU)
+            let mut cold = false;
             for (tx, ty, (x, y, w, h), on_screen) in page_tiles(p, (sx, sy), (vwi, vhi), is_visible) {
                 let (ax, ay) = (p.x + x, p.y + y);
                 let key = TileKey {
@@ -3354,6 +3372,8 @@ impl Reader {
                             h: h as f32,
                             image: t.image.clone(),
                         });
+                        shown.push(key);
+                        cold |= !t.warm;
                     }
                     if self.stale.contains(&key) {
                         let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
@@ -3376,8 +3396,10 @@ impl Reader {
                 continue;
             }
             let mut under = vec![];
-            if missing {
-                // the nearest other size of this page, stretched into place until the sharp one comes
+            // (its sharp tiles are kept back this frame: another size is shown alone)
+            let mut kept = false;
+            if missing || (holding && cold && !tight) {
+                // another size of this page, stretched into place until the sharp one comes
                 let by_page = by_page.get_or_insert_with(|| {
                     let mut m: HashMap<u32, Vec<TileKey>> = HashMap::new();
                     for k in self.tiles.keys() {
@@ -3389,6 +3411,7 @@ impl Reader {
                 });
                 if let Some(keys) = by_page.get(&(i as u32)) {
                     let in_view = [sx - p.x, sy - p.y, sx + vwi - p.x, sy + vhi - p.y];
+                    // (the size, and whether only its tiles the GPU has are drawn)
                     let best = if tight {
                         paper_preview_size(keys, p, in_view, false)
                             .map(|(size, covers_view)| {
@@ -3398,24 +3421,38 @@ impl Reader {
                                     want.truncate(page_wants);
                                     window.request_animation_frame();
                                 }
-                                size
+                                (size, false)
                             })
                     } else {
                         // The size that covers most of the page in view (of those, the sharpest).
                         // Just after a zoom, while it covers all of it, it is shown alone: the
                         // sharp tiles come in together once the last is here, not one by one.
-                        paper_preview_size(keys, p, in_view, true).map(|(size, covers_view)| {
-                            if holding && covers_view {
-                                tiles.clear();
+                        // First of the tiles the GPU has: one never drawn goes there in the
+                        // frame that draws it, and several of them make that frame a long one.
+                        let with_gpu: Vec<TileKey> = keys.iter().copied().filter(|k| self.tiles.get(k).is_some_and(|t| t.warm)).collect();
+                        match paper_preview_size(&with_gpu, p, in_view, true) {
+                            Some((size, true)) => {
+                                kept = holding;
+                                Some((size, true))
                             }
-                            size
-                        })
+                            // (they do not cover it: of all there is, while a sharp tile is missing)
+                            _ if missing => paper_preview_size(keys, p, in_view, true).map(|(size, covers_view)| {
+                                kept = holding && covers_view;
+                                (size, false)
+                            }),
+                            _ => None,
+                        }
                     };
-                    if let Some((bw, bh)) = best {
+                    if kept {
+                        tiles.clear();
+                        held_back = true;
+                    }
+                    if let Some(((bw, bh), with_gpu)) = best {
                         for k in keys.iter().filter(|k| k.page_w == bw && k.page_h == bh) {
                             let [x0, y0, x1, y1] = preview_rect(k, p);
-                            if let Some(t) = self.tiles.get_mut(k) {
+                            if let Some(t) = self.tiles.get_mut(k).filter(|t| t.warm || !with_gpu) {
                                 t.used = self.frame;
+                                t.warm = true;
                                 under.push(PaintTile {
                                     x: (p.x - sx + x0) as f32,
                                     y: (p.y - sy + y0) as f32,
@@ -3425,6 +3462,15 @@ impl Reader {
                                 });
                             }
                         }
+                    }
+                }
+            }
+            // (drawn, the sharp tiles go to the GPU with this frame; kept back, a couple a frame)
+            for key in shown {
+                if let Some(t) = self.tiles.get_mut(&key) && !t.warm && (!kept || self.warm.len() < WARM_PER_FRAME) {
+                    t.warm = true;
+                    if kept {
+                        self.warm.push(t.image.clone());
                     }
                 }
             }
@@ -3462,7 +3508,7 @@ impl Reader {
         }
 
         if live {
-            if visible_tiles == VisibleTiles::Complete {
+            if visible_tiles == VisibleTiles::Complete && !held_back {
                 self.tiles_hold = None;
             }
             // (moving or waiting, no size on the way is drawn: only where the glide lands)
@@ -3472,7 +3518,7 @@ impl Reader {
             if let Some((rest, scroll)) = self.page_glide.as_ref().and_then(|g| g.rest.clone()) {
                 want = self.tile_wishes(&rest, scroll, look);
             }
-            if waiting || (holding && visible_tiles != VisibleTiles::Complete) {
+            if waiting || (holding && (held_back || visible_tiles != VisibleTiles::Complete)) {
                 window.request_animation_frame();
             }
         }
@@ -4433,6 +4479,7 @@ impl Reader {
         // text typed into a form field comes through an input handler, as for any text box
         let input = (live && self.t.form_focus.is_some()).then(|| (self.focus.clone(), cx.entity()));
         let pointer_reader = (live && (self.clean || photo)).then(|| cx.entity().downgrade());
+        let warm = if live { std::mem::take(&mut self.warm) } else { vec![] };
         let doc_view = canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window: &mut Window, app: &mut App| {
@@ -4459,6 +4506,16 @@ impl Reader {
                 let r = |x: f32, y: f32, w: f32, h: f32| {
                     Bounds::new(point(o.x + px(x / scale), o.y + px(y / scale)), size(px(w / scale), px(h / scale)))
                 };
+                // (handed to the GPU, not drawn: nothing shows through an empty mask)
+                if !warm.is_empty() {
+                    let (n, t0) = (warm.len(), Instant::now());
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: Bounds::default() }), |window| {
+                        for image in warm {
+                            let _ = window.paint_image(Bounds::new(o, size(px(1.), px(1.))), Corners::default(), image, 0, false);
+                        }
+                    });
+                    trace::zoom(|| format!("tiles to the GPU ahead: {n} in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3));
+                }
                 window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                     if let Some(photo) = photo_paint {
                         photo.draw(r, photo_matte, window);
@@ -4467,6 +4524,7 @@ impl Reader {
                     if let Some((x, y, w, h)) = transition_paper && w > 0 && h > 0 {
                         window.paint_quad(gpui::fill(r(x as f32, y as f32, w as f32, h as f32), paper));
                     }
+                    let t0 = Instant::now();
                     for p in &pages {
                         let rect = r(p.x as f32, p.y as f32, p.w as f32, p.h as f32);
                         if !clean && page_shadow.a > 0.0 {
@@ -4495,6 +4553,11 @@ impl Reader {
                         if !clean && page_edge.a > 0.0 {
                             window.paint_quad(gpui::outline(rect, page_edge, gpui::BorderStyle::Solid));
                         }
+                    }
+                    // (a long one: tiles went to the GPU as they were first drawn)
+                    let took = t0.elapsed().as_secs_f64() * 1e3;
+                    if took > 1.0 {
+                        trace::zoom(|| format!("pages painted in {took:.2} ms"));
                     }
                 });
             },
