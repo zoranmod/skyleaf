@@ -590,7 +590,12 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let modifiers = current_modifiers();
+        let mut modifiers = current_modifiers();
+        // Skyleaf patch: Windows turns a touchpad's pinch into a wheel message that carries Ctrl
+        // itself (MK_CONTROL) for windows that take no touch input; no Ctrl key need be down.
+        if wparam.loword() & 0x0008 != 0 {
+            modifiers.control = true;
+        }
         let mut lock = self.state.borrow_mut();
         let Some(mut func) = lock.callbacks.input.take() else {
             return Some(1);

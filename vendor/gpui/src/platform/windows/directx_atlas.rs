@@ -3,15 +3,17 @@ use etagere::BucketedAtlasAllocator;
 use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+        D3D11_FORMAT_SUPPORT_MIP_AUTOGEN, D3D11_RESOURCE_MISC_GENERATE_MIPS,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
+        ID3D11ShaderResourceView, ID3D11Texture2D,
     },
     Dxgi::Common::*,
 };
 
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
-    Point, Size, platform::AtlasTextureList,
+    Point, Size, TileId, platform::AtlasTextureList,
 };
 
 pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
@@ -22,6 +24,8 @@ struct DirectXAtlasState {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+    /// Skyleaf patch: photos whose pixels are still on their way to the GPU, and the rows sent.
+    uploading: FxHashMap<AtlasKey, (AtlasTile, u32)>,
 }
 
 struct DirectXAtlasTexture {
@@ -31,6 +35,8 @@ struct DirectXAtlasTexture {
     texture: ID3D11Texture2D,
     view: [Option<ID3D11ShaderResourceView>; 1],
     live_atlas_keys: u32,
+    /// Skyleaf patch: a photo's texture with smaller copies of itself.
+    mipped: bool,
 }
 
 impl DirectXAtlas {
@@ -41,6 +47,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             tiles_by_key: Default::default(),
+            uploading: Default::default(),
         }))
     }
 
@@ -64,6 +71,7 @@ impl DirectXAtlas {
         lock.monochrome_textures = AtlasTextureList::default();
         lock.polychrome_textures = AtlasTextureList::default();
         lock.tiles_by_key.clear();
+        lock.uploading.clear();
     }
 }
 
@@ -82,6 +90,10 @@ impl PlatformAtlas for DirectXAtlas {
             let Some((size, bytes)) = build()? else {
                 return Ok(None);
             };
+            // Skyleaf patch: a photo has a texture of its own and goes there a part at a time.
+            if matches!(key, AtlasKey::Image(params) if params.photo) {
+                return lock.upload_photo(key, size, &bytes);
+            }
             let tile = lock
                 .allocate(size, key.texture_kind())
                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
@@ -95,7 +107,10 @@ impl PlatformAtlas for DirectXAtlas {
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
-        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
+        // (Skyleaf patch: or a photo that was still on its way)
+        let tile = lock.tiles_by_key.remove(key);
+        let tile = tile.or_else(|| lock.uploading.remove(key).map(|(tile, _)| tile));
+        let Some(id) = tile.map(|tile| tile.texture_id) else {
             return;
         };
 
@@ -236,6 +251,7 @@ impl DirectXAtlasState {
             texture,
             view,
             live_atlas_keys: 0,
+            mipped: false,
         };
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
@@ -244,6 +260,135 @@ impl DirectXAtlasState {
             texture_list.textures.push(Some(atlas_texture));
             texture_list.textures.last_mut().unwrap().as_mut()
         }
+    }
+
+    /// Skyleaf patch: hands the next band of a photo's rows to its texture. `None` until the
+    /// last band is in; then the smaller copies are made and the tile is the whole texture.
+    fn upload_photo(
+        &mut self,
+        key: &AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> anyhow::Result<Option<AtlasTile>> {
+        // As much as goes in a moment of a frame (bands of a megabyte or two until the time is
+        // up), so the frame it shares stays a frame at any refresh rate.
+        const BAND_BYTES: usize = 2 << 20;
+        const TIME: std::time::Duration = std::time::Duration::from_micros(1500);
+        let (width, height) = (size.width.0.max(1) as usize, size.height.0.max(1) as u32);
+        let stride = width * 4;
+        anyhow::ensure!(bytes.len() >= stride * height as usize, "image too short");
+        let (tile, mut done) = match self.uploading.get(key) {
+            Some(entry) if entry.0.bounds.size == size => entry.clone(),
+            _ => {
+                let tile = self
+                    .push_photo_texture(size)
+                    .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
+                (tile, 0)
+            }
+        };
+        let texture = self.texture(tile.texture_id);
+        let (target, view, mipped) = (texture.texture.clone(), texture.view[0].clone(), texture.mipped);
+        let start = std::time::Instant::now();
+        while done < height {
+            let rows = ((BAND_BYTES / stride).max(1) as u32).min(height - done);
+            unsafe {
+                self.device_context.UpdateSubresource(
+                    &target,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: 0,
+                        top: done,
+                        front: 0,
+                        right: width as u32,
+                        bottom: done + rows,
+                        back: 1,
+                    }),
+                    bytes[done as usize * stride..].as_ptr() as _,
+                    stride as u32,
+                    0,
+                );
+            }
+            done += rows;
+            if start.elapsed() >= TIME {
+                break;
+            }
+        }
+        if done < height {
+            self.uploading.insert(key.clone(), (tile, done));
+            return Ok(None);
+        }
+        self.uploading.remove(key);
+        if let (true, Some(view)) = (mipped, &view) {
+            unsafe { self.device_context.GenerateMips(view) };
+        }
+        self.tiles_by_key.insert(key.clone(), tile.clone());
+        Ok(Some(tile))
+    }
+
+    /// Skyleaf patch: a texture exactly a photo's size, with the whole chain of smaller copies
+    /// where the GPU can make them.
+    fn push_photo_texture(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+        let mipped = unsafe { self.device.CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM) }
+            .is_ok_and(|support| support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0 as u32 != 0);
+        let texture_desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width.0 as u32,
+            Height: size.height.0 as u32,
+            MipLevels: if mipped { 0 } else { 1 },
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: if mipped {
+                (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32
+            } else {
+                D3D11_BIND_SHADER_RESOURCE.0 as u32
+            },
+            CPUAccessFlags: 0,
+            MiscFlags: if mipped { D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 } else { 0 },
+        };
+        let mut texture: Option<ID3D11Texture2D> = None;
+        let mut view = None;
+        unsafe {
+            // (None too when the photo is larger than the GPU takes, or its memory is full)
+            self.device
+                .CreateTexture2D(&texture_desc, None, Some(&mut texture))
+                .ok()?;
+            self.device
+                .CreateShaderResourceView(texture.as_ref()?, None, Some(&mut view))
+                .ok()?;
+        }
+        let list = &mut self.polychrome_textures;
+        let index = list.free_list.pop();
+        let id = AtlasTextureId {
+            index: index.unwrap_or(list.textures.len()) as u32,
+            kind: AtlasTextureKind::Polychrome,
+        };
+        let atlas_texture = DirectXAtlasTexture {
+            id,
+            bytes_per_pixel: 4,
+            // (never asked: the photo is the whole texture)
+            allocator: etagere::BucketedAtlasAllocator::new(etagere::Size::new(1, 1)),
+            texture: texture?,
+            view: [view],
+            live_atlas_keys: 1,
+            mipped,
+        };
+        match index {
+            Some(ix) => list.textures[ix] = Some(atlas_texture),
+            None => list.textures.push(Some(atlas_texture)),
+        }
+        Some(AtlasTile {
+            texture_id: id,
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size,
+            },
+        })
     }
 
     fn texture(&self, id: AtlasTextureId) -> &DirectXAtlasTexture {

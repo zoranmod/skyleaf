@@ -311,6 +311,9 @@ impl Reader {
     }
 
     pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
+        // (a zoom's glide lands first: the window wraps round the page as it will be)
+        self.finish_glide();
+        self.finish_page_glide();
         self.paper_unavailable = false;
         self.reset_clean_controls();
         self.more = false;

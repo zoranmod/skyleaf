@@ -1191,11 +1191,64 @@ float4 magnified_photo(float2 uv, AtlasTile tile) {
                 lerp(t_sprite.SampleLevel(s_sprite,float2(u.x,v.y),0), t_sprite.SampleLevel(s_sprite,v,0), c.x+d.x), c.y+d.y);
 }
 
+// Skyleaf: a photo at any size. `across` and `down` are how far the texture coordinate moves
+// per screen pixel. Larger than its pixels, the photo is smoothed: plain interpolation at
+// first, turning into the cubic B-spline by twice the size. Smaller, every screen pixel takes
+// the average of the texels it covers (their shares weighed exactly), read from the copy of
+// the texture that has two to four texels per screen pixel: nothing is skipped, so nothing
+// shimmers, and at its own size the photo's pixels come through untouched.
+float4 photo(float2 uv, float2 across, float2 down, AtlasTile tile) {
+    float width, height, levels;
+    t_sprite.GetDimensions(0, width, height, levels);
+    float2 size = float2(width, height);
+    float2 origin = float2(tile.bounds.origin), extent = float2(tile.bounds.size);
+    float2 foot = (abs(across) + abs(down)) * size;
+    float texels = max(foot.x, foot.y);
+    float4 color;
+    if (texels <= 1.0) {
+        float2 p = clamp(uv * size, origin + 0.5, origin + extent - 0.5);
+        color = t_sprite.SampleLevel(s_sprite, p / size, 0);
+        float soft = saturate(1.0 / max(texels, 0.0001) - 1.0);
+        if (soft > 0.0) {
+            color = lerp(color, magnified_photo(uv, tile), soft);
+        }
+    } else {
+        float level = clamp(floor(log2(texels)) - 1.0, 0.0, levels - 1.0);
+        float2 copy = max(floor(size / exp2(level)), 1.0);
+        float2 ratio = copy / size;
+        float2 lo = origin * ratio + 0.5, hi = (origin + extent) * ratio - 0.5;
+        float2 middle = uv * copy;
+        // (never narrower than one texel: that is plain interpolation; never wider than fits six)
+        float2 reach = clamp(0.5 * foot * ratio, 0.5, 2.5);
+        float2 a = middle - reach, b = middle + reach;
+        float2 first = floor(a);
+        float2 share[3];
+        float2 at[3];
+        for (int i = 0; i < 3; i++) {
+            // two texels side by side, read as one sample placed between them by their shares
+            float2 t = first + 2.0 * i;
+            float2 w0 = max(min(b, t + 1.0) - max(a, t), 0.0);
+            float2 w1 = max(min(b, t + 2.0) - max(a, t + 1.0), 0.0);
+            share[i] = w0 + w1;
+            at[i] = clamp(t + 0.5 + w1 / max(share[i], 0.00001), lo, hi);
+        }
+        color = float4(0.0, 0.0, 0.0, 0.0);
+        for (int y = 0; y < 3; y++) {
+            for (int x = 0; x < 3; x++) {
+                color += share[x].x * share[y].y * t_sprite.SampleLevel(s_sprite, float2(at[x].x, at[y].y) / copy, level);
+            }
+        }
+        color /= 4.0 * reach.x * reach.y;
+    }
+    return color;
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    float2 across = ddx(input.tile_position), down = ddy(input.tile_position);
     float4 sample;
     [branch] if ((sprite.quarter_turns & 4u) != 0u)
-        sample = magnified_photo(input.tile_position, sprite.tile);
+        sample = photo(input.tile_position, across, down, sprite.tile);
     else
         sample = t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);

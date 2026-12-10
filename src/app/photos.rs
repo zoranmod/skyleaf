@@ -10,6 +10,37 @@ pub(super) struct PhotoView {
     pub(super) failed_thumbs: HashSet<PathBuf>,
     clean_zoom: Option<f32>,
     detail_size: Option<(u32, u32)>,
+    /// The photo worker is reading the whole photo for the GPU (`PhotoTab::whole` follows).
+    pub(super) whole_coming: bool,
+}
+
+/// Every pixel of the photo, for the GPU. Until its texture is filled (a band of rows with each
+/// frame while nothing moves) `image` holds the pixels and the preview is still what is shown;
+/// from then on `image` only stands for the texture, and the photo is drawn from that alone:
+/// sharp at any zoom and place, with nothing to read, decode or swap while it moves.
+pub(super) struct Whole {
+    pub(super) image: Arc<RenderImage>,
+    ready: bool,
+}
+
+impl Whole {
+    pub(super) fn new(image: Arc<RenderImage>) -> Self {
+        Self { image, ready: false }
+    }
+}
+
+/// What became of the whole photo's texture in the frame last painted.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Painted {
+    #[default]
+    Nothing,
+    Shown,
+    /// Still on its way to the GPU (the preview was painted).
+    Coming,
+    /// The window's textures were made anew and this one is gone.
+    Lost,
+    /// The GPU has no room for it.
+    Failed,
 }
 
 impl PhotoView {
@@ -26,16 +57,74 @@ impl PhotoView {
     }
 }
 
-/// How long a photo's zoom takes to glide to its new size (seconds).
-const GLIDE: f32 = 0.16;
+/// How long a zoom takes to glide to its new size (seconds), whatever the step: as macOS
+/// Preview's, measured at 170 ms to within half a percent of the end.
+pub(super) const GLIDE: f32 = 0.18;
+/// A touchpad's own zooming counts as over this long after its last move.
+const DIRECT_REST: Duration = Duration::from_millis(250);
 
+/// The screen's refresh time in seconds, if Windows says.
+fn refresh_interval() -> Option<f32> {
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    let mut info = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    unsafe { DwmGetCompositionTimingInfo(windows::Win32::Foundation::HWND::default(), &mut info) }.ok()?;
+    let (n, d) = (info.rateRefresh.uiNumerator, info.rateRefresh.uiDenominator);
+    (n > 0 && d > 0).then(|| d as f32 / n as f32).filter(|s| (0.002..0.05).contains(s))
+}
+
+/// The clock of a glide: one step with each frame drawn. Frames come a screen refresh apart,
+/// give or take when their drawing began; counting whole refreshes keeps the steps as even as
+/// the frames on the screen are (a late frame counts for as many as it took).
+pub(super) struct GlideClock {
+    run: f32,
+    last: Option<Instant>,
+    interval: Option<f32>,
+}
+
+impl GlideClock {
+    pub(super) fn new() -> Self {
+        Self { run: 0.0, last: None, interval: refresh_interval() }
+    }
+
+    /// Moves on by this frame. How far along the glide is (0 to 1, eased out: quick at first,
+    /// settling at the end), and whether this is its last frame.
+    pub(super) fn tick(&mut self) -> (f64, bool) {
+        let now = Instant::now();
+        let frame = self.interval.unwrap_or(1.0 / 60.0);
+        let mut dt = self.last.map_or(frame, |last| (now - last).as_secs_f32());
+        if let Some(interval) = self.interval {
+            let n = (dt / interval).round().max(1.0);
+            if (dt - n * interval).abs() < 0.3 * interval {
+                dt = n * interval;
+            }
+        }
+        self.last = Some(now);
+        self.run += dt.min(0.1);
+        let t = f64::from((self.run / GLIDE).min(1.0));
+        (1.0 - (1.0 - t) * (1.0 - t), self.run >= GLIDE - 0.0005)
+    }
+}
+
+/// A photo's zoom in motion. What moves is the part of the photo in view, as a rectangle (left,
+/// top, width, height in the turned photo's own pixels; it reaches past the photo where that is
+/// smaller than the pane): from where it was to where it will rest, evenly. So a step to four
+/// times the size is as calm as one to a third more, and the point zoomed about stays put.
 pub(super) struct ZoomGlide {
-    from: f32,
-    to: f32,
-    at: Option<(f64, f64)>,
-    start: Instant,
-    /// Ends fitted to the window.
+    from: [f64; 4],
+    to: [f64; 4],
+    now: [f64; 4],
+    /// The zoom and scroll it ends at, and whether it ends fitted to the window.
+    goal: f32,
+    scroll: (f64, f64),
     fit: bool,
+    clock: GlideClock,
+    viewport: (i32, i32),
+    /// The point zoomed about: where in the pane, and which point of the photo (fractions). A
+    /// further step at the same place keeps to it, so a run of wheel notches does not creep.
+    about: ((f64, f64), (f64, f64)),
+    /// Not a glide but a touchpad's own zooming, which the photo follows at once: when it last
+    /// moved (it is over DIRECT_REST later, and the photo settles on whole pixels).
+    direct: Option<Instant>,
 }
 
 fn photo_box(native: (f32, f32), viewport: (i32, i32), zoom: f32) -> layout::PageBox {
@@ -51,6 +140,42 @@ fn photo_box(native: (f32, f32), viewport: (i32, i32), zoom: f32) -> layout::Pag
 
 fn fit_zoom(native: (f32, f32), viewport: (i32, i32)) -> f32 {
     (viewport.0 as f32 / native.0).min(viewport.1 as f32 / native.1).min(1.0)
+}
+
+/// The part of the photo in view for where its box and the scroll are (see `ZoomGlide`).
+fn view_rect(native: (f32, f32), viewport: (i32, i32), page: layout::PageBox, scroll: (f64, f64)) -> [f64; 4] {
+    let (kx, ky) = (f64::from(native.0) / f64::from(page.w), f64::from(native.1) / f64::from(page.h));
+    [
+        (scroll.0.floor() - f64::from(page.x)) * kx,
+        (scroll.1.floor() - f64::from(page.y)) * ky,
+        f64::from(viewport.0) * kx,
+        f64::from(viewport.1) * ky,
+    ]
+}
+
+/// Where the whole photo is drawn for a part in view: left, top, width, height in the pane's
+/// device pixels (to a fraction of one).
+fn paint_rect(native: (f32, f32), viewport: (i32, i32), r: [f64; 4]) -> [f32; 4] {
+    let (sx, sy) = (f64::from(viewport.0) / r[2], f64::from(viewport.1) / r[3]);
+    [(-r[0] * sx) as f32, (-r[1] * sy) as f32, (f64::from(native.0) * sx) as f32, (f64::from(native.1) * sy) as f32]
+}
+
+/// Where a zoom comes to rest with the photo's point `focus` (fractions of the photo) under the
+/// pane's point `at`: the photo's box and the scroll, as `prepare_photo` lays them out (a photo
+/// smaller than the pane sits in its middle, a larger one leaves no gap at an edge).
+fn settle(
+    native: (f32, f32),
+    viewport: (i32, i32),
+    zoom: f32,
+    focus: (f64, f64),
+    at: (f64, f64),
+) -> (layout::PageBox, (f64, f64)) {
+    let page = photo_box(native, viewport, zoom);
+    // (on whole pixels: the nearest, so the point is within half a pixel of where it was)
+    let scroll = |x: i32, w: i32, f: f64, at: f64, view: i32| {
+        (f64::from(x) + f * f64::from(w) - at).round().clamp(0.0, f64::from((w - view).max(0)))
+    };
+    (page, (scroll(page.x, page.w, focus.0, at.0, viewport.0), scroll(page.y, page.h, focus.1, at.1, viewport.1)))
 }
 
 /// The regular pane's focal point before the photo gets its own floating window.
@@ -179,10 +304,16 @@ fn detail_size(r: Region, zoom: f32) -> (u32, u32) {
 }
 
 pub(super) struct PhotoPaint {
-    bounds: layout::PageBox,
+    /// Where the whole photo goes: left, top, width, height (device pixels in the pane).
+    rect: [f32; 4],
+    /// At rest: on whole pixels. Moving: where it is to a fraction of a pixel.
+    snap: bool,
     image: Arc<RenderImage>,
+    /// The whole photo's texture to draw from (or to fill further), and its size in pixels.
+    whole: Option<(Arc<RenderImage>, (u32, u32))>,
     detail: Option<([f32; 4], Arc<RenderImage>)>,
     turns: u8,
+    painted: Rc<std::cell::Cell<Painted>>,
 }
 
 impl PhotoPaint {
@@ -192,19 +323,34 @@ impl PhotoPaint {
         matte: Hsla,
         window: &mut Window,
     ) {
-        let p = self.bounds;
-        let bounds = rect(p.x as f32, p.y as f32, p.w as f32, p.h as f32);
-        let _ = window.paint_image_rotated(bounds, Corners::default(), self.image, self.turns);
+        let [x, y, w, h] = self.rect;
+        let bounds = rect(x, y, w, h);
+        if let Some((image, size)) = self.whole {
+            let began = Instant::now();
+            let painted = match window.paint_photo(bounds, image, self.turns, self.snap) {
+                Ok(Some(s)) if (s.width.0, s.height.0) == (size.0 as i32, size.1 as i32) => Painted::Shown,
+                Ok(Some(_)) => Painted::Lost,
+                Ok(None) => Painted::Coming,
+                Err(_) => Painted::Failed,
+            };
+            if painted != Painted::Shown || began.elapsed() > Duration::from_micros(300) {
+                trace::zoom(|| format!("whole photo to the GPU: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0));
+            }
+            self.painted.set(painted);
+            if painted == Painted::Shown {
+                return;
+            }
+        }
+        let _ = window.paint_photo(bounds, self.image, self.turns, self.snap);
         if let Some((r, pixels)) = self.detail {
-            let x = (r[0] * p.w as f32).round();
-            let y = (r[1] * p.h as f32).round();
-            let w = (r[2] * p.w as f32).round() - x;
-            let h = (r[3] * p.h as f32).round() - y;
-            if w > 0.0 && h > 0.0 {
-                let part = rect(p.x as f32 + x, p.y as f32 + y, w, h);
+            let edge = |v: f32| if self.snap { v.round() } else { v };
+            let (px, py) = (edge(r[0] * w), edge(r[1] * h));
+            let (pw, ph) = (edge(r[2] * w) - px, edge(r[3] * h) - py);
+            if pw > 0.0 && ph > 0.0 {
+                let part = rect(x + px, y + py, pw, ph);
                 // Composite transparent pixels exactly once on the same opaque theme surface.
                 window.paint_quad(gpui::fill(part, matte));
-                let _ = window.paint_image_rotated(part, Corners::default(), pixels, self.turns);
+                let _ = window.paint_photo(part, pixels, self.turns, self.snap);
             }
         }
     }
@@ -245,12 +391,12 @@ impl Reader {
         })
     }
 
-    pub(super) fn prepare_photo(&mut self) {
+    pub(super) fn prepare_photo(&mut self, window: &mut Window) {
         let Some(native) = self.photo_native_size() else {
             return;
         };
-        let (w, h) = self.view_dev();
-        let viewport = ((w.round() as i32).max(1), (h.round() as i32).max(1));
+        self.photo_painted(window);
+        let viewport = self.photo_viewport();
         let fit = fit_zoom(native, viewport);
         let tight = self.clean && self.paper_window.is_some() && !self.background;
         let manual = self.t.photo.as_ref().and_then(|p| p.view.clean_zoom);
@@ -275,16 +421,7 @@ impl Reader {
             p.view.clean_zoom = None;
         }
         self.t.zoom = zoom;
-        let page = photo_box(native, viewport, zoom);
-        let key = LayoutKey {
-            doc: self.t.doc_id,
-            zoom: zoom.to_bits(),
-            scale: self.scale.to_bits(),
-            view_w: viewport.0,
-            rot: self.t.rot,
-            tight,
-        };
-        let total = (page.w.max(viewport.0), page.h.max(viewport.1));
+        let (key, page, total) = self.photo_layout(native, viewport, zoom, tight);
         if self
             .t
             .layout
@@ -311,7 +448,7 @@ impl Reader {
             );
         }
         self.t.anchor = None;
-        if self.zoom_glide.is_some() {
+        if self.zoom_glide.is_some() && !self.background {
             return;
         }
         let p = self.t.photo.as_mut().unwrap();
@@ -319,15 +456,20 @@ impl Reader {
         let preview = im.size(0);
         let preview_zoom = (preview.width.0 as f32 / p.size.0 as f32)
             .min(preview.height.0 as f32 / p.size.1 as f32);
-        let refine = preview_zoom < 0.999 && zoom > preview_zoom * 1.02;
+        // Sharp parts are read from the file only for a photo the GPU cannot take whole: any
+        // other is sharp from its texture (or will be in a moment), and one no larger than
+        // the window came whole as its preview.
+        let parts = p.whole.is_none() && !p.view.whole_coming && preview_zoom < 0.999;
+        let refine = zoom > preview_zoom * 1.02;
         let minify = zoom < preview_zoom * 0.8;
-        let detail = if (refine || minify) && self.clean_anim.is_none() {
+        let detail = if parts && (refine || minify) && self.clean_anim.is_none() {
             native_region(p.size, self.t.rot, page, self.t.scroll, viewport)
         } else {
             None
         };
         let output = detail.map(|r| detail_size(r, zoom));
         if detail != p.detail_wanted || output != p.view.detail_size {
+            trace::zoom(|| format!("part asked {detail:?} {output:?}"));
             p.detail_wanted = detail;
             p.view.detail_size = output;
             if detail.is_none() {
@@ -344,12 +486,105 @@ impl Reader {
         }
     }
 
+    /// The photo's layout at a zoom: its key, the photo's box, and the size of all there is to
+    /// scroll over (the box, or the pane where that is larger).
+    fn photo_layout(&self, native: (f32, f32), viewport: (i32, i32), zoom: f32, tight: bool) -> (LayoutKey, layout::PageBox, (i32, i32)) {
+        let page = photo_box(native, viewport, zoom);
+        let key = LayoutKey {
+            doc: self.t.doc_id,
+            zoom: zoom.to_bits(),
+            scale: self.scale.to_bits(),
+            view_w: viewport.0,
+            rot: self.t.rot,
+            tight,
+        };
+        (key, page, (page.w.max(viewport.0), page.h.max(viewport.1)))
+    }
+
+    /// Takes note of what the last frame's painting did with the whole photo's texture, and
+    /// keeps frames coming while the texture is being filled.
+    fn photo_painted(&mut self, window: &mut Window) {
+        if self.background {
+            return;
+        }
+        let painted = self.painted.take();
+        let Some(p) = self.t.photo.as_mut() else { return };
+        match (painted, p.whole.as_mut()) {
+            (Painted::Shown, Some(whole)) if !whole.ready => {
+                trace::zoom(|| "whole photo shown".into());
+                // (its pixels are the texture's now: only a stand-in for them is kept)
+                whole.ready = true;
+                whole.image = Arc::new(whole.image.stand_in());
+                p.detail_wanted = None;
+                p.view.detail_size = None;
+                self.to_drop.extend(p.detail.take().map(|(_, image)| image));
+            }
+            (Painted::Lost | Painted::Failed, Some(_)) => {
+                trace::zoom(|| format!("whole photo {}", if painted == Painted::Lost { "lost" } else { "failed" }));
+                self.to_drop.extend(p.whole.take().map(|whole| whole.image));
+                if painted == Painted::Lost {
+                    self.want_whole();
+                }
+            }
+            _ => {}
+        }
+        if self.t.photo.as_ref().is_some_and(|p| p.whole.as_ref().is_some_and(|w| !w.ready)) && !self.photo_busy() {
+            window.request_animation_frame();
+        }
+    }
+
+    /// Something is moving the photo (its texture is not filled further meanwhile).
+    fn photo_busy(&self) -> bool {
+        self.zoom_glide.is_some() || self.drag.is_some() || self.t.target.is_some()
+    }
+
+    /// Asks for the whole photo of the tab in front, if it has none (and is larger than its preview).
+    pub(super) fn want_whole(&mut self) {
+        if self.background || self.t.opening.is_some() {
+            return;
+        }
+        if let (Some(p), Some(worker)) = (self.t.photo.as_mut(), &self.photo_worker)
+            && let Some(preview) = p.image.as_ref().map(|im| im.size(0))
+            && p.whole.is_none()
+            && !p.view.whole_coming
+            && (preview.width.0 as u32, preview.height.0 as u32) != p.size
+        {
+            p.view.whole_coming = true;
+            worker.whole(self.t.doc_id);
+        }
+    }
+
+    /// Gives the GPU's copy of the whole photo back (its tab is no longer the one in front).
+    pub(super) fn release_whole(&mut self) {
+        if let Some(p) = self.t.photo.as_mut() {
+            p.view.whole_coming = false;
+            self.to_drop.extend(p.whole.take().map(|whole| whole.image));
+        }
+    }
+
     pub(super) fn photo_paint(&self) -> Option<PhotoPaint> {
         let p = self.t.photo.as_ref()?;
-        let mut bounds = *self.t.layout.as_ref()?.1.pages.first()?;
-        bounds.x -= self.t.scroll.0.floor() as i32;
-        bounds.y -= self.t.scroll.1.floor() as i32;
-        let detail = p.detail.as_ref().map(|(r, pixels)| {
+        let page = *self.t.layout.as_ref()?.1.pages.first()?;
+        let glide = self.zoom_glide.as_ref().filter(|_| !self.background).zip(self.photo_native_size());
+        let (rect, snap) = match glide {
+            Some((g, native)) => (paint_rect(native, g.viewport, g.now), false),
+            None => (
+                [
+                    (page.x - self.t.scroll.0.floor() as i32) as f32,
+                    (page.y - self.t.scroll.1.floor() as i32) as f32,
+                    page.w as f32,
+                    page.h as f32,
+                ],
+                true,
+            ),
+        };
+        // (a texture still being filled waits while the photo moves: that frame is for moving)
+        let whole = p
+            .whole
+            .as_ref()
+            .filter(|w| !self.background && (w.ready || !self.photo_busy()))
+            .map(|w| (w.image.clone(), p.size));
+        let detail = p.detail.as_ref().and_then(|(r, pixels)| {
             let (w, h) = (p.size.0 as f32, p.size.1 as f32);
             let source = [
                 r.x as f32 / w,
@@ -357,80 +592,191 @@ impl Reader {
                 (r.x + r.width) as f32 / w,
                 (r.y + r.height) as f32 / h,
             ];
-            (rot_rect(self.t.rot, source), pixels.clone())
+            let part = rot_rect(self.t.rot, source);
+            // While the zoom moves, a sharp part that no longer fills the view would show its
+            // edge against the softer preview: then the preview alone, until the new part.
+            let fills = glide.is_none_or(|(g, native)| {
+                let edge = |from: f64, size: f64, native: f32| {
+                    let n = f64::from(native);
+                    ((from.max(0.) / n) as f32, ((from + size).min(n) / n) as f32)
+                };
+                let ((x0, x1), (y0, y1)) = (edge(g.now[0], g.now[2], native.0), edge(g.now[1], g.now[3], native.1));
+                let slack = 0.5 / w.max(h);
+                part[0] <= x0 + slack && part[1] <= y0 + slack && part[2] >= x1 - slack && part[3] >= y1 - slack
+            });
+            fills.then(|| (part, pixels.clone()))
         });
         Some(PhotoPaint {
-            bounds,
+            rect,
+            snap,
             image: p.image.as_ref()?.clone(),
+            whole,
             detail,
             turns: self.t.rot,
+            painted: self.painted.clone(),
         })
     }
 
     /// Where the zoom is going: the end of a glide, or the zoom now.
     pub(super) fn zoom_goal(&self) -> f32 {
-        self.zoom_glide.as_ref().map_or(self.t.zoom, |g| g.to)
+        if let Some(g) = self.zoom_glide.as_ref().filter(|_| self.t.photo.is_some()) {
+            return g.goal;
+        }
+        self.page_glide.as_ref().filter(|g| g.doc == self.t.doc_id).map_or(self.t.zoom, |g| g.to)
     }
 
     /// Whether a photo's zoom glides here (not while a clean window grows with it).
     fn glides(&self) -> bool {
-        self.t.photo.is_some() && !(self.clean && !self.clean_zone) && self.t.layout.is_some()
+        self.t.photo.is_some()
+            && !(self.clean && !self.clean_zone)
+            && self.clean_anim.is_none()
+            && !self.background
+            && self.t.layout.is_some()
     }
 
-    fn start_glide(&mut self, to: f32, at: Option<(f64, f64)>, fit: bool, cx: &mut Context<Self>) {
-        let from = self.t.zoom;
-        if (to / from.max(0.0001) - 1.0).abs() < 0.002 {
-            self.zoom_glide = None;
-            if fit {
-                self.photo_fit_now(cx);
-            }
-            return;
+    fn photo_viewport(&self) -> (i32, i32) {
+        let (w, h) = self.view_dev();
+        ((w.round() as i32).max(1), (h.round() as i32).max(1))
+    }
+
+    /// The part of the photo in view now (see `ZoomGlide`).
+    fn photo_view_now(&self) -> Option<[f64; 4]> {
+        if let Some(g) = &self.zoom_glide {
+            return Some(g.now);
         }
-        self.zoom_glide = Some(ZoomGlide { from, to, at, start: Instant::now(), fit });
+        let page = *self.t.layout.as_ref()?.1.pages.first()?;
+        Some(view_rect(self.photo_native_size()?, self.photo_viewport(), page, self.t.scroll))
+    }
+
+    /// Starts (or turns) a glide from the part in view now to where the photo rests with this
+    /// box and scroll. A glide already running goes on from where it is, at once: several
+    /// steps in a row are one movement, not a queue.
+    fn glide_to(
+        &mut self,
+        page: layout::PageBox,
+        scroll: (f64, f64),
+        goal: f32,
+        fit: bool,
+        about: ((f64, f64), (f64, f64)),
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(native), Some(from)) = (self.photo_native_size(), self.photo_view_now()) else { return };
+        let viewport = self.photo_viewport();
+        let to = view_rect(native, viewport, page, scroll);
+        let px = f64::from(viewport.0) / to[2].min(from[2]);
+        let still = (0..4).all(|i| ((from[i] - to[i]) * px).abs() < 0.01);
+        trace::zoom(|| format!("glide to {goal:.5} from {:.5}{}", f64::from(viewport.0) / from[2], if still { " (there)" } else { "" }));
+        self.t.target = None;
+        self.zoom_glide = Some(ZoomGlide { from, to, now: from, goal, scroll, fit, clock: GlideClock::new(), viewport, about, direct: None });
+        if still {
+            self.finish_glide();
+        }
         cx.notify();
     }
 
-    /// Moves a gliding zoom on by this frame (eased out, even in proportion).
-    pub(super) fn step_zoom_glide(&mut self, window: &mut Window) {
-        let Some(g) = &self.zoom_glide else { return };
-        let (from, to, at, fit) = (g.from, g.to, g.at, g.fit);
-        let e = (g.start.elapsed().as_secs_f32() / GLIDE).min(1.0);
-        let k = 1.0 - (1.0 - e).powi(3);
-        let z = from * (to / from).powf(k);
-        if e >= 1.0 {
-            self.zoom_glide = None;
-        } else {
-            window.request_animation_frame();
+    /// Ends a glide at once, where it was going (something else moves the photo now).
+    pub(super) fn finish_glide(&mut self) {
+        let Some(g) = self.zoom_glide.take() else { return };
+        // (a touchpad's zooming has set its zoom and place already)
+        if g.direct.is_some() {
+            return;
         }
-        if e >= 1.0 && fit {
-            let p = self.t.photo.as_mut().unwrap();
+        let Some(p) = self.t.photo.as_mut() else { return };
+        self.t.target = None;
+        self.t.anchor = None;
+        if g.fit {
             p.view.clean_zoom = None;
             self.t.fit = Fit::Page;
             self.t.scroll = (0., 0.);
-            self.t.target = None;
-            self.t.anchor = None;
+        } else {
+            if self.clean {
+                p.view.clean_zoom = Some(g.goal);
+            }
+            self.t.fit = Fit::Free;
+            self.t.scroll = g.scroll;
+        }
+        self.t.zoom = g.goal;
+        // (laid out as it lands, for whatever moves the photo next before a frame is drawn)
+        if let Some(native) = self.photo_native_size() {
+            let tight = self.clean && self.paper_window.is_some();
+            let (key, page, total) = self.photo_layout(native, g.viewport, g.goal, tight);
+            self.t.layout = Some((key, Rc::new(Layout { pages: vec![page], width: total.0, height: total.1 })));
+        }
+    }
+
+    /// Moves a gliding zoom on by this frame. Only the picture's place and size change: it is
+    /// drawn from what the GPU already holds.
+    pub(super) fn step_zoom_glide(&mut self, window: &mut Window) {
+        let (Some(native), viewport) = (self.photo_native_size(), self.photo_viewport()) else {
+            self.zoom_glide = None;
+            return;
+        };
+        let Some(g) = self.zoom_glide.as_mut() else { return };
+        if g.viewport != viewport {
+            // (the window changed under it: it lands, and the new size is laid out)
+            self.finish_glide();
             return;
         }
-        self.zoom_now(z, at);
-    }
-
-    /// The zoom set at once, keeping the point `at` (or the middle) where it is.
-    fn zoom_now(&mut self, zoom: f32, at: Option<(f64, f64)>) {
-        let Some((_, l)) = &self.t.layout else { return };
-        let (vw, vh) = self.view_dev();
-        let (ax, ay) = at.unwrap_or((vw / 2., vh / 2.));
-        self.t.anchor = Anchor::at(l, self.t.scroll, ax, ay);
-        if self.clean {
-            self.t.photo.as_mut().unwrap().view.clean_zoom = Some(zoom);
+        if let Some(moved) = g.direct {
+            if moved.elapsed() >= DIRECT_REST {
+                self.zoom_glide = None;
+                trace::zoom(|| "touchpad zoom at rest".into());
+            } else {
+                window.request_animation_frame();
+            }
+            return;
         }
-        self.t.fit = Fit::Free;
-        self.t.zoom = zoom.clamp(0.0001, 16.0);
-        self.t.target = None;
+        let (k, last) = g.clock.tick();
+        if last {
+            trace::zoom(|| format!("glide ends {:.5}", g.goal));
+            self.finish_glide();
+            return;
+        }
+        for i in 0..4 {
+            g.now[i] = g.from[i] + (g.to[i] - g.from[i]) * k;
+        }
+        let now = g.now;
+        trace::zoom(|| format!("glide {k:.4} zoom {:.5}", f64::from(viewport.0) / now[2]));
+        window.request_animation_frame();
+        self.follow_view(native, viewport, now);
     }
 
+    /// Sets the zoom and scroll that go with a part in view, for everything but the painting
+    /// (the size shown, the pointer's place on the photo, where a drag starts from).
+    fn follow_view(&mut self, native: (f32, f32), viewport: (i32, i32), r: [f64; 4]) {
+        let zoom = ((f64::from(viewport.0) / r[2]) as f32).clamp(0.0001, 16.0);
+        let page = photo_box(native, viewport, zoom);
+        let scroll = |left: f64, x: i32, w: i32, native: f32, view: i32| {
+            (left * f64::from(w) / f64::from(native) + f64::from(x)).clamp(0.0, f64::from((w - view).max(0)))
+        };
+        self.t.scroll = (scroll(r[0], page.x, page.w, native.0, viewport.0), scroll(r[1], page.y, page.h, native.1, viewport.1));
+        self.t.zoom = zoom;
+        self.t.fit = Fit::Free;
+        self.t.target = None;
+        self.t.anchor = None;
+        if self.clean && let Some(p) = self.t.photo.as_mut() {
+            p.view.clean_zoom = Some(zoom);
+        }
+    }
+
+    /// A step of zoom (keys, buttons, a double click, a notch of a mouse's wheel): the photo
+    /// glides there, the point `at` (or the middle) staying where it is.
     pub(super) fn photo_zoom(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
-        if self.glides() {
-            self.start_glide(zoom.clamp(0.0001, 16.0), at, false, cx);
+        let zoom = zoom.clamp(0.0001, 16.0);
+        if self.glides() && let (Some(native), Some(now)) = (self.photo_native_size(), self.photo_view_now()) {
+            let viewport = self.photo_viewport();
+            let (vw, vh) = (f64::from(viewport.0), f64::from(viewport.1));
+            let at = at.unwrap_or((vw / 2., vh / 2.));
+            let kept = self.zoom_glide.as_ref().filter(|g| g.direct.is_none() && !g.fit).map(|g| g.about);
+            let focus = match kept {
+                Some((was, focus)) if (was.0 - at.0).abs() < 1.0 && (was.1 - at.1).abs() < 1.0 => focus,
+                _ => (
+                    (now[0] + at.0 / vw * now[2]) / f64::from(native.0),
+                    (now[1] + at.1 / vh * now[3]) / f64::from(native.1),
+                ),
+            };
+            let (page, scroll) = settle(native, viewport, zoom, focus, at);
+            self.glide_to(page, scroll, zoom, false, (at, focus), cx);
             return;
         }
         self.zoom_glide = None;
@@ -438,7 +784,6 @@ impl Reader {
         let (vw, vh) = self.view_dev();
         let (ax, ay) = at.unwrap_or((vw / 2., vh / 2.));
         self.t.anchor = Anchor::at(l, self.t.scroll, ax, ay);
-        let zoom = zoom.clamp(0.0001, 16.0);
         // clean view, as for a PDF: the window grows and shrinks with the photo while it fits on
         // the screen; past that the window stays at its largest and the photo zooms inside it
         if self.clean && !self.clean_zone {
@@ -462,6 +807,41 @@ impl Reader {
         cx.notify();
     }
 
+    /// A touchpad's zooming (or a wheel that turns freely): the photo follows at once by
+    /// `factor`, the point `at` staying under the pointer. No glide and no smoothing; the photo
+    /// sits where the fingers put it to a fraction of a pixel until they have rested.
+    pub(super) fn photo_zoom_by(&mut self, factor: f32, at: (f64, f64), cx: &mut Context<Self>) {
+        let (true, Some(native), Some(now)) = (self.glides(), self.photo_native_size(), self.photo_view_now()) else {
+            self.photo_zoom(self.t.zoom * factor, Some(at), cx);
+            return;
+        };
+        let viewport = self.photo_viewport();
+        let (vw, vh) = (f64::from(viewport.0), f64::from(viewport.1));
+        let zoom = ((vw / now[2]) as f32 * factor).clamp(0.0001, 16.0);
+        let (w, h) = (vw / f64::from(zoom), vh / f64::from(zoom));
+        // (held in the pane as at rest: in its middle where smaller, no gap at an edge where larger)
+        let hold = |from: f64, was: f64, at: f64, size: f64, native: f32| {
+            let native = f64::from(native);
+            if native <= size { (native - size) / 2. } else { (from + at * was - at * size).clamp(0., native - size) }
+        };
+        let r = [hold(now[0], now[2], at.0 / vw, w, native.0), hold(now[1], now[3], at.1 / vh, h, native.1), w, h];
+        trace::zoom(|| format!("touchpad zoom {zoom:.5}"));
+        self.zoom_glide = Some(ZoomGlide {
+            from: r,
+            to: r,
+            now: r,
+            goal: zoom,
+            scroll: (0., 0.),
+            fit: false,
+            clock: GlideClock::new(),
+            viewport,
+            about: (at, (0., 0.)),
+            direct: Some(Instant::now()),
+        });
+        self.follow_view(native, viewport, r);
+        cx.notify();
+    }
+
     /// Whether the whole photo is in view (nothing to move it by).
     pub(super) fn photo_fits_view(&self) -> bool {
         let Some((_, l)) = &self.t.layout else { return true };
@@ -472,9 +852,9 @@ impl Reader {
 
     pub(super) fn photo_fit(&mut self, cx: &mut Context<Self>) {
         if self.glides() && let Some(native) = self.photo_native_size() {
-            let (w, h) = self.view_dev();
-            let fit = fit_zoom(native, ((w.round() as i32).max(1), (h.round() as i32).max(1)));
-            self.start_glide(fit, None, true, cx);
+            let viewport = self.photo_viewport();
+            let fit = fit_zoom(native, viewport);
+            self.glide_to(photo_box(native, viewport, fit), (0., 0.), fit, true, ((0., 0.), (0., 0.)), cx);
             return;
         }
         self.photo_fit_now(cx);
@@ -494,13 +874,14 @@ impl Reader {
     }
 
     pub(super) fn photo_rotate(&mut self, by: i8, cx: &mut Context<Self>) {
+        // (a glide lands first: the turn is about the middle of where it was going)
+        let view = self.zoom_glide.as_ref().map(|g| g.to).or_else(|| self.photo_view_now());
+        self.finish_glide();
         let (vw, vh) = self.view_dev();
-        if let Some((_, layout)) = &self.t.layout
-            && let Some(mut a) = Anchor::at(layout, self.t.scroll, vw / 2., vh / 2.)
-        {
-            let pos = rot_point(by.rem_euclid(4) as u8, (a.fx as f32, a.fy as f32));
-            (a.fx, a.fy) = (f64::from(pos.0), f64::from(pos.1));
-            self.t.anchor = Some(a);
+        if let (Some(r), Some(native)) = (view, self.photo_native_size()) {
+            let middle = (((r[0] + r[2] / 2.) / f64::from(native.0)) as f32, ((r[1] + r[3] / 2.) / f64::from(native.1)) as f32);
+            let pos = rot_point(by.rem_euclid(4) as u8, middle);
+            self.t.anchor = Some(Anchor { page: 0, fx: f64::from(pos.0), fy: f64::from(pos.1), view_x: vw / 2., view_y: vh / 2. });
         }
         self.t.rot = (self.t.rot as i8 + by).rem_euclid(4) as u8;
         self.clean_shape = None;
@@ -835,6 +1216,48 @@ mod tests {
         let new = make(1.0);
         let now = Anchor::at(&new, a.scroll_in(&new), ray.0, ray.1).unwrap();
         assert!((now.fx - a.fx).abs() < 1e-12 && (now.fy - a.fy).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_glide_moves_the_part_in_view_evenly_and_keeps_the_point_zoomed_about() {
+        let (native, vp) = ((5400., 3600.), (1600, 1066));
+        // from half size, scrolled into the photo, to actual size about a point off the middle
+        let start = photo_box(native, vp, 0.5);
+        let from = view_rect(native, vp, start, (400., 300.));
+        let at = (500., 355.);
+        let focus = ((from[0] + at.0 / 1600. * from[2]) / 5400., (from[1] + at.1 / 1066. * from[3]) / 3600.);
+        let (page, scroll) = settle(native, vp, 1.0, focus, at);
+        let to = view_rect(native, vp, page, scroll);
+        for step in 0..=10 {
+            let k = f64::from(step) / 10.;
+            let now: [f64; 4] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * k);
+            // the photo's point under the pointer has not moved (the rest is on whole pixels:
+            // within half of one)
+            let r = paint_rect(native, vp, now);
+            let x = f64::from(r[0]) + focus.0 * f64::from(r[2]);
+            let y = f64::from(r[1]) + focus.1 * f64::from(r[3]);
+            assert!((x - at.0).abs() <= 0.51 && (y - at.1).abs() <= 0.51, "step {step}: {x} {y}");
+            // what is in view shrinks evenly: so 1 / zoom does, not the zoom
+            let zoom = 1600. / now[2];
+            assert!((1. / zoom - (2. + (1. - 2.) * k)).abs() < 1e-3, "step {step}: zoom {zoom}");
+        }
+        // it lands exactly where the photo rests: its box, on whole pixels
+        let r = paint_rect(native, vp, to);
+        assert_eq!(r.map(f32::round), [(page.x as f64 - scroll.0) as f32, (page.y as f64 - scroll.1) as f32, 5400., 3600.]);
+        assert!((0..4).all(|i| (r[i] - r[i].round()).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_photo_smaller_than_the_pane_rests_in_its_middle_whatever_the_point() {
+        let (native, vp) = ((800., 600.), (1600, 1066));
+        let (page, scroll) = settle(native, vp, 1.5, (0.1, 0.9), (1500., 40.));
+        assert_eq!((page.x, page.y, page.w, page.h), (200, 83, 1200, 900));
+        assert_eq!(scroll, (0., 0.));
+        let r = paint_rect(native, vp, view_rect(native, vp, page, scroll));
+        assert_eq!(r.map(f32::round), [200., 83., 1200., 900.]);
+        // larger than the pane: no gap at an edge, however far out the point
+        let (page, scroll) = settle(native, vp, 4.0, (0.0, 1.0), (1500., 40.));
+        assert_eq!(scroll, (0., f64::from(page.h - 1066)));
     }
 
     #[test]

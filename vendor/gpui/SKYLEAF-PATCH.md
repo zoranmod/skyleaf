@@ -54,4 +54,19 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   Window placement, DPI and resize notifications remain available throughout.
 - The Windows image shader uses the sprite's existing padding word to rotate texture
   coordinates by quarter turns. Rotated photos and native-resolution crops reuse their atlas allocation.
-  Magnified photo sprites use a cubic B-spline filter with samples confined to their atlas tile.
+- `Window::paint_photo` (in place of `paint_image_rotated`) draws a photo sprite with a filter
+  of its own in `shaders.hlsl`. Smaller than its pixels, every screen pixel takes the average of
+  the texels it covers, their shares weighed exactly (nine samples from the copy of the texture
+  with two to four texels per screen pixel): no shimmer or moire at any size or while zooming,
+  and at its own size the photo's pixels come through untouched. Larger, it goes from plain
+  interpolation to the cubic B-spline by twice the size (samples confined to the atlas tile).
+  With `snap` off the sprite is not rounded to whole device pixels, so a zoom in motion moves
+  by fractions of a pixel.
+- `RenderImage::photo()` marks a whole photo. `directx_atlas.rs` gives it a texture of exactly
+  its size with a full mip chain (`GenerateMips`, where the format allows) and fills it in
+  bands of rows, about 1.5 ms worth with each `paint_photo` call, which returns `None` until
+  the last band is in: no frame carries the whole upload. `RenderImage::stand_in()` keeps the
+  texture's key without the pixels, so the CPU copy can be freed once the GPU has it; after a
+  lost device `paint_photo` reports the stand-in's 1 x 1 size and the app reads the photo again.
+- `events.rs`: a wheel message that carries Ctrl itself (MK_CONTROL, as Windows sends for a
+  touchpad's pinch, whether or not a Ctrl key is down) counts as Ctrl + wheel.

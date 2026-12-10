@@ -12,6 +12,9 @@ pub(super) struct PhotoTab {
     pub(super) index: usize,
     pub(super) view: photos::PhotoView,
     pub(super) error: Option<String>,
+    /// Every pixel of the photo, in the GPU's hands: drawn sharp at any zoom from there.
+    pub(super) whole: Option<photos::Whole>,
+    /// A sharp part read from the file (only for a photo too large to have `whole`).
     pub(super) detail: Option<(Region, Arc<RenderImage>)>,
     pub(super) detail_wanted: Option<Region>,
     pub(super) thumbs: HashMap<PathBuf, Arc<RenderImage>>,
@@ -29,6 +32,7 @@ impl PhotoTab {
             image: None,
             view: Default::default(),
             error: None,
+            whole: None,
             detail: None,
             detail_wanted: None,
             thumbs: HashMap::new(),
@@ -38,6 +42,7 @@ impl PhotoTab {
 
     fn retire(&mut self, drop: &mut Vec<Arc<RenderImage>>) {
         drop.extend(self.image.take());
+        drop.extend(self.whole.take().map(|whole| whole.image));
         drop.extend(self.detail.take().map(|(_, image)| image));
         self.detail_wanted = None;
         self.thumb_pending.clear();
@@ -70,6 +75,9 @@ impl Reader {
     }
 
     pub(super) fn drop_photo(&mut self) {
+        if !self.background {
+            self.zoom_glide = None;
+        }
         if let Some(mut p) = self.t.photo.take() {
             if let Some(worker) = &self.photo_worker {
                 worker.close(self.t.doc_id);
@@ -146,6 +154,8 @@ impl Reader {
     fn photo_message(&mut self, msg: Msg) {
         let id = match &msg {
             Msg::Opened { id, .. }
+            | Msg::Whole { id, .. }
+            | Msg::NoWhole { id, .. }
             | Msg::Failed { id, .. }
             | Msg::Folder { id, .. }
             | Msg::Detail { id, .. }
@@ -155,8 +165,10 @@ impl Reader {
         let Some(i) = self.tab_of(id, true) else { return };
         self.with_tab(i, |r| {
             match msg {
-                Msg::Opened { path, size, image, stamp, .. } => r.set_photo(id, path, size, Some(image), None, stamp),
-                Msg::Failed { path, message, stamp, .. } => r.set_photo(id, path, (0, 0), None, Some(message), stamp),
+                Msg::Opened { path, size, image, stamp, whole, .. } => r.set_photo(id, path, size, Some(image), None, stamp, whole),
+                Msg::Failed { path, message, stamp, .. } => r.set_photo(id, path, (0, 0), None, Some(message), stamp, false),
+                Msg::Whole { path, image, .. } => r.take_whole(path, Some(image)),
+                Msg::NoWhole { path, .. } => r.take_whole(path, None),
                 Msg::Folder { path, paths, index, .. } => {
                     if let Some(p) = r.t.photo.as_mut().filter(|p| p.path == path) {
                         p.folder = paths;
@@ -169,6 +181,7 @@ impl Reader {
                     if let Some(p) = r.t.photo.as_mut().filter(|p| {
                         p.path == path && p.detail_wanted == Some(region) && p.view.accepts_detail(region, &image)
                     }) {
+                        trace::zoom(|| format!("part in {region:?}"));
                         if let Some((_, old)) = p.detail.replace((region, image)) {
                             r.to_drop.push(old);
                         }
@@ -193,6 +206,20 @@ impl Reader {
         });
     }
 
+    /// The whole photo has come for the GPU (or will not come).
+    fn take_whole(&mut self, path: PathBuf, image: Option<Arc<RenderImage>>) {
+        let Some(p) = self.t.photo.as_mut().filter(|p| p.path == path && p.image.is_some()) else { return };
+        p.view.whole_coming = false;
+        // (only the tab in front keeps one; a file changed since its preview was read has none)
+        let image = image.filter(|im| !self.background && (im.size(0).width.0 as u32, im.size(0).height.0 as u32) == p.size);
+        trace::zoom(|| format!("whole photo {}", if image.is_some() { "came" } else { "not kept" }));
+        if let Some(image) = image
+            && let Some(old) = p.whole.replace(photos::Whole::new(image))
+        {
+            self.to_drop.push(old.image);
+        }
+    }
+
     fn set_photo(
         &mut self,
         id: u64,
@@ -201,6 +228,7 @@ impl Reader {
         image: Option<Arc<RenderImage>>,
         error: Option<String>,
         stamp: Option<crate::forms::FileStamp>,
+        whole: bool,
     ) {
         if self.t.opening.as_ref() != Some(&path) {
             return;
@@ -218,6 +246,8 @@ impl Reader {
         p.image = image;
         p.error = error;
         p.view = Default::default();
+        // (the whole photo is only kept for the tab in front: see `rest_photo`)
+        p.view.whole_coming = whole && !self.background;
         self.t.doc_id = id;
         self.t.opening = None;
         self.t.rot = self.positions.rot(&p.path);
@@ -225,7 +255,10 @@ impl Reader {
             self.positions.set(&p.path, 0, 0., self.t.rot);
         }
         self.t.first_page_shown = false;
-        self.zoom_glide = None;
+        if !self.background {
+            self.zoom_glide = None;
+            self.painted.take();
+        }
         self.t.fit = Fit::Page;
         self.t.anchor = None;
         self.t.layout = None;

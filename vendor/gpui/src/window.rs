@@ -3168,23 +3168,29 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
-        self.paint_image_with_turns(bounds, corner_radii, data, frame_index, grayscale, 0)
+        self.paint_image_with_turns(bounds, corner_radii, data, frame_index, grayscale, 0, true)?;
+        Ok(())
     }
 
-    /// Paint an existing image turned clockwise in quarter turns. Bounds describe the
-    /// rotated rectangle. The Windows renderer keeps the original atlas allocation.
+    /// Skyleaf patch: paints a photo, turned clockwise in quarter turns (the bounds are those of
+    /// the turned picture; its texture is not made again). Drawn smaller than it is, every
+    /// screen pixel takes the average of the photo's pixels under it (from the smaller copies
+    /// of a `RenderImage::photo`), so nothing shimmers; drawn larger, it is smoothed. With
+    /// `snap` the edges are rounded to whole device pixels (at rest); without, the picture sits
+    /// where it is told to a fraction of a pixel (while it moves).
+    ///
+    /// Returns the size of the picture's pixels in the window's texture, or `None` while a
+    /// `RenderImage::photo` is still on its way there (a part goes with each call: nothing is
+    /// painted until the last).
     #[cfg(target_os = "windows")]
-    pub fn paint_image_rotated(
+    pub fn paint_photo(
         &mut self,
         bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
         data: Arc<RenderImage>,
         quarter_turns: u8,
-    ) -> Result<()> {
-        let pixels = data.size(0);
-        let width = if quarter_turns & 1 == 0 { pixels.width.0 } else { pixels.height.0 };
-        let enlarged = (bounds.size.width.0 * self.scale_factor()).round() > width as f32;
-        self.paint_image_with_turns(bounds, corner_radii, data, 0, false, (quarter_turns & 3) | ((enlarged as u8) << 2))
+        snap: bool,
+    ) -> Result<Option<Size<DevicePixels>>> {
+        self.paint_image_with_turns(bounds, Corners::default(), data, 0, false, (quarter_turns & 3) | 4, snap)
     }
 
     fn paint_image_with_turns(
@@ -3195,7 +3201,8 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
         quarter_turns: u8,
-    ) -> Result<()> {
+        snap: bool,
+    ) -> Result<Option<Size<DevicePixels>>> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -3203,9 +3210,10 @@ impl Window {
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
+            photo: data.photo,
         };
 
-        let tile = self
+        let Some(tile) = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
                 Ok(Some((
@@ -3216,10 +3224,14 @@ impl Window {
                     ),
                 )))
             })?
-            .expect("Callback above only returns Some");
+        else {
+            // (Skyleaf patch: a photo still on its way to the GPU)
+            return Ok(None);
+        };
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
+        let pixels = tile.bounds.size;
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
@@ -3228,7 +3240,7 @@ impl Window {
             // Skyleaf patch: whole device pixels by rounding both edges, so pictures laid side by
             // side (page tiles) meet exactly and a tile is drawn at its own size (floor + ceil
             // could stretch one by a pixel, or leave a pixel of gap between two)
-            bounds: {
+            bounds: if snap {
                 let x0 = bounds.origin.x.0.round();
                 let y0 = bounds.origin.y.0.round();
                 let x1 = (bounds.origin.x.0 + bounds.size.width.0).round();
@@ -3237,13 +3249,15 @@ impl Window {
                     point(ScaledPixels(x0), ScaledPixels(y0)),
                     size(ScaledPixels((x1 - x0).max(1.0)), ScaledPixels((y1 - y0).max(1.0))),
                 )
+            } else {
+                bounds
             },
             content_mask,
             corner_radii,
             tile,
             opacity,
         });
-        Ok(())
+        Ok(Some(pixels))
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.
@@ -3272,6 +3286,7 @@ impl Window {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
+                photo: data.photo,
             };
 
             self.sprite_atlas.remove(&params.clone().into());

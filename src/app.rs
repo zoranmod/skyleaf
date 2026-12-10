@@ -199,6 +199,18 @@ const LINE: f32 = 33.0;
 /// Wheel notches closer together than this make one run (it speeds up while it lasts).
 const WHEEL_RUN: Duration = Duration::from_millis(220);
 
+/// How much one notch of the wheel zooms a photo, as a power of two (about a fifth larger).
+const WHEEL_ZOOM: f32 = 0.2475;
+
+/// The lines Windows scrolls for one notch of the wheel (a wheel event's lines are the notches
+/// turned times this).
+fn wheel_lines() -> f32 {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut lines = 0u32;
+    let _ = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    if lines == 0 { 3.0 } else { lines as f32 }
+}
+
 /// How much one wheel notch scrolls, `n` notches into a run: as usual for the first three, then
 /// a little more with each, up to six times as much.
 fn wheel_boost(n: u32) -> f32 {
@@ -272,6 +284,57 @@ fn unrot_point(q: u8, (u, v): (f32, f32)) -> (f32, f32) {
 fn rot_rect(q: u8, r: [f32; 4]) -> [f32; 4] {
     let (a, b) = (rot_point(q, (r[0], r[1])), rot_point(q, (r[2], r[3])));
     [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+}
+
+/// A PDF's zoom gliding to a new size: `GLIDE` long whatever the step, moving evenly in what is
+/// in view (so in 1 / zoom), the anchored point keeping its place. The pages are drawn from
+/// the tiles there are, scaled; the tiles of where it lands are asked for when it starts.
+struct PageGlide {
+    doc: u64,
+    from: f32,
+    to: f32,
+    anchor: Anchor,
+    /// How it ends: free at `to`, or in a fit (whose zoom `to` is).
+    fit: Fit,
+    clock: photos::GlideClock,
+    view: (f32, f32),
+    /// Where it lands: the layout at `to` and the scroll there.
+    rest: Option<(Rc<Layout>, (f64, f64))>,
+}
+
+/// Sharp tiles are held back at most this long after a zoom (then they show as they come).
+const TILES_HOLD: Duration = Duration::from_millis(400);
+/// A touchpad's zooming counts as over this long after its last move (its tiles are asked for then).
+const PINCH_REST: Duration = Duration::from_millis(250);
+/// A window being sized (a fit following it) counts as at rest this long after its last change.
+const RESIZE_REST: Duration = Duration::from_millis(120);
+
+/// The tiles of a page to have ready at a scroll: column, row, the tile's rectangle in the page
+/// and whether it is on screen (the others: a quarter of a view to each side, half a view above
+/// and below).
+fn page_tiles(p: layout::PageBox, (sx, sy): (i32, i32), (vwi, vhi): (i32, i32), is_visible: bool) -> Vec<(i32, i32, (i32, i32, i32, i32), bool)> {
+    let ahead = vhi / 2;
+    let g = layout::grid(p.w, p.h);
+    let cols = |from: i32, to: i32, size: i32, n: i32| ((from / size).clamp(0, n), (to / size + 1).clamp(0, n));
+    let (tx0, tx1) = cols(sx - vwi / 4 - p.x, sx + vwi + vwi / 4 - p.x, g.tw.max(1), g.nx);
+    let (ty0, ty1) = cols(sy - ahead - p.y, sy + vhi + ahead - p.y, g.th.max(1), g.ny);
+    let mut tiles = vec![];
+    for ty in ty0..ty1 {
+        for tx in tx0..tx1 {
+            let (x, y, w, h) = g.rect(p.w, p.h, tx, ty);
+            let (ax, ay) = (p.x + x, p.y + y);
+            // only tiles across from the view (deep zoom: not the whole width)
+            if ax + w < sx - vwi / 4 || ax > sx + vwi + vwi / 4 {
+                continue;
+            }
+            let on_screen = is_visible && ax + w > sx && ax < sx + vwi && ay + h > sy && ay < sy + vhi;
+            if !on_screen && !(ay + h > sy - ahead && ay < sy + vhi + ahead) {
+                continue;
+            }
+            tiles.push((tx, ty, (x, y, w, h), on_screen));
+        }
+    }
+    tiles
 }
 
 /// The line between two panes (hit area; drawn as a hairline).
@@ -407,8 +470,9 @@ fn preview_rect(k: &TileKey, p: layout::PageBox) -> [i32; 4] {
 }
 
 /// A closer intermediate zoom may contain only the first tile. Keep the version that covers
-/// the most visible paper until the new sharp tiles arrive.
-fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> Option<((u32, u32), bool)> {
+/// the most visible paper until the new sharp tiles arrive. Of two that cover as much: the
+/// nearest in size, or with `sharpest` the larger (a zoom's new tiles, once they are all there).
+fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4], sharpest: bool) -> Option<((u32, u32), bool)> {
     let mut coverage = HashMap::new();
     for k in keys {
         let size = (k.page_w, k.page_h);
@@ -419,7 +483,7 @@ fn paper_preview_size(keys: &[TileKey], p: layout::PageBox, view: [i32; 4]) -> O
         *coverage.entry(size).or_insert(0i64) += i64::from(w) * i64::from(h);
     }
     coverage.into_iter().filter(|(_, area)| *area > 0)
-        .max_by_key(|&((w, _), area)| (area, std::cmp::Reverse(w.abs_diff(p.w as u32)), w))
+        .max_by_key(|&((w, _), area)| (area, std::cmp::Reverse(if sharpest { 0 } else { w.abs_diff(p.w as u32) }), w))
         .map(|(size, area)| {
             let w = (view[2].min(p.w) - view[0].max(0)).max(0);
             let h = (view[3].min(p.h) - view[1].max(0)).max(0);
@@ -584,8 +648,22 @@ pub struct Reader {
     /// Clean view's way in and out: the window wrapping round the paper (or letting go), the
     /// page held in place meanwhile, and how far the pages are drawn off their place for it.
     clean_anim: Option<clean::CleanAnim>,
-    /// A photo's zoom gliding from one size to the next.
+    /// A photo's zoom gliding from one size to the next (the tab in front's).
     zoom_glide: Option<photos::ZoomGlide>,
+    /// A PDF's zoom gliding from one size to the next (the tab in front's).
+    page_glide: Option<PageGlide>,
+    /// After a PDF's zoom changed: until then its sharp tiles are held back while some in view
+    /// are still to come (the pages change as a whole, not tile by tile) ...
+    tiles_hold: Option<Instant>,
+    /// ... and until then no tiles are asked for at all (a touchpad is zooming, or the window
+    /// is being sized: the pages there are scaled until it rests).
+    tiles_wait: Option<Instant>,
+    /// The view's size in the last frame (to see it being sized).
+    tiles_view: (f32, f32),
+    /// What the last frame's painting did with the whole photo's texture.
+    painted: Rc<std::cell::Cell<photos::Painted>>,
+    /// When the wheel last turned by less than a notch (a touchpad, or a wheel that turns freely).
+    wheel_fine: Option<Instant>,
     paper_window: Option<clean::PaperWindow>,
     presented_file: Option<u64>,
     opening_paper: Option<clean::OpeningPaper>,
@@ -782,6 +860,12 @@ impl Reader {
             wheel_run: None,
             clean_anim: None,
             zoom_glide: None,
+            page_glide: None,
+            tiles_hold: None,
+            tiles_wait: None,
+            tiles_view: (0.0, 0.0),
+            painted: Default::default(),
+            wheel_fine: None,
             paper_window: None,
             presented_file: None,
             opening_paper: None,
@@ -898,6 +982,7 @@ impl Reader {
         if self.t.doc.is_none() {
             return;
         }
+        self.finish_page_glide();
         self.t.rot = ((self.t.rot as i8 + by).rem_euclid(4)) as u8;
         self.t.selection = None;
         self.drop_thumbs();
@@ -1043,6 +1128,10 @@ impl Reader {
             return;
         }
         self.remember_position();
+        // (a glide lands, and the GPU's copy of a photo is only kept for the tab in front)
+        self.finish_glide();
+        self.finish_page_glide();
+        self.release_whole();
         let old = self.cur;
         std::mem::swap(&mut self.t, &mut self.tabs[self.cur]);
         std::mem::swap(&mut self.t, &mut self.tabs[i]);
@@ -1143,6 +1232,12 @@ impl Reader {
         }
         self.t.side.wanted.clear();
         self.hide_side();
+        self.zoom_glide = None;
+        self.page_glide = None;
+        self.tiles_hold = None;
+        self.tiles_wait = None;
+        self.painted.take();
+        self.want_whole();
         if self.t.side.outline.is_none() {
             self.t.side.outline_asked = false;
         }
@@ -1362,6 +1457,9 @@ impl Reader {
                     self.press = None;
                     self.hover = Hover::None;
                     self.menu = None;
+                    self.page_glide = None;
+                    self.tiles_hold = None;
+                    self.tiles_wait = None;
                 }
                 self.t.page_edit = false;
                 self.t.password = None;
@@ -2502,39 +2600,200 @@ impl Reader {
         cx.notify();
     }
 
+    /// A step of zoom (keys, buttons, a notch of the wheel with Ctrl): the pages glide there,
+    /// the point `at` (or the middle) keeping its place.
     fn zoom_to(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_zoom(zoom, at, cx); return }
         if self.clean && self.zoom_paper(Some(zoom)) { return }
-        let Some((_, l)) = &self.t.layout else { return };
+        let Some(anchor) = self.zoom_anchor(at) else { return };
+        self.glide_page(zoom.clamp(layout::MIN_ZOOM, self.zoom_cap()), anchor, Fit::Free, cx);
+    }
+
+    /// A touchpad's zooming (or a wheel that turns freely) with Ctrl: the pages follow at once,
+    /// scaled as they are; they are drawn anew once the fingers have rested.
+    fn zoom_by(&mut self, factor: f32, at: (f64, f64), cx: &mut Context<Self>) {
+        if self.clean && self.zoom_paper(Some(self.t.zoom * factor)) { return }
+        let Some(anchor) = self.zoom_anchor(Some(at)) else { return };
+        self.page_glide = None;
+        self.t.anchor = Some(anchor);
+        self.t.zoom = (self.t.zoom * factor).clamp(layout::MIN_ZOOM, self.zoom_cap());
+        self.t.fit = Fit::Free;
+        let now = Instant::now();
+        self.tiles_wait = Some(now + PINCH_REST);
+        self.tiles_hold = Some(now + PINCH_REST + TILES_HOLD);
+        cx.notify();
+    }
+
+    /// The point a zoom keeps in place: under `at` (or the middle of the view). A glide turned
+    /// about the same place keeps to its point, so a run of steps does not creep.
+    fn zoom_anchor(&mut self, at: Option<(f64, f64)>) -> Option<Anchor> {
+        let (_, l) = self.t.layout.as_ref()?;
         let (vw, vh) = self.view_dev();
         let (ax, ay) = at.unwrap_or((vw / 2.0, vh / 2.0));
         let base = self.t.target.take().unwrap_or(self.t.scroll);
         self.t.scroll = base;
-        self.t.anchor = Anchor::at(l, base, ax, ay);
-        self.t.zoom = zoom.clamp(layout::MIN_ZOOM, layout::MAX_ZOOM);
-        self.t.fit = Fit::Free;
-        cx.notify();
+        let kept = self.page_glide.as_ref().map(|g| g.anchor).filter(|a| (a.view_x - ax).abs() < 1.0 && (a.view_y - ay).abs() < 1.0);
+        kept.or_else(|| Anchor::at(l, base, ax, ay))
+    }
+
+    /// The largest zoom this document's length allows.
+    fn zoom_cap(&self) -> f32 {
+        let turned = self.t.rot % 2 == 1;
+        self.t.doc.as_ref().map_or(layout::MAX_ZOOM, |doc| {
+            layout::max_zoom_for(if turned { doc.wide_sum } else { doc.tall }, doc.pages.len(), self.scale)
+        })
+    }
+
+    /// The zoom a fit comes to in this view, for the page in the middle of it.
+    fn fit_zoom_of(&self, fit: Fit) -> Option<f32> {
+        let doc = self.t.doc.as_ref()?;
+        let turned = self.t.rot % 2 == 1;
+        let page = *doc.pages.get(self.current_page().min(doc.pages.len().checked_sub(1)?))?;
+        let page = if turned { (page.1, page.0) } else { page };
+        let (vw, vh) = self.view;
+        let zoom = match fit {
+            Fit::Width => layout::fit_width(&[(if turned { doc.tallest } else { doc.widest }, 1.0)], vw),
+            Fit::Page => layout::fit_page(page, vw, vh),
+            Fit::Free => self.t.zoom,
+        };
+        Some(zoom.min(self.zoom_cap()))
     }
 
     fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_fit(cx); return }
         if self.clean && self.zoom_paper(if fit == Fit::Page { None } else { Some(self.t.zoom) }) { return }
-        if let Some((_, l)) = &self.t.layout {
-            // keep the page in view, its top at the top of the window
-            let page = self.current_page();
-            let (vw, _) = self.view_dev();
-            self.t.anchor = Some(Anchor {
-                page,
-                fx: 0.5,
-                fy: 0.0,
-                view_x: vw / 2.0,
-                view_y: (self.margin_top() * self.scale) as f64,
-            });
-            let _ = l;
-        }
+        // keep the page in view, its top at the top of the window
+        let anchor = self.t.layout.is_some().then(|| Anchor {
+            page: self.current_page(),
+            fx: 0.5,
+            fy: 0.0,
+            view_x: self.view_dev().0 / 2.0,
+            view_y: (self.margin_top() * self.scale) as f64,
+        });
         self.t.target = None;
-        self.t.fit = fit;
+        match (anchor, self.fit_zoom_of(fit)) {
+            (Some(anchor), Some(zoom)) if !self.clean => self.glide_page(zoom, anchor, fit, cx),
+            _ => {
+                self.page_glide = None;
+                self.t.anchor = anchor;
+                self.t.fit = fit;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Starts (or turns) a PDF's glide to `zoom`, ending in `fit`. One already running goes on
+    /// from where it is: several steps in a row are one movement.
+    fn glide_page(&mut self, zoom: f32, anchor: Anchor, fit: Fit, cx: &mut Context<Self>) {
+        let from = self.t.zoom;
+        self.t.target = None;
+        trace::zoom(|| format!("pages glide to {zoom:.5} from {from:.5}"));
+        if self.clean || (zoom / from.max(0.0001) - 1.0).abs() < 0.001 {
+            // (there already: only the fit, and the page's place, may change; and no glide
+            // in clean view)
+            self.page_glide = None;
+            self.t.zoom = zoom;
+            self.t.fit = fit;
+            self.t.anchor = Some(anchor);
+        } else {
+            self.page_glide = Some(PageGlide {
+                doc: self.t.doc_id,
+                from,
+                to: zoom,
+                anchor,
+                fit,
+                clock: photos::GlideClock::new(),
+                view: self.view,
+                rest: None,
+            });
+            self.t.fit = Fit::Free;
+            self.tiles_wait = None;
+            self.tiles_hold = Some(Instant::now() + Duration::from_secs_f32(photos::GLIDE) + TILES_HOLD);
+        }
         cx.notify();
+    }
+
+    /// Ends a PDF's glide at once, where it was going (something else moves the pages now).
+    fn finish_page_glide(&mut self) {
+        let Some(g) = self.page_glide.take() else { return };
+        self.t.zoom = g.to;
+        self.t.fit = g.fit;
+        self.t.target = None;
+        match g.rest {
+            // (the layout it lands in is there already: what follows starts from its scroll)
+            Some((rest, scroll)) if g.doc == self.t.doc_id && g.view == self.view => {
+                let key = LayoutKey {
+                    doc: g.doc,
+                    zoom: g.to.to_bits(),
+                    scale: self.scale.to_bits(),
+                    view_w: self.view_dev().0 as i32,
+                    rot: self.t.rot,
+                    tight: false,
+                };
+                self.t.layout = Some((key, rest));
+                self.t.scroll = scroll;
+                self.t.anchor = None;
+            }
+            _ => self.t.anchor = Some(g.anchor),
+        }
+    }
+
+    /// Moves a PDF's gliding zoom on by this frame (the layout that follows places the pages).
+    /// Whether one did.
+    fn step_page_glide(&mut self, window: &mut Window) -> bool {
+        let Some(g) = self.page_glide.as_mut() else { return false };
+        if g.doc != self.t.doc_id || self.clean || self.clean_anim.is_some() {
+            self.page_glide = None;
+            return false;
+        }
+        // (the window changed under it: it lands at once, and a fit is worked out for the new size)
+        let (k, last) = if g.view != self.view { (1.0, true) } else { g.clock.tick() };
+        self.t.anchor = Some(g.anchor);
+        self.t.target = None;
+        if last {
+            trace::zoom(|| format!("pages glide ends {:.5}", g.to));
+            self.t.zoom = g.to;
+            self.t.fit = g.fit;
+            self.page_glide = None;
+            return true;
+        }
+        let (a, b) = (1.0 / f64::from(g.from), 1.0 / f64::from(g.to));
+        self.t.zoom = (1.0 / (a + (b - a) * k)) as f32;
+        self.t.fit = Fit::Free;
+        trace::zoom(|| format!("pages glide {k:.4} zoom {:.5}", self.t.zoom));
+        window.request_animation_frame();
+        true
+    }
+
+    /// The tiles to have ready for a layout at a scroll (see `page_tiles`), nearest the middle
+    /// of the view first: those not here yet and those to draw again. Those here count as used.
+    fn tile_wishes(&mut self, l: &Layout, scroll: (f64, f64), look: u8) -> Vec<(i64, TileReq)> {
+        let (vw, vh) = self.view_dev();
+        let (sx, sy) = (scroll.0.floor() as i32, scroll.1.floor() as i32);
+        let (vwi, vhi) = (vw as i32, vh as i32);
+        let ahead = vhi / 2;
+        let visible = l.visible(sy, sy + vhi);
+        let (cx_, cy_) = (sx + vwi / 2, sy + vhi / 2);
+        let mut want = vec![];
+        for i in l.visible(sy - ahead, sy + vhi + ahead) {
+            let p = l.pages[i];
+            for (tx, ty, (x, y, w, h), on_screen) in page_tiles(p, (sx, sy), (vwi, vhi), visible.contains(&i)) {
+                let key = TileKey { doc: self.t.doc_id, page: i as u32, page_w: p.w as u32, page_h: p.h as u32, tx, ty, look };
+                let dist = ((p.x + x + w / 2 - cx_) as i64).abs() + ((p.y + y + h / 2 - cy_) as i64).abs();
+                let prio = if on_screen { dist } else { 1_000_000_000 + dist };
+                match self.tiles.get_mut(&key) {
+                    Some(t) => {
+                        t.used = self.frame;
+                        if self.stale.contains(&key) {
+                            want.push((prio, TileReq { key, x, y, w, h }));
+                        }
+                    }
+                    None if self.failed.get(&key).is_none_or(|&n| n < 2) => want.push((prio, TileReq { key, x, y, w, h })),
+                    None => {}
+                }
+            }
+        }
+        want
     }
 
     fn page_step(&mut self, dir: i32, cx: &mut Context<Self>) {
@@ -2564,11 +2823,41 @@ impl Reader {
         }
     }
 
+    /// A wheel event as notches turned (away from the hand: positive), and whether it is fine:
+    /// from a touchpad or a wheel that turns freely. Those send small parts of a notch many
+    /// times a second, where a mouse's wheel clicks whole ones.
+    fn wheel_notches(&mut self, ev: &ScrollWheelEvent) -> Option<(f32, bool)> {
+        let lines = match ev.delta {
+            ScrollDelta::Lines(l) => l.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / LINE,
+        };
+        let notches = lines / wheel_lines();
+        if notches == 0.0 || !notches.is_finite() {
+            return None;
+        }
+        let whole = (notches - notches.round()).abs() < 0.02;
+        let now = Instant::now();
+        // (a whole notch among a touchpad's small turns is still the touchpad)
+        let fine = !whole || self.wheel_fine.is_some_and(|at| now - at < WHEEL_RUN);
+        if !whole {
+            self.wheel_fine = Some(now);
+        }
+        Some((notches, fine))
+    }
+
     fn on_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.clean_open_pending() { return }
         if self.t.photo.is_some() {
-            let dy = f32::from(ev.delta.pixel_delta(px(LINE)).y);
-            if dy != 0.0 { self.photo_zoom(self.zoom_goal() * 2.0_f32.powf(dy / 400.0), Some(self.photo_pointer(ev.position)), cx); }
+            let Some((notches, fine)) = self.wheel_notches(ev) else { return };
+            let factor = 2.0_f32.powf(notches * WHEEL_ZOOM);
+            let at = self.photo_pointer(ev.position);
+            // a mouse's notch is a step the photo glides to (several in a row are one glide,
+            // turned as they come); a touchpad is followed at once, as fingers on the photo
+            if fine {
+                self.photo_zoom_by(factor, at, cx);
+            } else {
+                self.photo_zoom(self.zoom_goal() * factor, Some(at), cx);
+            }
             return;
         }
         if self.t.doc.is_none() {
@@ -2576,19 +2865,26 @@ impl Reader {
         }
         let d = ev.delta.pixel_delta(px(LINE));
         let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+        let turn = self.wheel_notches(ev);
         if ev.modifiers.control {
-            if dy != 0.0 {
-                let factor = 1.1f32.powf(dy / 100.0);
+            if let Some((notches, fine)) = turn {
+                // (a notch: a tenth larger, as before)
+                let factor = 1.1f32.powf(notches * 0.99);
                 let at = (
                     ((f32::from(ev.position.x) - self.left) * self.scale) as f64,
                     ((f32::from(ev.position.y) - self.top_h()) * self.scale) as f64,
                 );
-                self.zoom_to(self.t.zoom * factor, Some(at), cx);
+                if fine {
+                    self.zoom_by(factor, at, cx);
+                } else {
+                    self.zoom_to(self.zoom_goal() * factor, Some(at), cx);
+                }
             }
             return;
         }
-        let smooth = matches!(ev.delta, ScrollDelta::Lines(_));
-        // a mouse wheel kept turning goes faster (a touchpad's own pixels are left as they are)
+        // a mouse's notches glide and go faster when kept turning; a touchpad (it sends small
+        // parts of a notch, many a second) is followed as it is
+        let smooth = !turn.is_some_and(|(_, fine)| fine);
         let mut dy = dy;
         if smooth && dy != 0.0 {
             let now = Instant::now();
@@ -2616,12 +2912,16 @@ impl Reader {
         if self.t.photo.is_some() {
             if ev.click_count == 2 {
                 self.drag = None;
-                if self.t.fit == Fit::Free && (self.t.zoom - 1.0).abs() < 0.001 { self.photo_fit(cx); }
+                // (by where the zoom is going: a second double click during the glide turns back)
+                let actual = self.zoom_glide.is_some() || self.t.fit == Fit::Free;
+                if actual && (self.zoom_goal() - 1.0).abs() < 0.001 { self.photo_fit(cx); }
                 else { self.photo_zoom(1.0, Some(self.photo_pointer(ev.position)), cx); }
             } else if (!self.clean || self.paper_window.is_some()) && self.photo_fits_view() && !window.is_maximized() {
                 // a whole photo: holding it anywhere moves the window
                 self.start_window_move();
             } else {
+                // (a glide lands at once: the drag starts from where the photo was going)
+                self.finish_glide();
                 self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()), scroll: self.t.scroll });
                 self.t.target = None;
                 cx.notify();
@@ -2631,6 +2931,8 @@ impl Reader {
         if self.t.doc.is_none() {
             return;
         }
+        // (a glide lands at once: the press is on the pages where they were going)
+        self.finish_page_glide();
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
         // count presses in a row by Windows' double-click time and distance
         let now = Instant::now();
@@ -2875,16 +3177,20 @@ impl Reader {
     /// thread for the missing ones and returns what to paint.
     fn prepare(&mut self, window: &mut Window, want_all: &mut Vec<(i64, TileReq)>) -> (Vec<PaintPage>, Option<Bar>, VisibleTiles) {
         if self.t.photo.is_some() {
-            self.step_zoom_glide(window);
-            self.prepare_photo();
+            if !self.background {
+                self.step_zoom_glide(window);
+            }
+            self.prepare_photo(window);
             let ready = self.t.photo.as_ref().is_some_and(|p| p.image.is_some()) && self.t.layout.is_some()
                 && (!self.clean || self.paper_window.is_some() || self.paper_unavailable);
             return (vec![], None, if ready { VisibleTiles::Complete } else { VisibleTiles::Pending });
         }
+        let live = !self.background;
+        let glided = live && self.step_page_glide(window);
+        let sized = live && std::mem::replace(&mut self.tiles_view, self.view) != self.view;
         let Some(doc) = &self.t.doc else {
             return (vec![], None, VisibleTiles::Pending);
         };
-        let (vw_l, vh_l) = self.view;
         let scale = self.scale;
         let (vw, vh) = self.view_dev();
         let current = self.current_page();
@@ -2900,25 +3206,33 @@ impl Reader {
         } else if let Some(zoom) = self.exit_zoom() {
             zoom
         } else {
-            match self.t.fit {
-                Fit::Width => layout::fit_width(&[(if turned { doc.tallest } else { doc.widest }, 1.0)], vw_l),
-                Fit::Page => layout::fit_page(page, vw_l, vh_l),
-                Fit::Free => self.t.zoom,
-            }.min(layout::max_zoom_for(if turned { doc.wide_sum } else { doc.tall }, doc.pages.len(), scale))
+            self.fit_zoom_of(self.t.fit).unwrap_or(self.t.zoom)
         };
         // The window can change width on every animation frame while every sheet remains
         // exactly its original size. The screen anchor supplies that frame's translation.
         let key = LayoutKey { doc: self.t.doc_id, zoom: if tight { paper_width as u32 } else { self.t.zoom.to_bits() },
             scale: scale.to_bits(), view_w: if tight { paper_width } else { vw as i32 }, rot: self.t.rot, tight };
-        if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
-            let new = if tight {
-                Rc::new(layout::paper_layout(&doc.pages, turned, paper_width, scale))
-            } else if turned {
+        // the pages one under another at a zoom (turned, if the view is)
+        let column = |zoom: f32| {
+            if turned {
                 let turned: Vec<(f32, f32)> = doc.pages.iter().map(|p| (p.1, p.0)).collect();
-                Rc::new(layout::layout(&turned, self.t.zoom, scale, vw as i32))
+                Rc::new(layout::layout(&turned, zoom, scale, vw as i32))
             } else {
-                Rc::new(layout::layout(&doc.pages, self.t.zoom, scale, vw as i32))
-            };
+                Rc::new(layout::layout(&doc.pages, zoom, scale, vw as i32))
+            }
+        };
+        if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
+            let new = if tight { Rc::new(layout::paper_layout(&doc.pages, turned, paper_width, scale)) } else { column(self.t.zoom) };
+            // A fit following the window (it or the sidebar being sized): the pages are scaled as
+            // they are until that rests, rather than drawn anew at every size on the way.
+            let follows = |k: &LayoutKey| k.doc == key.doc && k.zoom != key.zoom && k.rot == key.rot && k.scale == key.scale && !k.tight;
+            if sized && !glided && !tight && self.clean_anim.is_none() && self.t.fit != Fit::Free
+                && self.t.layout.as_ref().is_some_and(|(k, _)| follows(k))
+            {
+                let now = Instant::now();
+                self.tiles_wait = Some(now + RESIZE_REST);
+                self.tiles_hold = Some(now + RESIZE_REST + TILES_HOLD);
+            }
             if let Some((old_key, old)) = &self.t.layout {
                 if let Some(a) = self.t.anchor.take().or_else(|| {
                     if old_key.doc != key.doc || self.t.scroll.1 < 1.0 {
@@ -2968,6 +3282,23 @@ impl Reader {
             return (vec![], None, VisibleTiles::Pending);
         }
 
+        // While a glide runs the tiles to draw are those of where it lands: the layout there,
+        // and where the anchored point puts the scroll in it.
+        if live && let Some(g) = self.page_glide.as_mut() && g.rest.is_none() {
+            let rest = column(g.to);
+            let (mx, my) = rest.max_scroll(vw as i32, vh as i32);
+            let s = g.anchor.scroll_in(&rest);
+            let x = if g.fit == Fit::Page { f64::from((rest.width - vw as i32).max(0) / 2) } else { s.0.clamp(0.0, mx) };
+            g.rest = Some((rest, (x, s.1.clamp(0.0, my))));
+        }
+        let now = Instant::now();
+        let gliding = live && self.page_glide.is_some();
+        let waiting = live && !gliding && self.tiles_wait.is_some_and(|until| now < until);
+        let holding = live && self.tiles_hold.is_some_and(|until| now < until);
+        if live && !waiting {
+            self.tiles_wait = None;
+        }
+
         let (sx, sy) = (self.t.scroll.0.floor() as i32, self.t.scroll.1.floor() as i32);
         let (vwi, vhi) = (vw as i32, vh as i32);
         let visible = l.visible(sy, sy + vhi);
@@ -2989,59 +3320,44 @@ impl Reader {
             let is_visible = visible.contains(&i);
             if resizing && !is_visible { continue }
             let page_wants = want.len();
-            let g = layout::grid(p.w, p.h);
             let mut tiles = vec![];
             let mut missing = false;
-            let cols = |from: i32, to: i32, size: i32, n: i32| ((from / size).clamp(0, n), (to / size + 1).clamp(0, n));
-            let (tx0, tx1) = cols(sx - vwi / 4 - p.x, sx + vwi + vwi / 4 - p.x, g.tw.max(1), g.nx);
-            let (ty0, ty1) = cols(sy - ahead - p.y, sy + vhi + ahead - p.y, g.th.max(1), g.ny);
-            for ty in ty0..ty1 {
-                for tx in tx0..tx1 {
-                    let (x, y, w, h) = g.rect(p.w, p.h, tx, ty);
-                    let (ax, ay) = (p.x + x, p.y + y);
-                    // only tiles across from the view (deep zoom: not the whole width)
-                    if ax + w < sx - vwi / 4 || ax > sx + vwi + vwi / 4 {
-                        continue;
+            for (tx, ty, (x, y, w, h), on_screen) in page_tiles(p, (sx, sy), (vwi, vhi), is_visible) {
+                let (ax, ay) = (p.x + x, p.y + y);
+                let key = TileKey {
+                    doc: self.t.doc_id,
+                    page: i as u32,
+                    page_w: p.w as u32,
+                    page_h: p.h as u32,
+                    tx,
+                    ty,
+                    look,
+                };
+                if let Some(t) = self.tiles.get_mut(&key) {
+                    t.used = self.frame;
+                    if on_screen {
+                        tiles.push(PaintTile {
+                            x: (ax - sx) as f32,
+                            y: (ay - sy) as f32,
+                            w: w as f32,
+                            h: h as f32,
+                            image: t.image.clone(),
+                        });
                     }
-                    let on_screen = is_visible && ax + w > sx && ax < sx + vwi && ay + h > sy && ay < sy + vhi;
-                    if !on_screen && !(ay + h > sy - ahead && ay < sy + vhi + ahead) {
-                        continue;
-                    }
-                    let key = TileKey {
-                        doc: self.t.doc_id,
-                        page: i as u32,
-                        page_w: p.w as u32,
-                        page_h: p.h as u32,
-                        tx,
-                        ty,
-                        look,
-                    };
-                    if let Some(t) = self.tiles.get_mut(&key) {
-                        t.used = self.frame;
-                        if on_screen {
-                            tiles.push(PaintTile {
-                                x: (ax - sx) as f32,
-                                y: (ay - sy) as f32,
-                                w: w as f32,
-                                h: h as f32,
-                                image: t.image.clone(),
-                            });
-                        }
-                        if self.stale.contains(&key) {
-                            let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
-                            want.push((if on_screen { dist } else { 1_000_000_000 + dist }, TileReq { key, x, y, w, h }));
-                        }
-                    } else {
-                        let retry = self.failed.get(&key).is_none_or(|&n| n < 2);
-                        if on_screen {
-                            missing = true;
-                            visible_tiles.missing(retry);
-                        }
+                    if self.stale.contains(&key) {
                         let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
-                        let prio = if on_screen { dist } else { 1_000_000_000 + dist };
-                        if retry {
-                            want.push((prio, TileReq { key, x, y, w, h }));
-                        }
+                        want.push((if on_screen { dist } else { 1_000_000_000 + dist }, TileReq { key, x, y, w, h }));
+                    }
+                } else {
+                    let retry = self.failed.get(&key).is_none_or(|&n| n < 2);
+                    if on_screen {
+                        missing = true;
+                        visible_tiles.missing(retry);
+                    }
+                    let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
+                    let prio = if on_screen { dist } else { 1_000_000_000 + dist };
+                    if retry {
+                        want.push((prio, TileReq { key, x, y, w, h }));
                     }
                 }
             }
@@ -3061,8 +3377,9 @@ impl Reader {
                     m
                 });
                 if let Some(keys) = by_page.get(&(i as u32)) {
+                    let in_view = [sx - p.x, sy - p.y, sx + vwi - p.x, sy + vhi - p.y];
                     let best = if tight {
-                        paper_preview_size(keys, p, [sx - p.x, sy - p.y, sx + vwi - p.x, sy + vhi - p.y])
+                        paper_preview_size(keys, p, in_view, false)
                             .map(|(size, covers_view)| {
                                 if resizing && covers_view {
                                     // Scale cached PDF tiles into this frame's exact paper bounds.
@@ -3073,8 +3390,15 @@ impl Reader {
                                 size
                             })
                     } else {
-                        keys.iter().filter(|k| k.page_w != p.w as u32 || k.page_h != p.h as u32)
-                            .min_by_key(|k| k.page_w.abs_diff(p.w as u32)).map(|k| (k.page_w, k.page_h))
+                        // The size that covers most of the page in view (of those, the sharpest).
+                        // Just after a zoom, while it covers all of it, it is shown alone: the
+                        // sharp tiles come in together once the last is here, not one by one.
+                        paper_preview_size(keys, p, in_view, true).map(|(size, covers_view)| {
+                            if holding && covers_view {
+                                tiles.clear();
+                            }
+                            size
+                        })
                     };
                     if let Some((bw, bh)) = best {
                         for k in keys.iter().filter(|k| k.page_w == bw && k.page_h == bh) {
@@ -3126,11 +3450,26 @@ impl Reader {
             pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles, marks });
         }
 
+        if live {
+            if visible_tiles == VisibleTiles::Complete {
+                self.tiles_hold = None;
+            }
+            // (moving or waiting, no size on the way is drawn: only where the glide lands)
+            if gliding || waiting {
+                want.clear();
+            }
+            if let Some((rest, scroll)) = self.page_glide.as_ref().and_then(|g| g.rest.clone()) {
+                want = self.tile_wishes(&rest, scroll, look);
+            }
+            if waiting || (holding && visible_tiles != VisibleTiles::Complete) {
+                window.request_animation_frame();
+            }
+        }
         want_all.extend(want);
 
         let max = self.scroll_limit(&l, vh);
         let bar = if max > 0.0 {
-            let track = vh_l - 2.0 * BAR_PAD;
+            let track = self.view.1 - 2.0 * BAR_PAD;
             let len = (track * (vh / (vh + max)) as f32).max(32.0).min(track);
             let top = BAR_PAD + ((self.t.scroll.1 / max).clamp(0.0, 1.0) as f32) * (track - len);
             Some(Bar { top, len, track })
@@ -3826,6 +4165,8 @@ impl Render for Reader {
         self.view.1 = wh;
 
         self.frame += 1;
+        // (with SKYLEAF_ZOOM_TRACE: every frame's time, to see a zoom's frames come evenly)
+        trace::zoom(|| format!("frame {}", self.frame));
         let shared_images = self.flyout.is_some();
         for img in self.to_drop.drain(..) {
             if shared_images {
@@ -3897,6 +4238,10 @@ impl Render for Reader {
             el
         });
         self.finish_frame(want, window);
+        // (the trace's notes are written out between zooms, never in a moving frame)
+        if self.zoom_glide.is_none() && self.page_glide.is_none() {
+            trace::zoom_flush();
+        }
 
         let dragging_pan = matches!(self.drag, Some(Drag::Pan { .. }));
         let dragging_line = matches!(self.drag, Some(Drag::Divider));
@@ -4420,13 +4765,17 @@ mod tests {
         let left = TileKey { page_w: 1100, page_h: 825, ..full };
         let right = TileKey { tx: 1, ..left };
         let entire = [0, 0, page.w, page.h];
-        assert_eq!(paper_preview_size(&[full, left], page, entire), Some(((960, 720), true)));
-        assert_eq!(paper_preview_size(&[left], page, entire), Some(((1100, 825), false)));
+        assert_eq!(paper_preview_size(&[full, left], page, entire, false), Some(((960, 720), true)));
+        assert_eq!(paper_preview_size(&[left], page, entire, false), Some(((1100, 825), false)));
         let split = preview_rect(&left, page)[2];
         assert_eq!(split, preview_rect(&right, page)[0]);
         assert_eq!(preview_rect(&right, page)[2], page.w);
-        assert_eq!(paper_preview_size(&[full, left], page, [0, 0, split, page.h]), Some(((1100, 825), true)));
-        assert_eq!(paper_preview_size(&[full, left, right], page, entire), Some(((1100, 825), true)));
+        assert_eq!(paper_preview_size(&[full, left], page, [0, 0, split, page.h], false), Some(((1100, 825), true)));
+        assert_eq!(paper_preview_size(&[full, left, right], page, entire, false), Some(((1100, 825), true)));
+        // a zoom's stand-in: what covers the view, and of those the sharpest
+        let small = TileKey { page_w: 700, page_h: 525, ..full };
+        assert_eq!(paper_preview_size(&[small, full, left], page, entire, true), Some(((960, 720), true)));
+        assert_eq!(paper_preview_size(&[small, left], page, entire, true), Some(((700, 525), true)));
     }
 
     #[test]

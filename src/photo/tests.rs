@@ -84,15 +84,16 @@ fn all_eight_exif_orientations_and_native_crops_match_wic() {
         fs::write(&path, tiff(i as u16 + 1)).unwrap();
         let frame = wic.open(&path).unwrap();
         let shown = wic.decode(&frame, None, None, 0).unwrap();
-        let raw = wic.native(&frame, || true).unwrap();
-        let backing = Backing { id: 0, epoch: 0, orientation: frame.orientation, pixels: raw };
+        // (the whole photo for the GPU is the stored picture turned here, not by WIC)
+        let whole = wic.native(&frame, || true).unwrap().oriented(frame.orientation, || true).unwrap();
         let region = Region { x: 1, y: 0, width: 1, height: 2 };
-        let crop = backing.crop(region).unwrap();
         let direct = wic.decode(&frame, Some(region), None, 0).unwrap();
         drop(frame);
         fs::remove_file(&path).unwrap();
         assert_eq!(shown.bytes.chunks_exact(4).map(|b| b[2]).collect::<Vec<_>>(), colors, "orientation {}", i + 1);
-        assert_eq!(crop.bytes, direct.bytes, "crop for orientation {}", i + 1);
+        assert_eq!((whole.width, whole.height, &whole.bytes), (shown.width, shown.height, &shown.bytes), "whole for orientation {}", i + 1);
+        let crop: Vec<u8> = (0..2).flat_map(|y| shown.bytes[(y * shown.width as usize + 1) * 4..][..4].to_vec()).collect();
+        assert_eq!(crop, direct.bytes, "crop for orientation {}", i + 1);
         assert_eq!(shown.width, if i < 4 { 3 } else { 2 });
     }
 }

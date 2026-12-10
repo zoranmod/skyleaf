@@ -36,6 +36,35 @@ pub fn mark(what: &'static str) {
     }
 }
 
+static ZOOM: OnceLock<Option<String>> = OnceLock::new();
+static ZOOM_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether zoom frames are being timed (SKYLEAF_ZOOM_TRACE names the file to append them to).
+pub fn zooming() -> bool {
+    ZOOM.get_or_init(|| std::env::var("SKYLEAF_ZOOM_TRACE").ok().filter(|s| !s.is_empty())).is_some()
+}
+
+/// Notes one line for the zoom trace, with the time (ms since the process started). The text is
+/// only made while tracing; lines are kept in memory until `zoom_flush`.
+pub fn zoom(what: impl FnOnce() -> String) {
+    if zooming() {
+        ZOOM_LINES.lock().unwrap().push(format!("{:.3} {}", since_launch_ms(), what()));
+    }
+}
+
+/// Writes the zoom trace's lines out (called once things are at rest, never in a moving frame).
+pub fn zoom_flush() {
+    let Some(Some(path)) = ZOOM.get() else { return };
+    let lines = std::mem::take(&mut *ZOOM_LINES.lock().unwrap());
+    if lines.is_empty() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{}", lines.join("\n"));
+    }
+}
+
 /// Appends one line ("main=12.3 pdfium loaded=20.1 …") to the bench file.
 pub fn flush() {
     let Some(path) = bench_file() else { return };

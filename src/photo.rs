@@ -44,7 +44,13 @@ impl Region {
     }
 }
 pub enum Msg {
-    Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, size: (u32, u32), image: Arc<RenderImage> },
+    /// The photo at about the window's size. With `whole`, `Whole` (or `NoWhole`) follows.
+    Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, size: (u32, u32), image: Arc<RenderImage>, whole: bool },
+    /// Every pixel of the photo, as shown (a `RenderImage::photo`: the GPU keeps it with smaller
+    /// copies of itself, so it is sharp at any zoom without asking again).
+    Whole { id: u64, path: PathBuf, image: Arc<RenderImage> },
+    /// The whole photo will not come (it couldn't be read, or there is no memory for it).
+    NoWhole { id: u64, path: PathBuf },
     Folder { id: u64, path: PathBuf, paths: Arc<Vec<PathBuf>>, index: usize },
     Detail { id: u64, path: PathBuf, region: Region, image: Arc<RenderImage> },
     Thumb { id: u64, path: PathBuf, image: Arc<RenderImage> },
@@ -59,8 +65,42 @@ struct Pixels {
 }
 impl Pixels {
     fn image(self) -> Arc<RenderImage> {
+        Arc::new(self.render())
+    }
+    fn render(self) -> RenderImage {
         let image = image::RgbaImage::from_raw(self.width, self.height, self.bytes).expect("WIC output size");
-        Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(image)]))
+        RenderImage::new(smallvec::smallvec![image::Frame::new(image)])
+    }
+    /// The picture as the camera stored it, turned and mirrored the way it is shown. None when
+    /// there is no memory for it, or `current` says the photo has gone meanwhile.
+    fn oriented(self, orientation: wic::Orientation, current: impl Fn() -> bool) -> Option<Pixels> {
+        if orientation == wic::Orientation::exif(1) {
+            return Some(self);
+        }
+        let raw = (self.width, self.height);
+        let (w, h) = orientation.size(raw);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(w as usize * h as usize * 4).ok()?;
+        for y in 0..h {
+            if y % 256 == 0 && !current() {
+                return None;
+            }
+            // (a shown row is a stored row or column, read forwards or backwards)
+            let (x0, y0) = orientation.source_pixel(0, y, raw);
+            let (x1, y1) = orientation.source_pixel(w - 1, y, raw);
+            let at = |x: u32, y: u32| (y as usize * raw.0 as usize + x as usize) as isize * 4;
+            let step = if w > 1 { (at(x1, y1) - at(x0, y0)) / (w as isize - 1) } else { 0 };
+            let mut i = at(x0, y0);
+            if step == 4 {
+                bytes.extend_from_slice(&self.bytes[i as usize..i as usize + w as usize * 4]);
+                continue;
+            }
+            for _ in 0..w {
+                bytes.extend_from_slice(&self.bytes[i as usize..i as usize + 4]);
+                i += step;
+            }
+        }
+        Some(Pixels { width: w, height: h, bytes })
     }
 }
 
@@ -158,40 +198,17 @@ struct Preview {
     image: Arc<RenderImage>,
 }
 const PREVIEW_BUDGET: usize = 64 * 1024 * 1024;
-const NATIVE_BUDGET: u64 = 224 * 1024 * 1024;
+/// The largest photo handed to the GPU whole (bytes of its pixels; its smaller copies add a
+/// third there). A larger one is shown from its preview and sharp parts read as needed.
+const WHOLE_BUDGET: u64 = 224 * 1024 * 1024;
+/// The longest side a Direct3D 11 texture takes.
+const WHOLE_SIDE: u32 = 16_384;
 fn display_bounds(view: (u32, u32)) -> (u32, u32) {
     wic::fit((view.0.max(1), view.1.max(1)), (5120, 5120))
 }
-struct Backing {
-    id: u64,
-    epoch: u64,
-    orientation: wic::Orientation,
-    pixels: Pixels,
-}
-impl Backing {
-    fn crop(&self, area: Region) -> Option<Pixels> {
-        let p = &self.pixels;
-        if !area.fits(self.orientation.size((p.width, p.height))) {
-            return None;
-        }
-        let mut bytes = vec![0; area.width as usize * area.height as usize * 4];
-        if self.orientation == wic::Orientation::exif(1) {
-            let row = area.width as usize * 4;
-            for (y, dst) in bytes.chunks_exact_mut(row).enumerate() {
-                let i = ((area.y as usize + y) * p.width as usize + area.x as usize) * 4;
-                dst.copy_from_slice(&p.bytes[i..i + row]);
-            }
-        } else {
-            for (y, row) in bytes.chunks_exact_mut(area.width as usize * 4).enumerate() {
-                for (x, px) in row.chunks_exact_mut(4).enumerate() {
-                    let (sx, sy) = self.orientation.source_pixel(area.x + x as u32, area.y + y as u32, (p.width, p.height));
-                    let i = (sy as usize * p.width as usize + sx as usize) * 4;
-                    px.copy_from_slice(&p.bytes[i..i + 4]);
-                }
-            }
-        }
-        Some(Pixels { width: area.width, height: area.height, bytes })
-    }
+/// Whether a photo this size can go to the GPU whole.
+fn whole_fits((w, h): (u32, u32)) -> bool {
+    w.max(h) <= WHOLE_SIDE && u64::from(w) * u64::from(h) <= WHOLE_BUDGET / 4
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DetailRequest {
@@ -206,7 +223,7 @@ enum Background {
     Folder(Job),
     Thumb(Job, PathBuf, u32),
     Preload(Job, PathBuf),
-    Native(Job),
+    Whole(Job),
 }
 #[derive(Default)]
 struct State {
@@ -220,9 +237,8 @@ struct State {
     folders: VecDeque<Job>,
     thumbs: VecDeque<(Job, PathBuf, u32)>,
     preload: VecDeque<(Job, PathBuf)>,
-    natives: VecDeque<Job>,
+    wholes: VecDeque<Job>,
     previews: VecDeque<Preview>,
-    native: Option<Arc<Backing>>,
 }
 impl State {
     fn matches(&self, j: &Job) -> bool {
@@ -236,7 +252,7 @@ impl State {
         self.folders.retain(|j| j.id != id);
         self.thumbs.retain(|(j, _, _)| j.id != id);
         self.preload.retain(|(j, _)| j.id != id);
-        self.natives.retain(|j| j.id != id);
+        self.wholes.retain(|j| j.id != id);
         if self.latest.is_some_and(|(last, _)| last == id) {
             self.latest = None;
         }
@@ -279,28 +295,22 @@ impl Shared {
     fn background(&self) -> Option<Background> {
         let mut s = self.state();
         loop {
-            // Free a departed photo's native pixel store off the UI thread and outside the queue lock.
-            if s.native.as_ref().is_some_and(|n| s.latest != Some((n.id, n.epoch))) {
-                let old = s.native.take();
-                drop(s);
-                drop(old);
-                s = self.state();
-                continue;
-            }
             if s.quit {
                 return None;
             }
             if let Some(j) = s.folders.pop_back() {
                 return Some(Background::Folder(j));
             }
-            if let Some((j, p, e)) = s.thumbs.pop_front() {
-                return Some(Background::Thumb(j, p, e));
-            }
+            // (the neighbours first, so stepping on is at once; then the photo in view whole,
+            // before the folder's small pictures)
             if let Some((j, p)) = s.preload.pop_front() {
                 return Some(Background::Preload(j, p));
             }
-            if let Some(j) = s.natives.pop_back() {
-                return Some(Background::Native(j));
+            if let Some(j) = s.wholes.pop_back() {
+                return Some(Background::Whole(j));
+            }
+            if let Some((j, p, e)) = s.thumbs.pop_front() {
+                return Some(Background::Thumb(j, p, e));
             }
             s = self.bg.wait(s).unwrap();
         }
@@ -326,7 +336,7 @@ impl Worker {
         s.remove(id);
         s.serial = s.serial.wrapping_add(1);
         let j = Job { id, epoch: s.serial, path, viewport: display_bounds(viewport) };
-        s.natives.clear();
+        s.wholes.clear();
         s.preload.clear();
         s.latest = Some((id, j.epoch));
         s.live.insert(id, j.clone());
@@ -351,6 +361,16 @@ impl Worker {
             s.details.push_back((job, r));
             self.shared.fg.notify_one();
         }
+    }
+    /// Asks for the whole photo (again): its tab is shown again, or the GPU lost its copy.
+    /// `Whole` or `NoWhole` answers.
+    pub fn whole(&self, id: u64) {
+        let mut s = self.shared.state();
+        let Some(job) = s.live.get(&id).cloned() else { return };
+        s.latest = Some((id, job.epoch));
+        s.wholes.clear();
+        s.wholes.push_back(job);
+        self.shared.bg.notify_one();
     }
     pub fn refresh_folder(&self, id: u64) {
         let mut s = self.shared.state();
@@ -419,13 +439,12 @@ fn run_foreground(shared: &Shared) {
                 }
                 let msg = match result {
                     Ok((size, image, stamp)) => {
-                        if s.latest == Some((j.id, j.epoch))
-                            && wic::fit(size, j.viewport) != size
-                            && u64::from(size.0) * u64::from(size.1) <= NATIVE_BUDGET / 4
-                        {
-                            s.natives.push_back(j.clone());
+                        // (a photo no larger than the window is whole already)
+                        let whole = s.latest == Some((j.id, j.epoch)) && wic::fit(size, j.viewport) != size && whole_fits(size);
+                        if whole {
+                            s.wholes.push_back(j.clone());
                         }
-                        Msg::Opened { id: j.id, path: j.path.clone(), size, image, stamp }
+                        Msg::Opened { id: j.id, path: j.path.clone(), size, image, stamp, whole }
                     }
                     Err((message, stamp)) => Msg::Failed { id: j.id, path: j.path.clone(), message, stamp },
                 };
@@ -437,7 +456,6 @@ fn run_foreground(shared: &Shared) {
                 let region = request.region;
                 let native = (region.width, region.height);
                 let output = request.max_size.map_or(native, |target| wic::fit(native, target));
-                let backing = shared.state().native.clone().filter(|n| n.id == j.id && n.epoch == j.epoch);
                 let ok = region.width != 0
                     && region.height != 0
                     && output.0 <= 16384
@@ -445,8 +463,6 @@ fn run_foreground(shared: &Shared) {
                     && u64::from(output.0) * u64::from(output.1) <= 32 * 1024 * 1024;
                 let pixels = if !ok {
                     None
-                } else if let Some(b) = backing.filter(|_| output == native) {
-                    b.crop(region)
                 } else {
                     codec.as_ref().ok().and_then(|c| c.open(&j.path).and_then(|f| c.decode(&f, Some(region), request.max_size, 0)).ok())
                 };
@@ -489,7 +505,8 @@ fn run_background(shared: &Shared) {
                     let _ = shared.tx.send(msg);
                 }
             }
-            Background::Native(j) => {
+            Background::Whole(j) => {
+                // (read a batch of rows at a time: a photo left meanwhile stops at the next)
                 let current = || {
                     let s = shared.state();
                     s.matches(&j) && s.latest == Some((j.id, j.epoch))
@@ -497,17 +514,21 @@ fn run_background(shared: &Shared) {
                 if !current() {
                     continue;
                 }
-                let Some(c) = codec.as_ref().ok() else { continue };
-                let Ok(f) = c.open(&j.path) else { continue };
-                if u64::from(f.raw_size.0) * u64::from(f.raw_size.1) > NATIVE_BUDGET / 4 {
+                let image = codec.as_ref().ok().and_then(|c| {
+                    let f = c.open(&j.path).ok()?;
+                    if !whole_fits(f.size()) {
+                        return None;
+                    }
+                    Some(c.native(&f, current).ok()?.oriented(f.orientation, current)?.render().photo())
+                });
+                if !current() {
                     continue;
                 }
-                if let Ok(pixels) = c.native(&f, current) {
-                    let mut s = shared.state();
-                    if s.matches(&j) && s.latest == Some((j.id, j.epoch)) {
-                        s.native = Some(Arc::new(Backing { id: j.id, epoch: j.epoch, orientation: f.orientation, pixels }));
-                    }
-                }
+                let msg = match image {
+                    Some(image) => Msg::Whole { id: j.id, path: j.path, image: Arc::new(image) },
+                    None => Msg::NoWhole { id: j.id, path: j.path },
+                };
+                let _ = shared.tx.send(msg);
             }
         }
     }

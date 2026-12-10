@@ -36,6 +36,8 @@ pub struct ImageId(pub usize);
 pub(crate) struct RenderImageParams {
     pub(crate) image_id: ImageId,
     pub(crate) frame_index: usize,
+    /// Skyleaf patch: a photo, kept in a texture of its own with smaller copies of itself.
+    pub(crate) photo: bool,
 }
 
 /// A cached and processed image, in BGRA format
@@ -45,6 +47,8 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    /// Skyleaf patch: see `RenderImage::photo`.
+    pub(crate) photo: bool,
 }
 
 impl PartialEq for RenderImage {
@@ -64,6 +68,28 @@ impl RenderImage {
             id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            photo: false,
+        }
+    }
+
+    /// Skyleaf patch: marks a whole photo. On Windows it gets a texture of its own with a chain of
+    /// smaller copies (so it can be drawn far smaller than it is without shimmer), and its
+    /// pixels are handed to the GPU a part with each `Window::paint_photo` call rather than
+    /// all in one frame.
+    pub fn photo(mut self) -> Self {
+        self.photo = true;
+        self
+    }
+
+    /// Skyleaf patch: stands for this image once a window's texture holds its pixels: the same
+    /// texture, but no pixels of its own. Keep it instead of the image to give the memory back.
+    /// (If the window loses its textures, `Window::paint_photo` then reports a size of 1 x 1.)
+    pub fn stand_in(&self) -> Self {
+        Self {
+            id: self.id,
+            scale_factor: self.scale_factor,
+            data: smallvec::smallvec![Frame::new(image::RgbaImage::new(1, 1))],
+            photo: self.photo,
         }
     }
 
