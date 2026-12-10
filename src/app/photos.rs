@@ -914,6 +914,7 @@ impl Reader {
                 cx,
             );
         } else {
+            self.finish_page_glide();
             self.scroll_to(
                 (self.t.scroll.0, if last { f64::MAX } else { 0. }),
                 true,

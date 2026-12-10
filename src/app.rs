@@ -1391,7 +1391,9 @@ impl Reader {
         if self.t.photo.is_some() {
             self.drop_photo();
         }
-        // (a PDF opens with its whole page in view)
+        // (a PDF opens with its whole page in view; a zoom still gliding lands first, or its
+        // end would put the fit back)
+        self.finish_page_glide();
         if !self.clean {
             (self.t.fit, self.t.zoom) = (Fit::Page, 1.0);
         }
@@ -1667,7 +1669,8 @@ impl Reader {
                 self.worker.rects(RectsJob { id: self.t.find.id, doc: self.t.doc_id, page: p, hits });
             }
         }
-        let Some((p, i)) = self.t.find.current.filter(|_| self.t.find.reveal) else { return };
+        // (once a zoom's glide has landed: a scroll started on the way would be lost)
+        let Some((p, i)) = self.t.find.current.filter(|_| self.t.find.reveal && self.page_glide.is_none()) else { return };
         let Some(page) = l.pages.get(p as usize).copied() else { return };
         let (vw, vh) = self.view_dev();
         let margin = (48.0 * self.scale) as f64;
@@ -1831,6 +1834,7 @@ impl Reader {
     fn follow(&mut self, target: Target, cx: &mut Context<Self>) {
         match target {
             Target::Page { page, y } => {
+                self.finish_page_glide();
                 let Some((_, l)) = &self.t.layout else { return };
                 let Some(p) = l.pages.get(page as usize).copied() else { return };
                 let top = (self.margin_top() * self.scale) as f64;
@@ -2582,6 +2586,8 @@ impl Reader {
 
     /// Scroll by (dx, dy) device pixels; `smooth` glides there (wheel notches, keys).
     fn scroll_by(&mut self, dx: f64, dy: f64, smooth: bool, cx: &mut Context<Self>) {
+        // (a zoom still gliding lands first: the scroll is from where the pages will be)
+        self.finish_page_glide();
         let from = if smooth { self.t.target.unwrap_or(self.t.scroll) } else { self.t.scroll };
         self.scroll_to((from.0 + dx, from.1 + dy), smooth, cx);
     }
@@ -2803,6 +2809,7 @@ impl Reader {
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.finish_page_glide();
         let Some((_, l)) = &self.t.layout else { return };
         let Some(p) = l.pages.get(page) else { return };
         let y = p.y as f64 - (self.margin_top() * self.scale) as f64;
@@ -3057,6 +3064,7 @@ impl Reader {
     fn on_bar_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         // (the press is the bar's: the page under it would take it for a pan and drop the thumb)
         cx.stop_propagation();
+        self.finish_page_glide();
         let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
         let y = f32::from(ev.position.y) - self.top_h();
         if y >= bar.top && y <= bar.top + bar.len {
