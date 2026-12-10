@@ -1034,28 +1034,24 @@ impl Reader {
     }
 
     fn save_window(&mut self, window: &Window) {
-        if let Some((width, height, maximized)) = self.clean_saved_bounds() {
-            self.settings.width = width;
-            self.settings.height = height;
-            self.settings.maximized = maximized;
-        } else {
-            self.fit_reported();
-            // (maximized: the size it goes back to)
+        self.fit_reported();
+        // (in clean view: the window as it was before it; maximized: the size it goes back to)
+        let (w, h, maximized) = self.clean_saved_bounds().unwrap_or_else(|| {
             let (b, maximized) = match window.window_bounds() {
                 WindowBounds::Windowed(b) => (b, false),
                 WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
             };
-            let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
-            // (a size other than the one it opened at is the user's)
-            if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
-                self.settings.sized = true;
-            }
-            if self.settings.sized {
-                self.settings.width = w;
-                self.settings.height = h;
-            }
-            self.settings.maximized = maximized;
+            (b.size.width.into(), b.size.height.into(), maximized)
+        });
+        // (a size other than the one it opened at is the user's)
+        if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
+            self.settings.sized = true;
         }
+        if self.settings.sized {
+            self.settings.width = w;
+            self.settings.height = h;
+        }
+        self.settings.maximized = maximized;
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
         self.remember_position();
