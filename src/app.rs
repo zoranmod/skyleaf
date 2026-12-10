@@ -199,8 +199,8 @@ const LINE: f32 = 33.0;
 /// Wheel notches closer together than this make one run (it speeds up while it lasts).
 const WHEEL_RUN: Duration = Duration::from_millis(220);
 
-/// How much one notch of the wheel zooms a photo, as a power of two (about a fifth larger).
-const WHEEL_ZOOM: f32 = 0.2475;
+/// How much one notch of the wheel zooms a photo or the pages (with Ctrl): a tenth, at once.
+const WHEEL_STEP: f32 = 1.1;
 
 /// The lines Windows scrolls for one notch of the wheel (a wheel event's lines are the notches
 /// turned times this).
@@ -312,8 +312,9 @@ struct PageGlide {
 
 /// Sharp tiles are held back at most this long after a zoom (then they show as they come).
 const TILES_HOLD: Duration = Duration::from_millis(400);
-/// A touchpad's zooming counts as over this long after its last move (its tiles are asked for then).
-const PINCH_REST: Duration = Duration::from_millis(250);
+/// The wheel's or a touchpad's zooming counts as over this long after its last move (its tiles
+/// are asked for then), as Skyshot's pins.
+const PINCH_REST: Duration = Duration::from_millis(120);
 /// A window being sized (a fit following it) counts as at rest this long after its last change.
 const RESIZE_REST: Duration = Duration::from_millis(120);
 
@@ -2879,16 +2880,12 @@ impl Reader {
     fn on_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.clean_open_pending() { return }
         if self.t.photo.is_some() {
-            let Some((notches, fine)) = self.wheel_notches(ev) else { return };
-            let factor = 2.0_f32.powf(notches * WHEEL_ZOOM);
+            let Some((notches, _)) = self.wheel_notches(ev) else { return };
+            // The wheel (a notch, or a touchpad's part of one) zooms at once, a tenth a notch,
+            // as Skyshot's pins do: no glide, so the photo never lags behind the hand.
+            let factor = WHEEL_STEP.powf(notches);
             let at = self.photo_pointer(ev.position);
-            // a mouse's notch is a step the photo glides to (several in a row are one glide,
-            // turned as they come); a touchpad is followed at once, as fingers on the photo
-            if fine {
-                self.photo_zoom_by(factor, at, cx);
-            } else {
-                self.photo_zoom(self.zoom_goal() * factor, Some(at), cx);
-            }
+            self.photo_zoom_by(factor, at, cx);
             return;
         }
         if self.t.doc.is_none() {
@@ -2898,18 +2895,14 @@ impl Reader {
         let (dx, dy) = (f32::from(d.x), f32::from(d.y));
         let turn = self.wheel_notches(ev);
         if ev.modifiers.control {
-            if let Some((notches, fine)) = turn {
-                // (a notch: a tenth larger, as before)
-                let factor = 1.1f32.powf(notches * 0.99);
+            if let Some((notches, _)) = turn {
+                // (at once, a tenth a notch, as for photos: the pages stretched until the wheel rests)
+                let factor = WHEEL_STEP.powf(notches);
                 let at = (
                     ((f32::from(ev.position.x) - self.left) * self.scale) as f64,
                     ((f32::from(ev.position.y) - self.top_h()) * self.scale) as f64,
                 );
-                if fine {
-                    self.zoom_by(factor, at, cx);
-                } else {
-                    self.zoom_to(self.zoom_goal() * factor, Some(at), cx);
-                }
+                self.zoom_by(factor, at, cx);
             }
             return;
         }

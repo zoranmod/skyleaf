@@ -81,8 +81,8 @@ pub(super) fn spring(e: f64, v: f64, dt: f64) -> (f64, f64) {
 pub(super) fn at_rest(e_px: f64, v_px: f64) -> bool {
     e_px.abs() < REST_PX && v_px.abs() < REST_SPEED
 }
-/// A touchpad's own zooming counts as over this long after its last move.
-const DIRECT_REST: Duration = Duration::from_millis(250);
+/// The wheel's or a touchpad's zooming counts as over this long after its last move.
+const DIRECT_REST: Duration = Duration::from_millis(120);
 
 /// The screen's refresh time in seconds, if Windows says.
 fn refresh_interval() -> Option<f32> {
