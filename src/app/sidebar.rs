@@ -85,8 +85,6 @@ impl Reader {
         let dt = self.sidebar_step.map(|l| (now - l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
         self.sidebar_step = Some(now);
         self.sidebar_t = if target > self.sidebar_t { (self.sidebar_t + dt / SLIDE).min(1.0) } else { (self.sidebar_t - dt / SLIDE).max(0.0) };
-        // (the document keeps its place while the column pushes it)
-        self.wanted.clear();
         window.request_animation_frame();
     }
 

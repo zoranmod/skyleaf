@@ -228,7 +228,9 @@ impl Reader {
         let paper_width = (width - 2.0 * INSET).max(1.0).floor();
         let has_outline = self.t.side.outline.as_ref().is_some_and(|items| !items.is_empty());
         let contents = has_outline && self.t.side.contents;
-        let (hovered, progress) = (self.t.side.hovered, self.t.side.t);
+        // (the sidebar's column slides as a whole, its list with it: only clean view's own
+        // floating strip fades in and out)
+        let (hovered, progress) = (self.t.side.hovered, if flown && !self.clean { 1.0 } else { self.t.side.t });
         let eased = progress * progress * (3.0 - 2.0 * progress);
         let slide = (1.0 - eased) * 15.0;
         let list = if contents {
