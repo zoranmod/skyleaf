@@ -19,11 +19,6 @@ pub const TILE: i32 = 1024;
 
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 8.0;
-/// What − and + step through (as Edge and Acrobat do).
-pub const STEPS: [f32; 19] = [
-    0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageBox {
     pub x: i32,
@@ -117,8 +112,10 @@ pub fn ladder_step(zoom: f32, dir: i32, fit: Option<f32>) -> (f32, bool) {
         .filter(|&s| fit.is_none_or(|f| (s / f - 1.0).abs() > 0.02))
         .map(|s| (s, false))
         .collect();
+    // (as it is: a large photo fits below MIN_ZOOM, and a stop above its fit that still said
+    // "fit" would hold + there)
     if let Some(f) = fit {
-        stops.push((f.clamp(MIN_ZOOM, MAX_ZOOM), true));
+        stops.push((f, true));
     }
     stops.sort_by(|a, b| a.0.total_cmp(&b.0));
     let eps = zoom * 0.005;
@@ -128,16 +125,6 @@ pub fn ladder_step(zoom: f32, dir: i32, fit: Option<f32>) -> (f32, bool) {
         stops.iter().rev().copied().find(|&(s, _)| s < zoom - eps)
     };
     next.unwrap_or(if dir > 0 { (zoom.max(MAX_ZOOM), false) } else { (zoom.min(MIN_ZOOM.max(LADDER[0])), false) })
-}
-
-/// The next step up (`dir` > 0) or down from `zoom`.
-pub fn step(zoom: f32, dir: i32) -> f32 {
-    let eps = 0.004;
-    if dir > 0 {
-        STEPS.iter().copied().find(|&s| s > zoom + eps).unwrap_or(MAX_ZOOM)
-    } else {
-        STEPS.iter().rev().copied().find(|&s| s < zoom - eps).unwrap_or(MIN_ZOOM)
-    }
 }
 
 impl Layout {
@@ -246,6 +233,9 @@ mod ladder_tests {
         // no fit level: the plain ladder; off-ladder zooms go to the next stop
         assert_eq!(ladder_step(0.87, 1, None), (1.0, false));
         assert_eq!(ladder_step(0.87, -1, None), (0.75, false));
+        // a panorama that fits at 6 %: up from there is the ladder's first stop, and back
+        assert_eq!(ladder_step(0.06, 1, Some(0.06)), (0.15, false));
+        assert_eq!(ladder_step(0.15, -1, Some(0.06)), (0.06, true));
     }
 }
 
@@ -338,16 +328,6 @@ mod tests {
         let z = fit_page(A4, 1000.0, 800.0);
         assert!(page_px(A4, z, 1.0).1 <= 800 - 84);
         assert_eq!(fit_width(&[A4], 0.0), MIN_ZOOM);
-    }
-
-    #[test]
-    fn steps_up_and_down() {
-        assert_eq!(step(1.0, 1), 1.1);
-        assert_eq!(step(1.0, -1), 0.9);
-        assert_eq!(step(1.03, -1), 1.0);
-        assert_eq!(step(1.03, 1), 1.1);
-        assert_eq!(step(8.0, 1), MAX_ZOOM);
-        assert_eq!(step(0.1, -1), MIN_ZOOM);
     }
 
     #[test]
