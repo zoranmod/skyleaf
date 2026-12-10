@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::*;
 
 /// How far a pinned window fades while the pointer is elsewhere (of 255).
-// (about four fifths: the work beneath shows through a little, the page stays readable)
+// (about nine tenths: the work beneath shows through a little, the page stays readable)
 const GHOST: u8 = 230;
 /// The grip shows while the pointer is this close to the top (logical px).
 const GRIP_ZONE: f32 = 56.0;

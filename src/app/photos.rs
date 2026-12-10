@@ -928,18 +928,20 @@ impl Reader {
     /// − and +: the next stop on the zoom ladder, with "the whole page / photo" as a stop of its
     /// own (landing on it stays fitted as the window changes).
     pub(super) fn zoom_step(&mut self, direction: i32, cx: &mut Context<Self>) {
-        let fit = self.fit_level();
+        match self.next_stop(direction) {
+            Some((_, true)) => self.set_fit(Fit::Page, cx),
+            Some((z, false)) => self.zoom_to(z, None, cx),
+            // (no stop further that way: nothing changes, and a fit stays a fit)
+            None => {}
+        }
+    }
+
+    /// Where − (`direction` < 0) or + would take the zoom: the stop and whether it is the fit;
+    /// `None` when there is no stop further that way (the buttons show it).
+    pub(super) fn next_stop(&self, direction: i32) -> Option<(f32, bool)> {
         let goal = self.zoom_goal();
-        let (z, is_fit) = layout::ladder_step(goal, direction, fit);
-        // (no stop further that way: nothing changes, and a fit stays a fit)
-        if !is_fit && (z - goal).abs() <= goal * 0.005 {
-            return;
-        }
-        if is_fit {
-            self.set_fit(Fit::Page, cx);
-        } else {
-            self.zoom_to(z, None, cx);
-        }
+        let (z, is_fit) = layout::ladder_step(goal, direction, self.fit_level());
+        (is_fit || (z - goal).abs() > goal * 0.005).then_some((z, is_fit))
     }
 
     /// The zoom at which the whole page (or photo) fits the view now, if there is one.

@@ -4009,11 +4009,11 @@ impl Reader {
                 if photo.is_some() { "Fit photo (Ctrl+9)" } else { "Fit page (Ctrl+9)" }.into(),
                 |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 28.0, 28.0, self.t.zoom > if photo.is_some() { 0.0001 } else { layout::MIN_ZOOM + 0.001 }, false, "Smaller (Ctrl −)".into(),
+            .child(self.ghost("smaller", t, 28.0, 28.0, self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
                 sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
             .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
-            .child(self.ghost("larger", t, 28.0, 28.0, self.t.zoom < if photo.is_some() { 16.0 } else { layout::MAX_ZOOM - 0.001 }, false, "Larger (Ctrl +)".into(),
+            .child(self.ghost("larger", t, 28.0, 28.0, self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
                 sign("plus"), cx, |this, _, cx| this.zoom_step(1, cx)))
             .child(sep())
             .child(if photo.is_some() {
