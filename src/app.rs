@@ -297,7 +297,9 @@ fn rot_rect(q: u8, r: [f32; 4]) -> [f32; 4] {
 /// the tiles there are, scaled; the tiles of where it lands are asked for when it starts.
 struct PageGlide {
     doc: u64,
-    from: f32,
+    /// Where it is, in 1 / zoom, and how fast that moves (per second; kept when a new step turns it).
+    now: f64,
+    vel: f64,
     to: f32,
     anchor: Anchor,
     /// How it ends: free at `to`, or in a fit (whose zoom `to` is).
@@ -2707,13 +2709,19 @@ impl Reader {
             self.t.fit = fit;
             self.t.anchor = Some(anchor);
         } else {
+            // (one running goes on at its speed)
+            let (vel, clock) = match self.page_glide.take() {
+                Some(g) if g.doc == self.t.doc_id && g.view == self.view => (g.vel, g.clock),
+                _ => (0.0, photos::GlideClock::new()),
+            };
             self.page_glide = Some(PageGlide {
                 doc: self.t.doc_id,
-                from,
+                now: 1.0 / f64::from(from.max(0.0001)),
+                vel,
                 to: zoom,
                 anchor,
                 fit,
-                clock: photos::GlideClock::new(),
+                clock,
                 view: self.view,
                 rest: None,
             });
@@ -2758,7 +2766,15 @@ impl Reader {
             return false;
         }
         // (the window changed under it: it lands at once, and a fit is worked out for the new size)
-        let (k, last) = if g.view != self.view { (1.0, true) } else { g.clock.tick() };
+        let b = 1.0 / f64::from(g.to.max(0.0001));
+        let last = g.view != self.view || {
+            let (e, v) = photos::spring(g.now - b, g.vel, g.clock.tick());
+            g.now = b + e;
+            g.vel = v;
+            // (how far off and how fast, in screen pixels across the view)
+            let px = f64::from(self.view.0 * self.scale) / b;
+            photos::at_rest(e * px, v * px)
+        };
         self.t.anchor = Some(g.anchor);
         self.t.target = None;
         if last {
@@ -2768,10 +2784,9 @@ impl Reader {
             self.page_glide = None;
             return true;
         }
-        let (a, b) = (1.0 / f64::from(g.from), 1.0 / f64::from(g.to));
-        self.t.zoom = (1.0 / (a + (b - a) * k)) as f32;
+        self.t.zoom = (1.0 / g.now) as f32;
         self.t.fit = Fit::Free;
-        trace::zoom(|| format!("pages glide {k:.4} zoom {:.5}", self.t.zoom));
+        trace::zoom(|| format!("pages glide zoom {:.5}", self.t.zoom));
         window.request_animation_frame();
         true
     }

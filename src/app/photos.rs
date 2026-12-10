@@ -57,9 +57,30 @@ impl PhotoView {
     }
 }
 
-/// How long a zoom takes to glide to its new size (seconds), whatever the step: as macOS
-/// Preview's, measured at 170 ms to within half a percent of the end.
-pub(super) const GLIDE: f32 = 0.18;
+/// About how long a zoom takes to come to rest at its new size (seconds), whatever the step.
+pub(super) const GLIDE: f32 = 0.23;
+/// How briskly a zoom follows where it is going (1/s): a critically damped spring, half way in
+/// about 45 ms and to within half a pixel in about 230 ms. It keeps its speed when a new step
+/// comes, so wheel notches in a row are one even movement rather than a jolt each.
+const SPRING: f64 = 38.0;
+/// A zoom lands once it is within this many screen pixels of where it goes and slower than
+/// `REST_SPEED` pixels a second.
+const REST_PX: f64 = 0.5;
+const REST_SPEED: f64 = 30.0;
+
+/// One frame (`dt` seconds) of a critically damped spring: how far from its goal (`e`) and how
+/// fast (`v`) it is after it. Exact, whatever the frame's length.
+pub(super) fn spring(e: f64, v: f64, dt: f64) -> (f64, f64) {
+    let w = SPRING;
+    let c = v + w * e;
+    let k = (-w * dt).exp();
+    ((e + c * dt) * k, (v - w * c * dt) * k)
+}
+
+/// Whether a spring this far off and this fast (in screen pixels) has come to rest.
+pub(super) fn at_rest(e_px: f64, v_px: f64) -> bool {
+    e_px.abs() < REST_PX && v_px.abs() < REST_SPEED
+}
 /// A touchpad's own zooming counts as over this long after its last move.
 const DIRECT_REST: Duration = Duration::from_millis(250);
 
@@ -76,19 +97,17 @@ fn refresh_interval() -> Option<f32> {
 /// give or take when their drawing began; counting whole refreshes keeps the steps as even as
 /// the frames on the screen are (a late frame counts for as many as it took).
 pub(super) struct GlideClock {
-    run: f32,
     last: Option<Instant>,
     interval: Option<f32>,
 }
 
 impl GlideClock {
     pub(super) fn new() -> Self {
-        Self { run: 0.0, last: None, interval: refresh_interval() }
+        Self { last: None, interval: refresh_interval() }
     }
 
-    /// Moves on by this frame. How far along the glide is (0 to 1, eased out: quick at first,
-    /// settling at the end), and whether this is its last frame.
-    pub(super) fn tick(&mut self) -> (f64, bool) {
+    /// Moves on by this frame: its length in seconds.
+    pub(super) fn tick(&mut self) -> f64 {
         let now = Instant::now();
         let frame = self.interval.unwrap_or(1.0 / 60.0);
         let mut dt = self.last.map_or(frame, |last| (now - last).as_secs_f32());
@@ -99,9 +118,7 @@ impl GlideClock {
             }
         }
         self.last = Some(now);
-        self.run += dt.min(0.1);
-        let t = f64::from((self.run / GLIDE).min(1.0));
-        (1.0 - (1.0 - t) * (1.0 - t), self.run >= GLIDE - 0.0005)
+        f64::from(dt.min(0.1))
     }
 }
 
@@ -110,7 +127,8 @@ impl GlideClock {
 /// smaller than the pane): from where it was to where it will rest, evenly. So a step to four
 /// times the size is as calm as one to a third more, and the point zoomed about stays put.
 pub(super) struct ZoomGlide {
-    from: [f64; 4],
+    /// How fast `now` moves (per second): kept when a new step turns the glide.
+    vel: [f64; 4],
     to: [f64; 4],
     now: [f64; 4],
     /// The zoom and scroll it ends at, and whether it ends fitted to the window.
@@ -667,7 +685,13 @@ impl Reader {
         let still = (0..4).all(|i| ((from[i] - to[i]) * px).abs() < 0.01);
         trace::zoom(|| format!("glide to {goal:.5} from {:.5}{}", f64::from(viewport.0) / from[2], if still { " (there)" } else { "" }));
         self.t.target = None;
-        self.zoom_glide = Some(ZoomGlide { from, to, now: from, goal, scroll, fit, clock: GlideClock::new(), viewport, about, direct: None });
+        // (one running goes on at its speed; a touchpad's zooming stops where the fingers left it)
+        let (vel, clock) = match self.zoom_glide.take() {
+            Some(g) if g.direct.is_none() && g.viewport == viewport => (g.vel, g.clock),
+            _ => ([0.; 4], GlideClock::new()),
+        };
+        let still = still && vel.iter().all(|v| (v * px).abs() < REST_SPEED);
+        self.zoom_glide = Some(ZoomGlide { vel, to, now: from, goal, scroll, fit, clock, viewport, about, direct: None });
         if still {
             self.finish_glide();
         }
@@ -726,17 +750,23 @@ impl Reader {
             }
             return;
         }
-        let (k, last) = g.clock.tick();
-        if last {
+        let dt = g.clock.tick();
+        // (screen pixels to the photo's)
+        let px = f64::from(viewport.0) / g.to[2];
+        let mut rest = true;
+        for i in 0..4 {
+            let (e, v) = spring(g.now[i] - g.to[i], g.vel[i], dt);
+            g.now[i] = g.to[i] + e;
+            g.vel[i] = v;
+            rest &= at_rest(e * px, v * px);
+        }
+        if rest {
             trace::zoom(|| format!("glide ends {:.5}", g.goal));
             self.finish_glide();
             return;
         }
-        for i in 0..4 {
-            g.now[i] = g.from[i] + (g.to[i] - g.from[i]) * k;
-        }
         let now = g.now;
-        trace::zoom(|| format!("glide {k:.4} zoom {:.5}", f64::from(viewport.0) / now[2]));
+        trace::zoom(|| format!("glide zoom {:.5}", f64::from(viewport.0) / now[2]));
         window.request_animation_frame();
         self.follow_view(native, viewport, now);
     }
@@ -827,7 +857,7 @@ impl Reader {
         let r = [hold(now[0], now[2], at.0 / vw, w, native.0), hold(now[1], now[3], at.1 / vh, h, native.1), w, h];
         trace::zoom(|| format!("touchpad zoom {zoom:.5}"));
         self.zoom_glide = Some(ZoomGlide {
-            from: r,
+            vel: [0.; 4],
             to: r,
             now: r,
             goal: zoom,
