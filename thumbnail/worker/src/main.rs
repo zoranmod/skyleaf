@@ -85,7 +85,24 @@ fn remote_stream(name: &str) -> bool {
     false
 }
 
-fn read_input(stream: &IStream) -> Result<Vec<u8>> {
+/// Fills `out` from `pos`. A Shell stream may return fewer bytes than asked.
+fn read_at(stream: &IStream, pos: u64, out: &mut [u8]) -> Result<()> {
+    unsafe { stream.Seek(pos as i64, STREAM_SEEK_SET, None)? };
+    let mut total = 0;
+    while total < out.len() {
+        let count = (out.len() - total).min(64 * 1024) as u32;
+        let mut n = 0;
+        unsafe { stream.Read(out[total..].as_mut_ptr().cast(), count, Some(&mut n)) }.ok()?;
+        if n == 0 || n > count {
+            return Err(E_FAIL.into());
+        }
+        total += n as usize;
+    }
+    Ok(())
+}
+
+/// The length of a local, non-empty stream.
+fn input_len(stream: &IStream) -> Result<u64> {
     let mut stat = STATSTG::default();
     unsafe {
         if stream.Stat(&mut stat, STATFLAG_DEFAULT).is_err() {
@@ -98,34 +115,31 @@ fn read_input(stream: &IStream) -> Result<Vec<u8>> {
                 return Err(E_INVALIDARG.into());
             }
         }
-        if stat.cbSize == 0 || stat.cbSize > protocol::MAX_INPUT {
-            return Err(E_INVALIDARG.into());
-        }
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(stat.cbSize as usize)
-        .map_err(|_| Error::from(E_OUTOFMEMORY))?;
-    data.resize(stat.cbSize as usize, 0);
-    let mut total = 0;
-    while total < data.len() {
-        let count = (data.len() - total).min(64 * 1024) as u32;
-        let mut n = 0;
-        unsafe { stream.Read(data[total..].as_mut_ptr().cast(), count, Some(&mut n)) }.ok()?;
-        if n == 0 || n > count {
-            return Err(E_FAIL.into());
-        }
-        total += n as usize;
+    if stat.cbSize == 0 {
+        return Err(E_INVALIDARG.into());
     }
-    Ok(data)
+    Ok(stat.cbSize)
 }
 
-fn render(bytes: &[u8], edge: u32) -> Result<(Pixels, u32)> {
-    if bytes[..bytes.len().min(1024)].windows(5).any(|t| t == b"%PDF-") {
-        return pdf::first_page(bytes, edge).map(|p| (p, 1));
+/// A PDF is read page by page from the stream and may be large. A photo is
+/// decoded from memory, so it must fit within `MAX_INPUT`.
+fn render(stream: &IStream, len: u64, edge: u32) -> Result<(Pixels, u32)> {
+    let mut head = [0u8; 1024];
+    let head = &mut head[..len.min(1024) as usize];
+    read_at(stream, 0, head)?;
+    if head.windows(5).any(|t| t == b"%PDF-") {
+        return pdf::first_page(stream, len, edge).map(|p| (p, 1));
     }
+    if len > protocol::MAX_INPUT {
+        return Err(E_INVALIDARG.into());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len as usize).map_err(|_| Error::from(E_OUTOFMEMORY))?;
+    bytes.resize(len as usize, 0);
+    read_at(stream, 0, &mut bytes)?;
     let codec = wic::Codec::new()?;
-    let frame = codec.open_bytes(bytes)?;
+    let frame = codec.open_bytes(&bytes)?;
     let (w, h) = frame.size();
     if u64::from(w) * u64::from(h) > 120_000_000 {
         return Err(E_INVALIDARG.into());
@@ -190,9 +204,9 @@ fn run() -> Result<()> {
     let packet = unsafe { std::slice::from_raw_parts(ptr.add(16), packet_len) };
     let packed = unsafe { SHCreateMemStream(Some(packet)) }.ok_or(E_OUTOFMEMORY)?;
     let source: IStream = unsafe { CoUnmarshalInterface(&packed) }?;
-    let data = read_input(&source)?;
+    let len = input_len(&source)?;
+    let (pixels, mode) = render(&source, len, edge)?;
     drop(source);
-    let (pixels, mode) = render(&data, edge)?;
     if pixels.width == 0
         || pixels.height == 0
         || pixels.width > edge
