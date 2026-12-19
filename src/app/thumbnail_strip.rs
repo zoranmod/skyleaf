@@ -8,13 +8,18 @@ use super::*;
 
 pub(super) const WIDTH: f32 = 124.0;
 const MAX_HEIGHT: f32 = 132.0;
-const ROW_GAP: f32 = 9.0;
+/// The space between sheets: room for the plate round the page shown (6 beyond it, Preview's).
+const ROW_GAP: f32 = 14.0;
 const INSET: f32 = 8.0;
 const SWITCH_HEIGHT: f32 = 21.0;
+/// The page number under each sheet in the sidebar, and the gap above it (Preview's plate holds
+/// both).
+const NUMBER_HEIGHT: f32 = 16.0;
+const NUMBER_GAP: f32 = 4.0;
 
 pub(super) struct SheetList {
     rows: ListState,
-    dimensions: (usize, u32, bool),
+    dimensions: (usize, u32, bool, bool),
     followed: Option<usize>,
 }
 
@@ -26,8 +31,8 @@ fn sheet_size((w, h): (f32, f32), turned: bool, width: f32) -> (f32, f32) {
 
 /// Follow the document without measuring the entire list. Only the half-viewport before
 /// the current sheet is needed, even when the reader jumps straight to the last page.
-fn centered(pages: &[(f32, f32)], current: usize, turned: bool, width: f32, height: f32) -> ListOffset {
-    let row_height = |i| sheet_size(pages[i], turned, width).1 + ROW_GAP;
+fn centered(pages: &[(f32, f32)], current: usize, turned: bool, width: f32, height: f32, extra: f32) -> ListOffset {
+    let row_height = |i| sheet_size(pages[i], turned, width).1 + ROW_GAP + extra;
     let mut i = current;
     let mut remaining = ((height - row_height(i)) * 0.5).max(0.0);
     while remaining > 0.0 && i > 0 {
@@ -42,7 +47,7 @@ impl Reader {
     /// contents. Both views share a top edge so their hover switch stays under the pointer.
     pub(super) fn strip_vertical(&self, width: f32, available: f32) -> (f32, f32) {
         if let Some(photo) = &self.t.photo {
-            let row_height = (width - INSET * 2.).clamp(1., 93.) + 7.;
+            let row_height = (width - INSET * 2.).clamp(1., 93.) + 9.;
             let height = (photo.folder.len() as f32 * row_height + INSET * 2.).min(available).max(1.);
             return (((available - height) * 0.5).max(0.), height);
         }
@@ -50,7 +55,7 @@ impl Reader {
         let width = (width - 2.0 * INSET).max(1.0).floor();
         let turned = self.t.rot % 2 == 1;
         let mut pages_height = 2.0 * INSET;
-        for &page in &doc.pages {
+        for &page in doc.pages.iter() {
             pages_height += sheet_size(page, turned, width).1 + ROW_GAP;
             if pages_height >= available {
                 break;
@@ -82,10 +87,11 @@ impl Reader {
         let image = self.thumbnail_image(i, device, self.look(), missing);
         let radius = px(5.0_f32.min(w / 4.0).min(h / 4.0));
         let current = i == self.current_page();
-        let accent = t.accent_fg;
+        // the sidebar numbers its pages under the sheets; clean view's free sheets keep the
+        // number on the sheet, under the pointer (there is no plate to hold it)
+        let numbered = self.sidebar_docked();
         let sheet = div()
             .id(("clean-sheet", i))
-            .group("clean-sheet")
             .relative()
             .w(px(w))
             .h(px(h))
@@ -107,7 +113,6 @@ impl Reader {
                 },
             ])
             .when_some(image, |d, image| d.child(img(image).size_full().rounded(radius)))
-            .when(current, |d| d.child(div().absolute().inset_0().rounded(radius).border_1().border_color(accent)))
             .child(
                 div()
                     .absolute()
@@ -121,12 +126,41 @@ impl Reader {
                     .line_height(px(13.0))
                     .text_color(gpui::white())
                     .opacity(0.0)
-                    .group_hover("clean-sheet", |s| s.opacity(1.0))
+                    .when(!numbered, |d| d.group_hover("clean-sheet", |s| s.opacity(1.0)))
                     .child((i + 1).to_string()),
             )
             .cursor(CursorStyle::PointingHand)
             .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.go_to_page(i, cx)));
-        div().h(px(h + ROW_GAP)).w_full().flex().justify_center().items_center().child(sheet).into_any_element()
+        // the page shown on the quiet in-use plate, the one under the pointer on the hover
+        // tile (Preview's plate in the family's blue, Sky design D21)
+        // (the single-button tile: the row's softer one came out the same as the in-use plate)
+        let tile = t.hover_tile(false, true);
+        let plate = div()
+            .group("clean-sheet")
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .rounded(px(crate::theme::tokens::radius::CARD))
+            .when(current, |d| t.in_use_tile().on(d))
+            .when(!current, |d| d.hover(move |s| tile.on(s)))
+            .child(sheet)
+            .when(numbered, |d| {
+                d.child(
+                    div()
+                        .mt(px(NUMBER_GAP))
+                        .h(px(NUMBER_HEIGHT))
+                        .font_family(NUM_FONT)
+                        .text_size(px(12.0))
+                        .line_height(px(NUMBER_HEIGHT))
+                        .text_color(if current { t.text } else { t.text2 })
+                        .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .group_hover("clean-sheet", |s| s.text_color(t.text))
+                        .child((i + 1).to_string()),
+                )
+            });
+        let extra = if numbered { NUMBER_HEIGHT + NUMBER_GAP } else { 0.0 };
+        div().h(px(h + ROW_GAP + extra)).w_full().flex().justify_center().items_center().child(plate).into_any_element()
     }
 
     fn sheet_list(&mut self, t: &Theme, scale: f32, width: f32, height: f32, flown: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -137,7 +171,8 @@ impl Reader {
             return div().into_any_element();
         }
         let turned = self.t.rot % 2 == 1;
-        let key = (n, width.to_bits(), turned);
+        let numbered = self.sidebar_docked();
+        let key = (n, width.to_bits(), turned, numbered);
         let sheets = self.t.side.sheets.get_or_insert_with(|| SheetList {
             rows: ListState::new(n, ListAlignment::Top, px(MAX_HEIGHT)),
             dimensions: key,
@@ -151,7 +186,8 @@ impl Reader {
             sheets.followed = None;
         }
         if !self.t.side.hovered && sheets.followed != Some(current) {
-            sheets.rows.scroll_to(centered(&doc.pages, current.min(n - 1), turned, width, height));
+            let extra = if numbered { NUMBER_HEIGHT + NUMBER_GAP } else { 0.0 };
+            sheets.rows.scroll_to(centered(&doc.pages, current.min(n - 1), turned, width, height, extra));
             sheets.followed = Some(current);
         }
         let rows = sheets.rows.clone();
@@ -163,7 +199,7 @@ impl Reader {
         let requests = missing.clone();
         cx.defer(move |cx| {
             let _ = reader.update(cx, |r, _| {
-                if r.settings.thumbnails && r.t.doc_id == doc_id && r.t.side.t > 0.0 && ((r.clean && r.flown_out() == flown) || (!r.clean && flown && r.sidebar_docked())) {
+                if r.settings.thumbnails && r.t.doc_id == doc_id && r.t.side.t > 0.0 && (r.flown_out() || r.sidebar_docked()) == flown {
                     let mut batch = std::mem::take(&mut *requests.borrow_mut());
                     batch.sort_unstable_by_key(|entry: &ThumbnailRequest| entry.1);
                     batch.dedup_by_key(|entry| entry.1);
@@ -184,16 +220,17 @@ impl Reader {
             .filter_map(|i| items.get(i).map(|entry| (i, entry)))
             .map(|(i, entry)| {
                 let target = entry.target.clone();
-                let hover = t.pill;
+                let (here, tile) = (current == Some(i), t.hover_tile(false, false));
                 let label = div()
                     .min_w_0()
                     .px(px(6.0))
-                    .rounded(px(4.0))
+                    .rounded(px(crate::theme::tokens::radius::MENU_ITEM))
                     .truncate()
                     .bg(with_alpha(t.pill, 0.90))
-                    .text_color(if current == Some(i) { t.accent_fg } else { t.text })
-                    .font_weight(if current == Some(i) { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                    .child(entry.title.clone());
+                    .text_color(t.text)
+                    .font_weight(if here { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .when(here, |d| t.in_use_tile().on(d));
+                let label = label.child(entry.title.clone());
                 div()
                     .id(("clean-outline", i))
                     .h(px(24.0))
@@ -204,7 +241,7 @@ impl Reader {
                     .pr(px(3.0))
                     .text_size(px(11.0))
                     .cursor(CursorStyle::PointingHand)
-                    .child(label.hover(move |s| s.bg(hover)))
+                    .child(label.when(!here, |d| d.hover(move |s| tile.on(s))))
                     .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| {
                         if let Some(target) = target.clone() {
                             r.follow(target, cx);
@@ -228,9 +265,9 @@ impl Reader {
         let paper_width = (width - 2.0 * INSET).max(1.0).floor();
         let has_outline = self.t.side.outline.as_ref().is_some_and(|items| !items.is_empty());
         let contents = has_outline && self.t.side.contents;
-        // (the sidebar's column slides as a whole, its list with it: only clean view's own
-        // floating strip fades in and out)
-        let (hovered, progress) = (self.t.side.hovered, if flown && !self.clean { 1.0 } else { self.t.side.t });
+        // Docked and glass containers animate their whole list. Floating sheets fade individually.
+        let hovered = self.t.side.hovered;
+        let progress = if flown && !self.clean && !self.flown_out() { 1.0 } else { self.t.side.t };
         let eased = progress * progress * (3.0 - 2.0 * progress);
         let slide = (1.0 - eased) * 15.0;
         let list = if contents {
@@ -248,7 +285,7 @@ impl Reader {
                 .size_full()
                 .into_any_element()
         } else if self.t.photo.is_some() {
-            self.photo_sheet_list(t, scale, paper_width, cx)
+            self.photo_sheet_list(flown, t, scale, paper_width, cx)
         } else {
             self.sheet_list(t, scale, paper_width, (height - INSET * 2.0).max(1.0), flown, cx)
         };
@@ -259,7 +296,7 @@ impl Reader {
             .absolute()
             .top(px(top))
             .h(px(height))
-            .left(px(if flown { slide } else { -slide }))
+            .left(px(if flown && !self.flyout_right() { slide } else { -slide }))
             .w(px(width))
             .py(px(INSET))
             .opacity(eased)
@@ -281,7 +318,7 @@ impl Reader {
                         .flex()
                         .items_center()
                         .px(px(7.0))
-                        .rounded(px(7.0))
+                        .rounded(px(crate::theme::tokens::radius::CONTROL))
                         .bg(with_alpha(t.pill, 0.94))
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
@@ -309,7 +346,7 @@ mod tests {
         assert_eq!(sheet_size((200.0, 100.0), true, 108.0), (66.0, 132.0));
         assert_eq!(sheet_size((200.0, 100.0), true, 24.0), (24.0, 48.0));
         let pages = [(200.0, 100.0); 1000];
-        let top = centered(&pages, 760, false, 108.0, 5.0 * (54.0 + ROW_GAP));
+        let top = centered(&pages, 760, false, 108.0, 5.0 * (54.0 + ROW_GAP), 0.0);
         assert_eq!((top.item_ix, top.offset_in_item), (758, px(0.0)));
     }
 }

@@ -2,7 +2,7 @@ use crate::{AssetSource, DevicePixels, IsZero, Result, SharedString, Size};
 use resvg::tiny_skia::Pixmap;
 use std::{
     hash::Hash,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 /// When rendering SVGs, we render them at twice the size to get a higher-quality result.
@@ -27,6 +27,19 @@ pub enum SvgSize {
 
 impl SvgRenderer {
     pub fn new(asset_source: Arc<dyn AssetSource>) -> Self {
+        #[cfg(not(feature = "svg-text"))]
+        let options = usvg::Options::default();
+        #[cfg(feature = "svg-text")]
+        let options = Self::options_with_text();
+        Self {
+            asset_source,
+            usvg_options: Arc::new(options),
+        }
+    }
+
+    #[cfg(feature = "svg-text")]
+    fn options_with_text() -> usvg::Options<'static> {
+        use std::sync::LazyLock;
         static FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
@@ -41,16 +54,12 @@ impl SvgRenderer {
                 default_font_resolver(font, db)
             },
         );
-        let options = usvg::Options {
+        usvg::Options {
             font_resolver: usvg::FontResolver {
                 select_font: font_resolver,
                 select_fallback: usvg::FontResolver::default_fallback_selector(),
             },
             ..Default::default()
-        };
-        Self {
-            asset_source,
-            usvg_options: Arc::new(options),
         }
     }
 

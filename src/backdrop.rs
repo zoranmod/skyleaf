@@ -33,7 +33,8 @@ pub fn windows_build() -> u32 {
     if unsafe { RtlGetVersion(&mut info) } == 0 { info.dwBuildNumber } else { 0 }
 }
 
-fn transparency_on() -> bool {
+/// Windows' "Transparency effects" (off: floating panels are solid, DESIGN section 7).
+pub fn transparency_on() -> bool {
     read_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency").unwrap_or(1) == 1
 }
 

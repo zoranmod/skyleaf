@@ -1,4 +1,9 @@
 //! Image work is separate from PDFium. The photo threads start with the first photo.
+mod stream;
+mod jpeg_turn;
+mod png_turn;
+mod save;
+pub(crate) use save::{can_save_rotation, save_photo};
 #[cfg(test)]
 mod tests;
 mod wic;
@@ -13,7 +18,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     thread,
-
 };
 use windows::{
     Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -52,10 +56,9 @@ pub enum Msg {
     /// The whole photo will not come (it couldn't be read, or there is no memory for it).
     NoWhole { id: u64, path: PathBuf },
     Folder { id: u64, path: PathBuf, paths: Arc<Vec<PathBuf>>, index: usize },
-    Detail { id: u64, path: PathBuf, region: Region, image: Arc<RenderImage> },
-    Thumb { id: u64, path: PathBuf, image: Arc<RenderImage> },
+    Detail { id: u64, path: PathBuf, request: DetailRequest, image: Option<Arc<RenderImage>> },
+    Thumb { id: u64, path: PathBuf, edge: u32, image: Option<Arc<RenderImage>> },
     Failed { id: u64, path: PathBuf, stamp: Option<FileStamp>, message: String },
-    ThumbFailed { id: u64, path: PathBuf },
 }
 
 struct Pixels {
@@ -71,66 +74,63 @@ impl Pixels {
         let image = image::RgbaImage::from_raw(self.width, self.height, self.bytes).expect("WIC output size");
         RenderImage::new(smallvec::smallvec![image::Frame::new(image)])
     }
-    /// The picture as the camera stored it, turned and mirrored the way it is shown. None when
-    /// there is no memory for it, or `current` says the photo has gone meanwhile.
-    fn oriented(self, orientation: wic::Orientation, current: impl Fn() -> bool) -> Option<Pixels> {
-        if orientation == wic::Orientation::exif(1) {
-            return Some(self);
-        }
-        let raw = (self.width, self.height);
-        let (w, h) = orientation.size(raw);
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(w as usize * h as usize * 4).ok()?;
-        for y in 0..h {
-            if y % 256 == 0 && !current() {
-                return None;
-            }
-            // (a shown row is a stored row or column, read forwards or backwards)
-            let (x0, y0) = orientation.source_pixel(0, y, raw);
-            let (x1, y1) = orientation.source_pixel(w - 1, y, raw);
-            let at = |x: u32, y: u32| (y as usize * raw.0 as usize + x as usize) as isize * 4;
-            let step = if w > 1 { (at(x1, y1) - at(x0, y0)) / (w as isize - 1) } else { 0 };
-            let mut i = at(x0, y0);
-            if step == 4 {
-                bytes.extend_from_slice(&self.bytes[i as usize..i as usize + w as usize * 4]);
-                continue;
-            }
-            for _ in 0..w {
-                bytes.extend_from_slice(&self.bytes[i as usize..i as usize + 4]);
-                i += step;
-            }
-        }
-        Some(Pixels { width: w, height: h, bytes })
+}
+
+/// Whether the opened file is the one a photo's preview came from (`None`: not known, so yes).
+fn same_file(f: &wic::Frame, expected: Option<FileStamp>) -> bool {
+    expected.is_none_or(|e| file_stamp(&f.file) == Some(e))
+}
+
+/// The photo as shown, for the clipboard (straight-alpha BGRA, turned as on screen): decoded
+/// only if the file is still the one on screen. Call on a background thread.
+pub fn decode_shown(path: &Path, quarter_turns: u8, expected: Option<FileStamp>) -> Result<(u32, u32, Vec<u8>), String> {
+    let codec = wic::Codec::new().map_err(|e| wic::message(path, e))?;
+    let frame = codec.open(path).map_err(|e| wic::message(path, e))?;
+    if !same_file(&frame, expected) {
+        return Err("This photo was changed by another app. Open it again to copy the new version.".into());
     }
-}
-
-/// Straight-alpha BGRA for clipboard or printing. Call on a background thread.
-/// The optional bound and clockwise turns apply in displayed (EXIF-corrected) space.
-pub fn decode_bgra(path: &Path, quarter_turns: u8, max_size: Option<(u32, u32)>) -> Result<(u32, u32, Vec<u8>), String> {
-    decode_print_region(path, quarter_turns, None, max_size)
-}
-
-pub(crate) fn print_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    (|| {
-        let codec = wic::Codec::new()?;
-        Ok(codec.open(path)?.size())
-    })()
-    .map_err(|e| wic::message(path, e))
-}
-
-pub(crate) fn decode_print_region(
-    path: &Path,
-    quarter_turns: u8,
-    region: Option<Region>,
-    max_size: Option<(u32, u32)>,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let run = || {
-        let codec = wic::Codec::new()?;
-        let frame = codec.open(path)?;
-        codec.decode(&frame, region, max_size, quarter_turns)
-    };
-    let p = run().map_err(|e| wic::message(path, e))?;
+    let p = codec.native(&frame, quarter_turns, || true).map_err(|e| wic::message(path, e))?;
+    if !same_file(&frame, expected) {
+        return Err("This photo changed while it was being copied. Open it again.".into());
+    }
     Ok((p.width, p.height, p.bytes))
+}
+
+/// A single WIC frame for all bands of a printed photo. A new file with
+/// the same name must not replace part of an image halfway down a sheet.
+pub(crate) struct PrintImage<'a> {
+    frame: wic::Frame, // release the decoder and file before the COM apartment
+    codec: wic::Codec,
+    path: &'a Path,
+    expected: FileStamp,
+}
+
+impl<'a> PrintImage<'a> {
+    pub fn open(path: &'a Path, expected: FileStamp) -> Result<Self, String> {
+        let codec = wic::Codec::new().map_err(|e| wic::message(path, e))?;
+        let frame = codec.open(path).map_err(|e| wic::message(path, e))?;
+        let image = Self { frame, codec, path, expected };
+        image.check()?;
+        Ok(image)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if file_stamp(&self.frame.file) != Some(self.expected) {
+            return Err("The photo changed. Reopen it before printing.".into());
+        }
+        Ok(())
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.frame.size()
+    }
+
+    pub fn region(&self, turns: u8, region: Region, bound: (u32, u32)) -> Result<(u32, u32, Vec<u8>), String> {
+        let p = self.codec.decode(&self.frame, Some(region), Some(bound), turns)
+            .map_err(|e| wic::message(self.path, e))?;
+        self.check()?;
+        Ok((p.width, p.height, p.bytes))
+    }
 }
 
 fn wide_name(path: &Path) -> Vec<u16> {
@@ -157,11 +157,35 @@ pub(crate) fn sort_print_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     names.sort_by(|a, b| natural(&a.0, &b.0));
     names.into_iter().map(|(_, p)| p).collect()
 }
-fn folder(path: &Path) -> (Arc<Vec<PathBuf>>, usize) {
+/// The tab owns the list. Reuse its natural order while stepping through an
+/// unchanged directory, without keeping any large list alive after the tab closes.
+struct FolderIndex {
+    directory: PathBuf,
+    changed: std::time::SystemTime,
+    paths: std::sync::Weak<Vec<PathBuf>>,
+    last: usize,
+}
+
+fn folder(path: &Path, cached: &mut Option<FolderIndex>, refresh: bool) -> (Arc<Vec<PathBuf>>, usize) {
     let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let modified = || fs::metadata(directory).and_then(|m| m.modified()).ok();
+    let before = modified();
+    if !refresh && let Some(index) = cached
+        && index.directory == directory && before == Some(index.changed)
+        && let Some(paths) = index.paths.upgrade()
+        && let Some(i) = [index.last + 1, index.last.saturating_sub(1), index.last].into_iter()
+            .find(|&i| paths.get(i).is_some_and(|p| p == path))
+            .or_else(|| paths.iter().position(|p| p == path))
+    {
+        index.last = i;
+        return (paths, i);
+    }
     let mut entries = Vec::new();
+    let mut complete = false;
     if let Ok(read) = fs::read_dir(directory) {
-        for e in read.flatten() {
+        complete = true;
+        for e in read {
+            let Ok(e) = e else { complete = false; continue };
             let p = e.path();
             if is_photo(&p) && e.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && p.is_file())) {
                 entries.push((wide_name(&p), p));
@@ -179,7 +203,14 @@ fn folder(path: &Path) -> (Arc<Vec<PathBuf>>, usize) {
     entries.sort_unstable_by(|a, b| natural(&a.0, &b.0));
     let paths: Vec<_> = entries.into_iter().map(|(_, p)| p).collect();
     let ix = paths.iter().position(|p| p == path).unwrap_or(0);
-    (Arc::new(paths), ix)
+    let paths = Arc::new(paths);
+    *cached = None;
+    if complete && found.is_some() && let Some(changed) = before && modified() == before {
+        *cached = Some(FolderIndex {
+            directory: directory.to_owned(), changed, paths: Arc::downgrade(&paths), last: ix,
+        });
+    }
+    (paths, ix)
 }
 
 #[derive(Clone)]
@@ -207,24 +238,39 @@ fn display_bounds(view: (u32, u32)) -> (u32, u32) {
     wic::fit((view.0.max(1), view.1.max(1)), (5120, 5120))
 }
 /// Whether a photo this size can go to the GPU whole.
-fn whole_fits((w, h): (u32, u32)) -> bool {
+pub(crate) fn whole_fits((w, h): (u32, u32)) -> bool {
     w.max(h) <= WHOLE_SIDE && u64::from(w) * u64::from(h) <= WHOLE_BUDGET / 4
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DetailRequest {
-    region: Region,
-    max_size: Option<(u32, u32)>,
+/// The same crop at a different zoom is a different request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailRequest {
+    pub region: Region,
+    pub max_size: (u32, u32),
+}
+
+impl DetailRequest {
+    pub fn output(self) -> (u32, u32) {
+        wic::fit((self.region.width, self.region.height), self.max_size)
+    }
 }
 enum Foreground {
     Open(Job),
     Detail(Job, DetailRequest),
 }
 enum Background {
-    Folder(Job),
+    Folder(Job, bool),
     Thumb(Job, PathBuf, u32),
     Preload(Job, PathBuf),
-    Whole(Job),
+    Whole(Job, Option<FileStamp>),
 }
+/// Never let a fast folder scan or native bitmap overtake its preview in
+/// the message queue. Only the current open can occupy this slot.
+struct Early {
+    epoch: u64,
+    folder: Option<Msg>,
+    whole: Option<Msg>,
+}
+
 #[derive(Default)]
 struct State {
     quit: bool,
@@ -234,11 +280,17 @@ struct State {
     opens: VecDeque<Job>,
     details: VecDeque<(Job, DetailRequest)>,
     wanted_detail: HashMap<u64, DetailRequest>,
-    folders: VecDeque<Job>,
+    folders: VecDeque<(Job, bool)>,
     thumbs: VecDeque<(Job, PathBuf, u32)>,
     preload: VecDeque<(Job, PathBuf)>,
-    wholes: VecDeque<Job>,
+    // Priority travels with the job until it is taken. The preview may
+    // finish (and empty the early reply slot) during a slow folder scan.
+    wholes: VecDeque<(Job, bool)>,
+    early: Option<Early>,
     previews: VecDeque<Preview>,
+    /// The file each photo's preview was read from: sharper pieces and the whole picture are
+    /// read only from that same file (one replaced meanwhile is not mixed in).
+    seen: HashMap<u64, FileStamp>,
 }
 impl State {
     fn matches(&self, j: &Job) -> bool {
@@ -246,20 +298,45 @@ impl State {
     }
     fn remove(&mut self, id: u64) {
         self.live.remove(&id);
-        self.wanted_detail.remove(&id);
+        self.seen.remove(&id);
         self.opens.retain(|j| j.id != id);
+        self.folders.retain(|(j, _)| j.id != id);
+        self.cancel_refinements(id);
+    }
+    fn cancel_refinements(&mut self, id: u64) {
+        self.wanted_detail.remove(&id);
         self.details.retain(|(j, _)| j.id != id);
-        self.folders.retain(|j| j.id != id);
         self.thumbs.retain(|(j, _, _)| j.id != id);
         self.preload.retain(|(j, _)| j.id != id);
-        self.wholes.retain(|j| j.id != id);
+        self.wholes.retain(|(j, _)| j.id != id);
         if self.latest.is_some_and(|(last, _)| last == id) {
             self.latest = None;
+            self.early = None;
         }
     }
+    fn current(&self, j: &Job) -> bool {
+        self.matches(j) && self.latest == Some((j.id, j.epoch))
+    }
+
+    fn begin_early(&mut self, j: &Job, stamp: FileStamp) -> bool {
+        if !self.current(j) { return false; }
+        self.early = Some(Early { epoch: j.epoch, folder: None, whole: None });
+        // Scan before the long native pass so arrows work as soon as the
+        // image appears. Neither of these jobs can delay the foreground.
+        self.folders.push_back((j.clone(), false));
+        self.seen.insert(j.id, stamp);
+        self.wholes.push_back((j.clone(), true));
+        true
+    }
+
     fn cache(&mut self, p: Preview) {
         self.previews.retain(|v| v.path != p.path);
+        if u64::from(p.pixels.0) * u64::from(p.pixels.1) > PREVIEW_BUDGET as u64 / 4 {
+            return; // A 5K preview need not evict the entire folder cache.
+        }
         self.previews.push_front(p);
+        // Also bound lookup cost for folders containing thousands of tiny icons.
+        self.previews.truncate(32);
         let mut bytes = 0;
         self.previews.retain(|p| {
             bytes += p.pixels.0 as usize * p.pixels.1 as usize * 4;
@@ -267,7 +344,11 @@ impl State {
         });
     }
 }
+type ScreenPhoto = ((u32, u32), Arc<RenderImage>, Option<FileStamp>);
+
 struct Shared {
+    /// Published by the first file open before WIC starts decoding its pixels.
+    first_size: std::sync::OnceLock<((u32, u32), Option<FileStamp>)>,
     state: Mutex<State>,
     fg: Condvar,
     bg: Condvar,
@@ -277,6 +358,45 @@ impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
+    /// The same lock guards the preview and any faster background replies.
+    /// Deliver them in order even if the full pass wins the race.
+    fn finish_open(&self, j: Job, result: Result<ScreenPhoto, (String, Option<FileStamp>)>) {
+        let mut s = self.state();
+        if !s.matches(&j) {
+            return;
+        }
+        let early = s.early.take_if(|e| e.epoch == j.epoch);
+        let msg = match result {
+            Ok((size, image, stamp)) => {
+                match stamp {
+                    Some(stamp) => s.seen.insert(j.id, stamp),
+                    None => s.seen.remove(&j.id),
+                };
+                // (a photo no larger than the window is whole already)
+                let whole = s.latest == Some((j.id, j.epoch)) && wic::fit(size, j.viewport) != size && whole_fits(size);
+                if whole && early.is_none() {
+                    s.wholes.push_back((j.clone(), false));
+                }
+                Msg::Opened { id: j.id, path: j.path.clone(), size, image, stamp, whole }
+            }
+            Err((message, stamp)) => {
+                s.seen.remove(&j.id);
+                s.wholes.retain(|(w, _)| w.epoch != j.epoch);
+                Msg::Failed { id: j.id, path: j.path.clone(), message, stamp }
+            }
+        };
+        let _ = self.tx.send(msg);
+        if let Some(early) = early {
+            if let Some(folder) = early.folder { let _ = self.tx.send(folder); }
+            if let Some(reply) = early.whole && s.seen.contains_key(&j.id) {
+                let _ = self.tx.send(reply);
+            }
+        } else if !s.folders.iter().any(|(scheduled, _)| scheduled.epoch == j.epoch) {
+            s.folders.push_back((j, false));
+        }
+        self.bg.notify_one();
+    }
+
     fn foreground(&self) -> Option<Foreground> {
         let mut s = self.state();
         loop {
@@ -298,16 +418,17 @@ impl Shared {
             if s.quit {
                 return None;
             }
-            if let Some(j) = s.folders.pop_back() {
-                return Some(Background::Folder(j));
+            if let Some((j, refresh)) = s.folders.pop_back() {
+                return Some(Background::Folder(j, refresh));
             }
-            // (the neighbours first, so stepping on is at once; then the photo in view whole,
-            // before the folder's small pictures)
-            if let Some((j, p)) = s.preload.pop_front() {
+            // An uncached large image outranks both neighbours, even
+            // when its preview is already on screen. Cached hits can wait.
+            if s.wholes.back().is_none_or(|(_, urgent)| !urgent) && let Some((j, p)) = s.preload.pop_front() {
                 return Some(Background::Preload(j, p));
             }
-            if let Some(j) = s.wholes.pop_back() {
-                return Some(Background::Whole(j));
+            if let Some((j, _)) = s.wholes.pop_back() {
+                let expected = s.seen.get(&j.id).copied();
+                return Some(Background::Whole(j, expected));
             }
             if let Some((j, p, e)) = s.thumbs.pop_front() {
                 return Some(Background::Thumb(j, p, e));
@@ -324,36 +445,42 @@ pub struct Worker {
 impl Worker {
     pub fn start() -> Self {
         let (tx, rx) = flume::unbounded();
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), fg: Condvar::new(), bg: Condvar::new(), tx });
+        let shared = Arc::new(Shared { first_size: Default::default(), state: Mutex::new(State::default()), fg: Condvar::new(), bg: Condvar::new(), tx });
         let fg = shared.clone();
         thread::spawn(move || run_foreground(&fg));
         let bg = shared.clone();
         thread::spawn(move || run_background(&bg));
         Self { shared, rx }
     }
-    pub fn open(&self, id: u64, path: PathBuf, viewport: (u32, u32)) {
+    /// The window can use this hint without waiting for a slow file or a folder scan.
+    pub fn first_size(&self) -> Option<((u32, u32), Option<FileStamp>)> {
+        self.shared.first_size.get().copied()
+    }
+
+    /// A hidden tab can reload a saved file without cancelling the visible
+    /// photo's pending native texture, folder preloads or early replies.
+    pub fn open(&self, id: u64, path: PathBuf, viewport: (u32, u32), foreground: bool) {
         let mut s = self.shared.state();
         s.remove(id);
         s.serial = s.serial.wrapping_add(1);
         let j = Job { id, epoch: s.serial, path, viewport: display_bounds(viewport) };
-        s.wholes.clear();
-        s.preload.clear();
-        s.latest = Some((id, j.epoch));
         s.live.insert(id, j.clone());
-        s.opens.push_back(j);
+        if foreground {
+            s.wholes.clear();
+            s.early = None;
+            s.preload.clear();
+            s.latest = Some((id, j.epoch));
+            s.opens.push_back(j);
+        } else {
+            s.opens.push_front(j);
+        }
         self.shared.fg.notify_one();
         self.shared.bg.notify_one();
     }
-    pub fn detail(&self, id: u64, path: PathBuf, region: Option<Region>) {
-        self.request_detail(id, path, region.map(|region| DetailRequest { region, max_size: None }));
-    }
-    /// Refine a large source region to the requested number of display pixels.
-    pub fn detail_scaled(&self, id: u64, path: PathBuf, region: Region, target: (u32, u32)) {
-        self.request_detail(id, path, Some(DetailRequest { region, max_size: Some(target) }));
-    }
-    fn request_detail(&self, id: u64, path: PathBuf, request: Option<DetailRequest>) {
+    /// Replace this tab's sharp crop, or cancel it when the preview is sufficient.
+    pub fn detail(&self, id: u64, request: Option<DetailRequest>) {
         let mut s = self.shared.state();
-        let Some(job) = s.live.get(&id).filter(|j| j.path == path).cloned() else { return };
+        let Some(job) = s.live.get(&id).cloned() else { return };
         s.details.retain(|(j, _)| j.id != id);
         s.wanted_detail.remove(&id);
         if let Some(r) = request {
@@ -369,13 +496,17 @@ impl Worker {
         let Some(job) = s.live.get(&id).cloned() else { return };
         s.latest = Some((id, job.epoch));
         s.wholes.clear();
-        s.wholes.push_back(job);
+        s.early = None;
+        s.wholes.push_back((job, true));
         self.shared.bg.notify_one();
     }
     pub fn refresh_folder(&self, id: u64) {
         let mut s = self.shared.state();
-        if let Some(job) = s.live.get(&id).cloned() && !s.folders.iter().any(|j| j.id == id) {
-            s.folders.push_back(job);
+        if let Some(job) = s.live.get(&id).cloned() {
+            // An export can finish while an initial scan is still queued.
+            // Upgrade it so a cached listing cannot hide the new copy.
+            s.folders.retain(|(j, _)| j.id != id);
+            s.folders.push_back((job, true));
             self.shared.bg.notify_one();
         }
     }
@@ -387,6 +518,13 @@ impl Worker {
             self.shared.bg.notify_one();
         }
     }
+    /// A hidden tab still needs its initial preview and folder, but expensive
+    /// refinements and neighbour reads can wait until it is shown again.
+    pub fn park(&self, id: u64) {
+        let mut s = self.shared.state();
+        s.cancel_refinements(id);
+    }
+
     pub fn close(&self, id: u64) {
         self.shared.state().remove(id);
         self.shared.bg.notify_one();
@@ -400,26 +538,58 @@ impl Drop for Worker {
     }
 }
 
+/// The two existing WIC threads can prepare the screen preview and the native
+/// bitmap independently. Reserve this for simple JPEGs and PNGs with enough CPU and
+/// memory headroom. Skip speculative work for neighbours and oversize files.
+fn overlap_native(frame: &wic::Frame, view: (u32, u32)) -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let size = frame.size();
+    if u64::from(size.0) * u64::from(size.1) < 16_000_000
+        || !whole_fits(size) || wic::fit(size, view) == size
+        || !(frame.sequential_png || frame.interleaved_jpeg())
+        || !thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+    {
+        return false;
+    }
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() && m.ullAvailPhys >= 1024 * 1024 * 1024
+}
+
 fn preview(
     shared: &Shared,
     codec: &Result<wic::Codec, windows::core::Error>,
     path: &Path,
     view: (u32, u32),
-) -> Result<((u32, u32), Arc<RenderImage>, Option<FileStamp>), String> {
-    let stamp = stamp(path);
-    if let Some(stamp) = stamp {
-        let s = shared.state();
-        if let Some(p) = s.previews.iter().find(|p| {
-            let target = wic::fit(p.size, view);
-            p.path == path && p.stamp == stamp && p.pixels.0 >= target.0 && p.pixels.1 >= target.1
-        }) {
-            return Ok((p.size, p.image.clone(), Some(stamp)));
-        }
+    foreground: Option<&Job>,
+) -> Result<ScreenPhoto, String> {
+    // A cold miss needs only WIC's open handle. On a cache hit check that
+    // exact version on disk, keeping slow network I/O outside the state lock.
+    let cached = shared.state().previews.iter().find(|p| {
+        if p.path != path { return false; }
+        let target = wic::fit(p.size, view);
+        p.pixels.0 >= target.0 && p.pixels.1 >= target.1
+    }).cloned();
+    if let Some(p) = cached && stamp(path) == Some(p.stamp) {
+        return Ok((p.size, p.image, Some(p.stamp)));
     }
     let codec = codec.as_ref().map_err(|e| wic::message(path, e.clone()))?;
-    let f = codec.open(path).map_err(|e| wic::message(path, e))?;
+    // Stamp the handle before WIC reads the header or the read-ahead
+    // stream fills. An in-place edit must not label old bytes with a new id.
+    let file = fs::File::open(path).map_err(|e| wic::message(path, e.into()))?;
+    let stamp = file_stamp(&file);
+    let (f, _) = stream::open_file(codec, path, file).map_err(|e| wic::message(path, e))?;
+    // Background previews are only enqueued after this first foreground open.
+    shared.first_size.get_or_init(|| (f.size(), stamp));
+    if let (Some(j), Some(stamp)) = (foreground, stamp)
+        && overlap_native(&f, view)
+        && shared.state().begin_early(j, stamp)
+    {
+        shared.bg.notify_one();
+    }
     let pixels = codec.decode(&f, None, Some(view), 0).map_err(|e| wic::message(path, e))?;
-    let stamp = file_stamp(&f.file);
+    if file_stamp(&f.file) != stamp {
+        return Err("This photo changed while it was opening. Open it again.".into());
+    }
     let dimensions = (pixels.width, pixels.height);
     let image = pixels.image();
     if let Some(stamp) = stamp {
@@ -432,44 +602,33 @@ fn run_foreground(shared: &Shared) {
     while let Some(work) = shared.foreground() {
         match work {
             Foreground::Open(j) => {
-                let result = preview(shared, &codec, &j.path, j.viewport).map_err(|e| (e, stamp(&j.path)));
-                let mut s = shared.state();
-                if !s.matches(&j) {
-                    continue;
-                }
-                let msg = match result {
-                    Ok((size, image, stamp)) => {
-                        // (a photo no larger than the window is whole already)
-                        let whole = s.latest == Some((j.id, j.epoch)) && wic::fit(size, j.viewport) != size && whole_fits(size);
-                        if whole {
-                            s.wholes.push_back(j.clone());
-                        }
-                        Msg::Opened { id: j.id, path: j.path.clone(), size, image, stamp, whole }
-                    }
-                    Err((message, stamp)) => Msg::Failed { id: j.id, path: j.path.clone(), message, stamp },
-                };
-                let _ = shared.tx.send(msg);
-                s.folders.push_back(j);
-                shared.bg.notify_one();
+                let result = preview(shared, &codec, &j.path, j.viewport, Some(&j)).map_err(|e| (e, stamp(&j.path)));
+                shared.finish_open(j, result);
             }
             Foreground::Detail(j, request) => {
                 let region = request.region;
-                let native = (region.width, region.height);
-                let output = request.max_size.map_or(native, |target| wic::fit(native, target));
+                let output = request.output();
                 let ok = region.width != 0
                     && region.height != 0
                     && output.0 <= 16384
                     && output.1 <= 16384
                     && u64::from(output.0) * u64::from(output.1) <= 32 * 1024 * 1024;
+                let expected = shared.state().seen.get(&j.id).copied();
                 let pixels = if !ok {
                     None
                 } else {
-                    codec.as_ref().ok().and_then(|c| c.open(&j.path).and_then(|f| c.decode(&f, Some(region), request.max_size, 0)).ok())
+                    codec.as_ref().ok().and_then(|c| {
+                        let (f, _) = stream::open(c, &j.path).ok()?;
+                    if !same_file(&f, expected) { return None; }
+                        let pixels = c.decode(&f, Some(region), Some(request.max_size), 0).ok()?;
+                        same_file(&f, expected).then_some(pixels)
+                    })
                 };
-                let s = shared.state();
-                // Keep displaying the preview if this refinement fails.
-                if let Some(p) = pixels.filter(|_| s.matches(&j) && s.wanted_detail.get(&j.id) == Some(&request)) {
-                    let _ = shared.tx.send(Msg::Detail { id: j.id, path: j.path, region, image: p.image() });
+                let mut s = shared.state();
+                if s.matches(&j) && s.wanted_detail.get(&j.id) == Some(&request) {
+                    s.wanted_detail.remove(&j.id);
+                    drop(s);
+                    let _ = shared.tx.send(Msg::Detail { id: j.id, path: j.path, request, image: pixels.map(Pixels::image) });
                 }
             }
         }
@@ -477,58 +636,68 @@ fn run_foreground(shared: &Shared) {
 }
 fn run_background(shared: &Shared) {
     let codec = wic::Codec::new();
+    let mut cached = None;
     while let Some(work) = shared.background() {
         match work {
-            Background::Folder(j) => {
-                let (paths, index) = folder(&j.path);
+            Background::Folder(j, refresh) => {
+                let (paths, index) = folder(&j.path, &mut cached, refresh);
                 let mut s = shared.state();
                 if !s.matches(&j) {
                     continue;
                 }
                 if s.latest == Some((j.id, j.epoch)) {
+                    s.preload.clear();
                     for i in [index.checked_add(1), index.checked_sub(1)].into_iter().flatten() {
                         if let Some(p) = paths.get(i) {
                             s.preload.push_back((j.clone(), p.clone()));
                         }
                     }
                 }
-                let _ = shared.tx.send(Msg::Folder { id: j.id, path: j.path, paths, index });
-            }
-            Background::Preload(j, p) => {
-                let _ = preview(shared, &codec, &p, j.viewport);
-            }
-            Background::Thumb(j, path, edge) => {
-                let p = codec.as_ref().ok().and_then(|c| c.open(&path).and_then(|f| c.decode(&f, None, Some((edge, edge)), 0)).ok());
-                if shared.state().matches(&j) {
-                    let msg =
-                        if let Some(p) = p { Msg::Thumb { id: j.id, path, image: p.image() } } else { Msg::ThumbFailed { id: j.id, path } };
+                let msg = Msg::Folder { id: j.id, path: j.path, paths, index };
+                if let Some(e) = &mut s.early && e.epoch == j.epoch {
+                    e.folder = Some(msg);
+                } else {
                     let _ = shared.tx.send(msg);
                 }
             }
-            Background::Whole(j) => {
-                // (read a batch of rows at a time: a photo left meanwhile stops at the next)
-                let current = || {
-                    let s = shared.state();
-                    s.matches(&j) && s.latest == Some((j.id, j.epoch))
-                };
-                if !current() {
-                    continue;
+            Background::Preload(j, p) => {
+                if shared.state().latest == Some((j.id, j.epoch)) {
+                    let _ = preview(shared, &codec, &p, j.viewport, None);
                 }
+            }
+            Background::Thumb(j, path, edge) => {
+                let p = codec.as_ref().ok().and_then(|c| stream::open(c, &path).and_then(|(f, _)| c.decode(&f, None, Some((edge, edge)), 0)).ok());
+                if shared.state().matches(&j) {
+                    let _ = shared.tx.send(Msg::Thumb { id: j.id, path, edge, image: p.map(Pixels::image) });
+                }
+            }
+            Background::Whole(j, expected) => {
+                // (read a batch of rows at a time: a photo left meanwhile stops at the next)
+                let active = |s: &State| s.current(&j) && s.seen.get(&j.id).copied() == expected;
+                let current = || active(&shared.state());
+                if !current() { continue; }
                 let image = codec.as_ref().ok().and_then(|c| {
-                    let f = c.open(&j.path).ok()?;
-                    if !whole_fits(f.size()) {
+                    let (f, _) = stream::open(c, &j.path).ok()?;
+                    if !whole_fits(f.size()) || !same_file(&f, expected) {
                         return None;
                     }
-                    Some(c.native(&f, current).ok()?.oriented(f.orientation, current)?.render().photo())
+                    let pixels = c.native(&f, 0, current).ok()?;
+                    same_file(&f, expected).then(|| pixels.render().photo())
                 });
-                if !current() {
-                    continue;
-                }
+                let mut s = shared.state();
+                if !active(&s) { continue; }
+                // A split-pane focus round trip may have requeued the same
+                // request while its last band was already being decoded.
+                if image.is_some() { s.wholes.retain(|(w, _)| w.epoch != j.epoch); }
                 let msg = match image {
                     Some(image) => Msg::Whole { id: j.id, path: j.path, image: Arc::new(image) },
                     None => Msg::NoWhole { id: j.id, path: j.path },
                 };
-                let _ = shared.tx.send(msg);
+                if let Some(e) = &mut s.early && e.epoch == j.epoch {
+                    e.whole = Some(msg);
+                } else {
+                    let _ = shared.tx.send(msg);
+                }
             }
         }
     }

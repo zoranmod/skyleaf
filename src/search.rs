@@ -43,13 +43,53 @@ pub fn fold(c: char) -> char {
     }
 }
 
-/// A page's text as compared, one char per PDFium character.
-pub fn fold_text(chars: impl IntoIterator<Item = char>) -> Box<[char]> {
-    chars.into_iter().map(fold).collect()
+/// Each index still corresponds to one PDFium character. Most pages contain
+/// only ASCII after case and accent folding, so keep one byte per character.
+/// Mixed scripts and UTF-16 surrogate fillers use the full representation.
+pub enum PageText {
+    Ascii(Box<str>),
+    Unicode(Box<[char]>),
 }
 
-/// The query as compared: folded, white space runs as one ' ', trimmed. Empty: nothing to find.
-pub fn fold_query(q: &str) -> Vec<char> {
+impl PageText {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Ascii(s) => s.len(),
+            Self::Unicode(s) => std::mem::size_of_val(&**s),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        match self { Self::Ascii(s) => s.len(), Self::Unicode(s) => s.len() }
+    }
+}
+
+impl Default for PageText {
+    fn default() -> Self { Self::Ascii(Box::default()) }
+}
+
+pub fn fold_text(chars: impl IntoIterator<Item = char>) -> PageText {
+    let text: String = chars.into_iter().map(fold).collect();
+    if text.is_ascii() {
+        PageText::Ascii(text.into_boxed_str())
+    } else {
+        PageText::Unicode(text.chars().collect())
+    }
+}
+
+pub struct Query {
+    chars: Vec<char>,
+    first_word: Option<Box<memchr::memmem::Finder<'static>>>,
+}
+
+impl Query {
+    pub fn is_empty(&self) -> bool { self.chars.is_empty() }
+}
+
+/// Fold and compile just once per query. On a plain page the first word
+/// including its first space cannot overlap another occurrence of itself.
+pub fn fold_query(q: &str) -> Query {
     let mut out: Vec<char> = Vec::with_capacity(q.len());
     for c in q.chars().map(fold) {
         if c == ' ' && (out.is_empty() || out.last() == Some(&' ')) {
@@ -60,39 +100,58 @@ pub fn fold_query(q: &str) -> Vec<char> {
     while out.last() == Some(&' ') {
         out.pop();
     }
-    out
+    let first_word = (!out.is_empty() && out.iter().all(char::is_ascii)).then(|| {
+        let len = out.iter().position(|&c| c == ' ').map_or(out.len(), |i| i + 1);
+        let prefix: String = out[..len].iter().collect();
+        Box::new(memchr::memmem::Finder::new(&prefix).into_owned())
+    });
+    Query { chars: out, first_word }
 }
 
 /// Every match of `q` in `text` (both folded), as (first char, char count), not overlapping. A
 /// space in the query matches any run of white space in the text (a line break, two spaces);
 /// a word broken across lines with a hyphen ("docu-⏎ment") matches too.
-pub fn find_all(text: &[char], q: &[char]) -> Vec<(u32, u32)> {
-    let mut hits = vec![];
-    if q.is_empty() {
-        return hits;
-    }
-    let first = q[0];
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == first {
-            if let Some(end) = match_at(text, i, q) {
-                hits.push((i as u32, (end - i) as u32));
-                i = end;
-                continue;
+pub fn find_all(text: &PageText, query: &Query) -> Vec<(u32, u32)> {
+    let q = &query.chars;
+    let Some(&first) = q.first() else { return vec![] };
+    match text {
+        PageText::Ascii(s) => {
+            let Some(word) = &query.first_word else { return vec![] };
+            let bytes = s.as_bytes();
+            if q.len() > bytes.len() { return vec![]; }
+            if q.len() > 1 && memchr::memmem::find(bytes, b"- ").is_some() {
+                // A hyphenated line break can split even the first word.
+                return matches(bytes, q, memchr::memchr_iter(first as u8, bytes));
             }
+            let starts = word.find_iter(bytes);
+            if word.needle().len() == q.len() {
+                return starts.map(|i| (i as u32, q.len() as u32)).collect();
+            }
+            matches(bytes, q, starts)
         }
-        i += 1;
+        PageText::Unicode(s) => matches(s, q, (0..s.len()).filter(|&i| s[i] == first)),
+    }
+}
+
+fn matches<T: Copy + Into<char>>(text: &[T], q: &[char], starts: impl Iterator<Item = usize>) -> Vec<(u32, u32)> {
+    let mut hits = vec![];
+    let mut next = 0;
+    for i in starts {
+        if i >= next && let Some(end) = match_at(text, i, q) {
+            hits.push((i as u32, (end - i) as u32));
+            next = end;
+        }
     }
     hits
 }
 
 /// Where a match of `q` starting at `start` ends (exclusive), if there is one.
-fn match_at(text: &[char], start: usize, q: &[char]) -> Option<usize> {
+fn match_at<T: Copy + Into<char>>(text: &[T], start: usize, q: &[char]) -> Option<usize> {
     let mut t = start;
     for (k, &c) in q.iter().enumerate() {
         if c == ' ' {
             let from = t;
-            while t < text.len() && text[t] == ' ' {
+            while t < text.len() && text[t].into() == ' ' {
                 t += 1;
             }
             if t == from {
@@ -100,22 +159,23 @@ fn match_at(text: &[char], start: usize, q: &[char]) -> Option<usize> {
             }
             continue;
         }
-        if t < text.len() && text[t] == c {
+        if t < text.len() && text[t].into() == c {
             t += 1;
-            while t < text.len() && text[t] == '\u{FFFF}' {
+            while t < text.len() && text[t].into() == '\u{FFFF}' {
                 t += 1;
             }
             continue;
         }
         // a hyphen at the end of a line inside a word: "docu-⏎ment"
-        if k > 0 && q[k - 1] != ' ' && t < text.len() && text[t] == '-' {
+        if k > 0 && q[k - 1] != ' ' && t < text.len() && text[t].into() == '-' {
             let mut u = t + 1;
             let ws = u;
-            while u < text.len() && text[u] == ' ' {
+            while u < text.len() && text[u].into() == ' ' {
                 u += 1;
             }
-            if u > ws && u < text.len() && text[u] == c {
+            if u > ws && u < text.len() && text[u].into() == c {
                 t = u + 1;
+                while t < text.len() && text[t].into() == '\u{FFFF}' { t += 1; }
                 continue;
             }
         }
@@ -124,8 +184,58 @@ fn match_at(text: &[char], start: usize, q: &[char]) -> Option<usize> {
     Some(t)
 }
 
+/// Results stay shareable while a visible page is being measured on the PDF thread.
+pub type PageHits = std::sync::Arc<Vec<(u32, u32)>>;
+
+/// The rectangles for a page in two contiguous allocations. Most hits use one box,
+/// but a line break can split a hit, and an unmeasurable hit must keep its index.
+#[derive(Default, Debug)]
+pub struct HitRects {
+    boxes: Vec<[f32; 4]>,
+    ends: Vec<usize>,
+}
+
+impl HitRects {
+    pub fn with_capacity(hits: usize) -> Self {
+        Self { boxes: Vec::with_capacity(hits), ends: Vec::with_capacity(hits) }
+    }
+
+    pub fn push(&mut self, bounds: impl IntoIterator<Item = [f32; 4]>) {
+        self.boxes.extend(bounds);
+        self.ends.push(self.boxes.len());
+    }
+
+    pub fn get(&self, hit: usize) -> Option<&[[f32; 4]]> {
+        let end = *self.ends.get(hit)?;
+        let start = if hit == 0 { 0 } else { self.ends[hit - 1] };
+        Some(&self.boxes[start..end])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[[f32; 4]]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let boxes = &self.boxes[start..end];
+            start = end;
+            boxes
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_boxes_keep_empty_and_multiline_match_indices() {
+        let mut r = super::HitRects::with_capacity(3);
+        r.push([[1.; 4]]);
+        r.push([]);
+        r.push([[2.; 4], [3.; 4]]);
+        assert_eq!(r.get(0).unwrap(), &[[1.; 4]]);
+        assert!(r.get(1).unwrap().is_empty());
+        assert_eq!(r.get(2).unwrap(), &[[2.; 4], [3.; 4]]);
+        assert!(r.get(3).is_none());
+        assert_eq!(r.iter().map(|s| s.len()).collect::<Vec<_>>(), [1, 0, 2]);
+    }
+
     use super::*;
 
     fn find(text: &str, q: &str) -> Vec<(u32, u32)> {
@@ -137,7 +247,7 @@ mod tests {
     fn steps_over_the_filler_after_an_emoji() {
         // as PDFium's text arrives: an emoji is two UTF-16 units, decoded to the char + U+FFFF
         let units: Vec<u32> = "x😀Ay".encode_utf16().map(u32::from).collect();
-        let t = fold_text(crate::select::decode_units(&units));
+        let t = fold_text(crate::select::decode_units(units.len(), |i| units[i]));
         assert_eq!(find_all(&t, &fold_query("😀A")), vec![(1, 3)]);
         assert_eq!(find_all(&t, &fold_query("a")), vec![(3, 1)]);
     }
@@ -155,6 +265,8 @@ mod tests {
         assert_eq!(find("fast\r\nreader", "fast reader"), vec![(0, 12)]);
         assert_eq!(find("fast   reader", "  fast reader "), vec![(0, 13)]);
         assert_eq!(find("fastreader", "fast reader"), vec![]);
+        assert_eq!(find("aaaa b", "aaa b"), vec![(1, 5)]);
+        assert_eq!(find("a a a a a", "a a"), vec![(0, 3), (4, 3)]);
     }
 
     #[test]
@@ -172,9 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn both_representations_return_identical_pdfium_offsets() {
+        for sample in ["Šta je ovo? ŠTA!", "here is a very long query twice here is a very long query",
+                       "Čć šđž \r\n testa čć", "docu-\r\nment document", "a a  a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let narrow = fold_text(sample.chars());
+            let wide = PageText::Unicode(sample.chars().map(fold).collect());
+            assert!(matches!(narrow, PageText::Ascii(_)));
+            assert_eq!(narrow.bytes() * 4, wide.bytes());
+            for q in ["sta", "very long query twice", "very long query", "cc sdz", "sdz testa", "document", "a a", "aaaaaaaaaaaaaaaaa", "Ж"] {
+                let query = fold_query(q);
+                assert_eq!(find_all(&narrow, &query), find_all(&wide, &query), "{sample:?} {q}");
+            }
+        }
+        assert_eq!(find("word- \n😀\u{FFFF}next", "word😀next"), [(0, 13)]);
+        assert_eq!(find("Писмо Руски", "руски"), [(6, 5)]);
+    }
+
+    #[test]
     fn one_char_per_pdfium_char() {
         let t = fold_text("Ab\r\nČ".chars());
         assert_eq!(t.len(), 5);
-        assert_eq!(&*t, &['a', 'b', ' ', ' ', 'c']);
+        assert_eq!(t.bytes(), 5);
+        assert!(matches!(t, PageText::Ascii(s) if &*s == "ab  c"));
     }
 }

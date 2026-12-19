@@ -106,6 +106,26 @@ pub(super) struct PrintDialog {
     zoom: f32,
     pan: (f32, f32),
     pan_drag: Option<((f32, f32), (f32, f32))>,
+    /// The control the keyboard is on (Tab), shown by the focus ring.
+    key: Option<Stop>,
+}
+
+/// The print dialog's controls in Tab order (section 6: everything by keyboard).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Stop {
+    Picker,
+    Paper,
+    AddPrinter,
+    Pages,
+    Grid,
+    Cm,
+    Crop,
+    Range,
+    Copies,
+    Color,
+    Orient,
+    Cancel,
+    Go,
 }
 
 /// Where things are, in the overlay's coordinates (the document area below the title bar).
@@ -285,7 +305,14 @@ impl PrintDialog {
 impl Reader {
     /// Ctrl+P, the print button: the dialog for the document shown.
     pub(super) fn open_print(&mut self, cx: &mut Context<Self>) {
-        if let Some(photo)=&self.t.photo { self.open_selection(vec![photo.path.clone()],self.t.rot,cx);return }
+        if let Some(photo) = &self.t.photo {
+            let Some(stamp) = photo.stamp else {
+                self.show_error("This photo could not be verified. Reopen it before printing.".into(), cx);
+                return;
+            };
+            self.open_selection(vec![photo.path.clone()], self.t.rot, Some(stamp), cx);
+            return;
+        }
         let count = if let Some(doc) = &self.t.doc {
             doc.pages.len() as u32
         } else { return };
@@ -294,10 +321,10 @@ impl Reader {
     }
 
     pub(super) fn open_print_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.open_selection(paths, 0, cx);
+        self.open_selection(paths, 0, None, cx);
     }
 
-    fn open_selection(&mut self, paths: Vec<PathBuf>, turns: u8, cx: &mut Context<Self>) {
+    fn open_selection(&mut self, paths: Vec<PathBuf>, turns: u8, displayed: Option<crate::forms::FileStamp>, cx: &mut Context<Self>) {
         let count = paths.len();
         let pdf = paths.iter().any(|p| !crate::photo::is_photo(p));
         let photos = paths.iter().any(|p| crate::photo::is_photo(p));
@@ -318,7 +345,7 @@ impl Reader {
         };
         self.begin_print(0, 0, Some(batch), cx);
         let dialog = self.print.as_ref().unwrap().dialog;
-        let rx = self.worker.print_work(pdf, move |api| batch::inspect(api, paths, turns));
+        let rx = self.worker.print_work(pdf, move |api| batch::inspect(api, paths, turns, displayed));
         cx.spawn(async move |this, cx| {
             let result = rx
                 .recv_async()
@@ -371,8 +398,9 @@ impl Reader {
             zoom: 1.0,
             pan: (0.0, 0.0),
             pan_drag: None,
+            key: None,
         });
-        self.menu = None;
+        self.close_menus();
         self.focus_print = true;
         let (tx, rx) = flume::bounded(1);
         let dialog=self.print.as_ref().unwrap().dialog;
@@ -402,6 +430,10 @@ impl Reader {
         if let Some(d) = self.print.take() {
             if let Some((_, img)) = d.preview {
                 self.to_drop.push(img);
+            }
+            // (closed without printing: a form's copy for the preview goes; a job keeps its own)
+            if self.printing_doc != Some(d.doc_id) {
+                self.worker.release_preview(d.doc_id);
             }
             self.focus_doc = true;
             if self.print_only {cx.quit();}
@@ -474,6 +506,7 @@ impl Reader {
             let caps = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
+                cx.notify();
                 let Some(d) = &mut r.print else { return };
                 if d.seq == seq {
                     d.busy = false;
@@ -482,7 +515,6 @@ impl Reader {
                         d.caps = CapsState::Ready(c);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -515,6 +547,168 @@ impl Reader {
         cx.notify();
     }
 
+    /// The controls Tab goes through now, in order.
+    fn print_stops(&self) -> Vec<Stop> {
+        let Some(d) = &self.print else { return vec![] };
+        let none = matches!(d.printers, Printers::Failed) || matches!(&d.printers, Printers::Ready(l) if l.is_empty());
+        let mut v = vec![];
+        if matches!(&d.printers, Printers::Ready(l) if !l.is_empty()) && !d.busy {
+            v.push(Stop::Picker);
+        }
+        if none {
+            v.push(Stop::AddPrinter);
+        } else if !matches!(d.printers, Printers::Loading) && d.caps().is_some() && !d.busy {
+            v.push(Stop::Paper);
+        }
+        match &d.batch {
+            None => v.push(Stop::Pages),
+            Some(b) if b.photos => v.extend([Stop::Grid, Stop::Cm, Stop::Crop]),
+            Some(_) => {}
+        }
+        if d.batch.is_none() && d.mode == PagesMode::Custom {
+            v.push(Stop::Range);
+        }
+        v.push(Stop::Copies);
+        if d.caps().is_some_and(|c| c.color_device) {
+            v.push(Stop::Color);
+        }
+        v.extend([Stop::Orient, Stop::Cancel]);
+        if d.can_print() && !self.printing {
+            v.push(Stop::Go);
+        }
+        v
+    }
+
+    /// Tab (1) or Shift+Tab (-1) in the print dialog: the next control; the page range is a
+    /// field and takes the keyboard itself.
+    pub(super) fn print_tab(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = self.print_stops();
+        let range = gpui::Focusable::focus_handle(self.range_input.read(cx), cx);
+        let Some(d) = &mut self.print else { return };
+        if stops.is_empty() {
+            return;
+        }
+        d.list_open = false;
+        let at = if range.is_focused(window) { Some(Stop::Range) } else { d.key };
+        let n = stops.len() as i32;
+        let i = match at.and_then(|s| stops.iter().position(|x| *x == s)) {
+            Some(i) => (i as i32 + by).rem_euclid(n),
+            None if by > 0 => 0,
+            None => n - 1,
+        } as usize;
+        d.key = Some(stops[i]);
+        if stops[i] == Stop::Range {
+            window.focus(&range);
+            self.range_input.update(cx, |i, cx| i.select_all_text(cx));
+        } else {
+            window.focus(&self.print_focus);
+        }
+        cx.notify();
+    }
+
+    /// A row of choices the keyboard is on: which one is chosen, of how many.
+    fn print_choice(&self, stop: Stop) -> Option<(Option<usize>, usize)> {
+        let d = self.print.as_ref()?;
+        let layout = d.batch.as_ref().map(|b| PhotoLayout::ALL.iter().position(|l| *l == b.layout).unwrap_or(0));
+        Some(match stop {
+            Stop::Pages => (Some(d.mode as usize), 3),
+            Stop::Color => (Some(usize::from(!d.color)), 2),
+            Stop::Orient => (Some(d.orient as usize), 3),
+            Stop::Grid => (layout.filter(|&l| l < 4), 4),
+            Stop::Cm => (layout.and_then(|l| l.checked_sub(4)), 3),
+            Stop::Crop => (Some(usize::from(d.batch.as_ref()?.crop)), 2),
+            _ => return None,
+        })
+    }
+
+    /// Chooses `i` in a row of choices (as a click on it does).
+    fn print_choose(&mut self, stop: Stop, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match stop {
+            Stop::Pages => self.set_pages_mode([PagesMode::All, PagesMode::Current, PagesMode::Custom][i], window, cx),
+            Stop::Color => {
+                if let Some(d) = &mut self.print {
+                    d.color = i == 0;
+                }
+            }
+            Stop::Orient => {
+                if let Some(d) = &mut self.print {
+                    d.orient = i as u8;
+                    d.asked = None;
+                    d.zoom = 1.0;
+                    d.pan = (0.0, 0.0);
+                    d.replan();
+                }
+            }
+            Stop::Grid | Stop::Cm | Stop::Crop => {
+                if let Some(b) = self.print.as_mut().and_then(|d| d.batch.as_mut()).filter(|b| !b.spooling) {
+                    match stop {
+                        Stop::Grid => b.layout = PhotoLayout::ALL[i],
+                        Stop::Cm => b.layout = PhotoLayout::ALL[4 + i],
+                        _ => b.crop = i == 1,
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// An arrow in the print dialog: the choice, the copies or the printer the keyboard is on;
+    /// else Left and Right turn the preview's pages (`page`), Up and Down do nothing.
+    pub(super) fn print_arrow(&mut self, by: i32, page: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &self.print else { return };
+        let busy = d.busy;
+        match d.key {
+            Some(Stop::Copies) if !busy => {
+                // (Up is more, as Left is fewer)
+                let by = if page { by } else { -by };
+                if let Some(d) = &mut self.print {
+                    d.copies = (d.copies as i32 + by).clamp(1, 99) as u32;
+                }
+                cx.notify();
+            }
+            Some(Stop::Picker) if !busy => {
+                if let Printers::Ready(l) = &d.printers
+                    && !l.is_empty()
+                {
+                    let i = (d.chosen as i32 + by).rem_euclid(l.len() as i32) as usize;
+                    self.choose_printer(i, cx);
+                }
+            }
+            Some(stop) if !busy && self.print_choice(stop).is_some() => {
+                let (at, n) = self.print_choice(stop).unwrap();
+                let i = match at {
+                    Some(i) => (i as i32 + by).clamp(0, n as i32 - 1) as usize,
+                    None => 0,
+                };
+                if Some(i) != at {
+                    self.print_choose(stop, i, window, cx);
+                }
+            }
+            _ if page => self.print_step(by as i64, cx),
+            _ => {}
+        }
+    }
+
+    /// Enter (`enter`) or Space on the control the keyboard is on; Enter anywhere else prints.
+    pub(super) fn print_key_run(&mut self, enter: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.print.as_ref().and_then(|d| d.key);
+        match key {
+            Some(Stop::Cancel) => self.close_print(cx),
+            Some(Stop::Picker) => {
+                if let Some(d) = &mut self.print {
+                    d.list_open = !d.list_open;
+                }
+                cx.notify();
+            }
+            Some(Stop::Paper) => self.printer_settings(window, cx),
+            Some(Stop::AddPrinter) => cx.open_url("ms-settings:printers"),
+            Some(Stop::Go) => self.print_go(window, cx),
+            _ if enter => self.print_go(window, cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn print_step(&mut self, by: i64, cx: &mut Context<Self>) {
         let Some(d) = &mut self.print else { return };
         let n = d.page_count() as i64;
@@ -539,6 +733,19 @@ impl Reader {
         cx.notify();
     }
 
+    /// Enter in the page range: the range is checked and the field let go (Enter in a field
+    /// never prints by itself; Enter again, or the Print button, does).
+    pub(super) fn print_range_done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &mut self.print else { return };
+        d.replan();
+        if d.mode == PagesMode::Custom && d.range == Range::Incomplete {
+            d.empty_error = true;
+        } else {
+            window.focus(&self.print_focus);
+        }
+        cx.notify();
+    }
+
     /// Print: reaches the printer on a thread, then hands the job to the PDF thread.
     pub(super) fn print_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.print else { return };
@@ -559,7 +766,6 @@ impl Reader {
         if d.batch.is_some() {self.print_selection(cx);return;}
         let Some(caps) = d.caps() else { return };
         let setup = caps.setup.clone();
-        let job_setup = setup.clone();
         let job_orient = d.orient_choice();
         let printer = setup.name.clone();
         let color = d.color_on();
@@ -573,19 +779,25 @@ impl Reader {
         let name = Self::tab_name(&self.t);
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send(setup.dc(color));
+            // Transfer an owning job, never a bare HDC. Cancellation, a
+            // closed window or a dropped receiver all run PrintJob::drop.
+            let job = setup.dc(color).map(|dc| PrintJob {
+                doc: doc_id, dc, pages, name, next: 0, printed: 0,
+                started: false, finished: false, gray: !color,
+                setup: Some(setup), orient: job_orient,
+            });
+            let _ = tx.send(job);
         });
         cx.spawn(async move |this, cx| {
-            let dc = rx.recv_async().await.ok().flatten();
+            let job = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
-                let n = pages.len();
-                // (a job not used deletes its device context when dropped)
-                let job = dc.map(|dc| PrintJob { doc: doc_id, dc, pages, name, next: 0, printed: 0, started: false, finished: false, gray: !color, setup: Some(job_setup.clone()), orient: job_orient });
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
                     Some(job) if open => {
+                        let n = job.pages.len();
                         r.worker.print(job);
                         r.printing = true;
+                        r.printing_doc = Some(doc_id);
                         r.close_print(cx);
                         r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
                     }
@@ -809,7 +1021,7 @@ impl Reader {
             .flex()
             .gap(px(16.0))
             .when(inline,|c|c.flex_col().gap(px(8.)))
-            .rounded(px(8.0))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -817,9 +1029,27 @@ impl Reader {
                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(12.)), blur_radius: px(40.), spread_radius: px(0.) },
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
-            .on_action(cx.listener(|this, _: &PrintGo, w, cx| this.print_go(w, cx)))
-            .on_action(cx.listener(|this, _: &PrintPrev, _, cx| this.print_step(-1, cx)))
-            .on_action(cx.listener(|this, _: &PrintNext, _, cx| this.print_step(1, cx)))
+            .on_action(cx.listener(|this, _: &PrintGo, w, cx| this.print_key_run(true, w, cx)))
+            .on_action(cx.listener(|this, _: &DialogRun, w, cx| this.print_key_run(false, w, cx)))
+            .on_action(cx.listener(|this, _: &PrintPrev, w, cx| this.print_arrow(-1, true, w, cx)))
+            .on_action(cx.listener(|this, _: &PrintNext, w, cx| this.print_arrow(1, true, w, cx)))
+            .on_action(cx.listener(|this, _: &DialogUp, w, cx| this.print_arrow(-1, false, w, cx)))
+            .on_action(cx.listener(|this, _: &DialogDown, w, cx| this.print_arrow(1, false, w, cx)))
+            .on_action(cx.listener(|this, _: &TabNext, w, cx| this.print_tab(1, w, cx)))
+            .on_action(cx.listener(|this, _: &TabPrev, w, cx| this.print_tab(-1, w, cx)))
+            // (Space on a control; not bound as a key, so the page range still types spaces)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, w, cx| {
+                if ev.keystroke.key == "space" && this.print.as_ref().and_then(|d| d.key).is_some_and(|k| k != Stop::Range) {
+                    this.print_key_run(false, w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            // (the pointer takes over from the keyboard)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
+                if let Some(d) = &mut this.print {
+                    d.key = None;
+                }
+            }))
             .on_action(cx.listener(|this, _: &PrintFirst, _, cx| this.print_step(i64::MIN, cx)))
             .on_action(cx.listener(|this, _: &PrintLast, _, cx| this.print_step(i64::MAX, cx)))
             .when(geo.wide || inline, |c| c.child(self.print_well(t, well, sheet, cx)))
@@ -831,7 +1061,7 @@ impl Reader {
                 .id("print-overlay")
                 .occlude()
                 .absolute()
-                .top(px(if self.print_only { TITLE_H } else { self.top_h() }))
+                .top(px(self.top_h()))
                 .left_0()
                 .right_0()
                 .bottom_0()
@@ -939,7 +1169,7 @@ impl Reader {
             .items_center()
             .p(px(4.0))
             .gap(px(2.0))
-            .rounded(px(10.0))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -948,7 +1178,7 @@ impl Reader {
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
             .when(n > 1, |p| {
-                p.child(self.ghost("print-prev", t, 28.0, 28.0, d.shown > 0, false, "Previous page (Page Up)".into(),
+                p.child(self.ghost("print-prev", t, 32.0, 32.0, d.shown > 0, false, "Previous page (Page Up)".into(),
                     |c| icon("left", 16.0, c).into_any_element(), cx, |this, _, cx| this.print_step(-1, cx)))
             })
             .child(
@@ -965,17 +1195,17 @@ impl Reader {
                     .children(doc_page.map(|s| div().text_color(t.text3).child(s))),
             )
             .when(n > 1, |p| {
-                p.child(self.ghost("print-next", t, 28.0, 28.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
+                p.child(self.ghost("print-next", t, 32.0, 32.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
                     |c| icon("right", 16.0, c).into_any_element(), cx, |this, _, cx| this.print_step(1, cx)))
             })
             .when(n > 0, |p| {
                 let z = d.zoom;
                 p.child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(t.stroke2))
-                    .child(self.ghost("print-zoom-out", t, 28.0, 28.0, z > 1.0, false, "Smaller (Ctrl + wheel)".into(),
+                    .child(self.ghost("print-zoom-out", t, 32.0, 32.0, z > 1.0, false, "Smaller (Ctrl + wheel)".into(),
                         |c| icon("minus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(-1, cx)))
                     .child(div().min_w(px(40.0)).flex().justify_center().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2)
                         .child(format!("{:.0}%", z * 100.0)))
-                    .child(self.ghost("print-zoom-in", t, 28.0, 28.0, z < 6.0, false, "Larger (Ctrl + wheel; drag to move)".into(),
+                    .child(self.ghost("print-zoom-in", t, 32.0, 32.0, z < 6.0, false, "Larger (Ctrl + wheel; drag to move)".into(),
                         |c| icon("plus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(1, cx)))
             });
 
@@ -985,7 +1215,7 @@ impl Reader {
             .w(px(well.0))
             .h(px(well.1))
             .flex_none()
-            .rounded(px(6.0))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
             .bg(fill)
             .overflow_hidden()
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
@@ -1065,12 +1295,15 @@ impl Reader {
 
     fn print_settings(&self, t: &Theme, geo: &Geo, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.print.as_ref().unwrap();
+        // (the control the keyboard is on gets the focus ring, section 6)
+        let on = |stop: Stop| d.key == Some(stop);
         let stacked = geo.compact && geo.card.2 < 292.0;
         let tiny = stacked && geo.card.2 < 158.0;
         let label = |s: &'static str| div().flex_none().when(!stacked, |d| d.w(px(LABEL_W))).text_size(px(12.0)).text_color(t.text2).child(s);
         let row = || div().flex().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
         let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: Rc<dyn Fn(&mut Reader, usize, &mut Window, &mut Context<Reader>)>| {
-            let (hover, pressed, chosen, shadow1) = (t.hover, t.pressed, t.chosen, t.shadow1);
+            // (the chosen segment white on `fill`, D22; the others lit by the hover tile, D21)
+            let (tile, fill, fill_text) = (t.hover_tile(false, true), t.fill, t.fill_text);
             div()
                 .when(stacked, |s| s.w_full().flex_none())
                 .when(!stacked, |s| s.flex_1())
@@ -1079,7 +1312,7 @@ impl Reader {
                 .flex()
                 .when(tiny, |s| s.flex_col())
                 .gap(px(2.0))
-                .rounded(px(8.0))
+                .rounded(px(crate::theme::tokens::radius::CARD))
                 .bg(t.hover)
                 .children(labels.iter().enumerate().map(|(i, l)| {
                     let on_ = i == selected;
@@ -1092,14 +1325,12 @@ impl Reader {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.0))
+                        .rounded(px(crate::theme::tokens::radius::CONTROL))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if on_ { t.text } else { t.text2 })
-                        .when(on_, move |s| {
-                            s.bg(chosen).shadow(vec![BoxShadow { color: shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
-                        })
-                        .when(!on_, move |s| s.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+                        .text_color(if on_ { fill_text } else { t.text2 })
+                        .when(on_, move |s| s.bg(fill))
+                        .when(!on_, move |s| s.hover(move |s| tile.on(s)))
                         .child(*l)
                         .when(!d.busy, |s| s.on_click(cx.listener(move |this, _: &ClickEvent, w, cx| f(this, i, w, cx))))
                 }))
@@ -1112,7 +1343,7 @@ impl Reader {
             Printers::Ready(l) if l.is_empty() => ("No printers installed".to_string(), t.text2, false),
             Printers::Ready(l) => (l.get(d.chosen).map(|p| p.name.clone()).unwrap_or_default(), t.text, !d.busy),
         };
-        let (hover, pressed) = (with_alpha(t.text, 0.08), with_alpha(t.text, 0.04));
+        let row_tile = t.hover_tile(false, false);
         let picker = div()
             .id("print-picker")
             .when(stacked, |p| p.w_full().flex_none().px(px(4.0)).gap(px(3.0)))
@@ -1121,11 +1352,11 @@ impl Reader {
             .h(px(32.0))
             .flex()
             .items_center()
-            .rounded(px(6.0))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
             .bg(with_alpha(t.text, 0.05))
             .border_1()
             .border_color(if d.list_open { t.accent_fg } else { t.stroke2 })
-            .when(pickable, move |p| p.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+            .when(pickable, move |p| p.hover(move |s| row_tile.on(s)))
             .when(!tiny && !matches!(d.printers, Printers::Loading), |p| p.child(icon("print", 16.0, t.text3)))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(picker_color).child(picker_text.clone()))
             .when(pickable, |p| p.child(icon("down", 14.0, t.text3)).tooltip(tip(picker_text, t)))
@@ -1148,6 +1379,7 @@ impl Reader {
             (_, CapsState::Failed) => ("This printer isn't responding".to_string(), t.err),
             (_, CapsState::Ready(c)) => (oriented_summary(&c.summary, self.shown_paper().is_some_and(|p| p.landscape())), t.text3),
         };
+        let failed = matches!(d.caps, CapsState::Failed) && !none && !matches!(d.printers, Printers::Loading);
         let link_on = d.caps().is_some() && !d.busy;
         let accent = t.accent_fg;
         let link = |id: &'static str, text: &'static str, tooltip: &'static str, enabled: bool| {
@@ -1156,7 +1388,7 @@ impl Reader {
                 .flex_none()
                 .when(!stacked, |l| l.ml(px(8.0)))
                 .text_size(px(12.0))
-                .text_color(if enabled { accent } else { with_alpha(t.text, 0.3) })
+                .text_color(if enabled { accent } else { t.disabled })
                 .when(enabled, move |l| l.cursor(CursorStyle::PointingHand).hover(move |s| s.underline()).active(|s| s.opacity(0.75)))
                 .child(text)
                 .tooltip(tip(tooltip, t))
@@ -1167,21 +1399,26 @@ impl Reader {
             .mt(px(4.0))
             .flex()
             .justify_between()
-            .child(div().when(stacked, |s| s.w_full()).when(!stacked, |s| s.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(summary_color).child(summary))
+            .child(if failed {
+                // (an error: the warning sign, red, wrapped, D23)
+                super::error_line(t, summary, 12.0).when(stacked, |s| s.w_full()).when(!stacked, |s| s.flex_1().min_w_0())
+            } else {
+                div().when(stacked, |s| s.w_full()).when(!stacked, |s| s.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(summary_color).child(summary)
+            })
             .when(none, |r| {
-                r.child(link("print-add", "Add a printer…", "Opens Windows Settings", true).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                r.child(super::key_ring(link("print-add", "Add a printer…", "Opens Windows Settings", true).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     cx.open_url("ms-settings:printers");
-                })))
+                })), on(Stop::AddPrinter), 4.0, t))
             })
             .when(!none && !matches!(d.printers, Printers::Loading), |r| {
-                r.child(link("driver-properties", "Paper & quality…", "Open this printer's paper, quality and two-sided settings", link_on).when(link_on, |l| {
+                r.child(super::key_ring(link("driver-properties", "Paper & quality…", "Open this printer's paper, quality and two-sided settings", link_on).when(link_on, |l| {
                     l.on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.printer_settings(w, cx)))
-                }))
+                }), on(Stop::Paper), 4.0, t))
             });
 
         // pages
         let mode = d.mode;
-        let pages_row = row().mt(px(8.0)).child(label("Pages")).child(segmented(
+        let pages_row = row().mt(px(8.0)).child(label("Pages")).child(super::key_ring(segmented(
             "print-pages",
             &["All", "Current", "Custom"],
             match mode {
@@ -1191,7 +1428,7 @@ impl Reader {
             },
             cx,
             Rc::new(|this, i, w, cx| this.set_pages_mode([PagesMode::All, PagesMode::Current, PagesMode::Custom][i], w, cx)),
-        ));
+        ), on(Stop::Pages), crate::theme::tokens::radius::CARD, t));
         let error = match (&d.range, d.empty_error) {
             (Range::TooMany, _) => Some("Choose at most one million pages per job.".into()),
             (Range::Format, _) => Some("Use page numbers and ranges, like 1-3, 5".to_string()),
@@ -1213,17 +1450,20 @@ impl Reader {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .rounded(px(6.0))
+                        .rounded(px(crate::theme::tokens::radius::CONTROL))
+                        .relative()
                         .bg(with_alpha(t.text, 0.05))
                         .border_1()
-                        .border_color(if error.is_some() { t.err } else { t.accent_fg })
+                        .border_color(if error.is_some() { t.err } else { t.stroke2 })
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(t.text)
                         .child(div().flex_1().min_w_0().child(self.range_input.clone()))
+                        .child(super::field_line(self.field_on[3] && error.is_none(), t))
                         .child(div().flex_none().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text3).child(format!("of {}", d.count))),
                 )
-                .children(error.clone().map(|e| div().mt(px(2.0)).when(!stacked, |d| d.h(px(16.0))).text_size(px(12.0)).text_color(t.err).child(e)))
+                // (wrapped, never cut off: D23)
+                .children(error.clone().map(|e| super::error_line(t, e, 12.0).mt(px(2.0))))
         });
 
         // copies
@@ -1236,7 +1476,7 @@ impl Reader {
             .p(px(2.0))
             .flex()
             .items_center()
-            .rounded(px(6.0))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
             .bg(with_alpha(t.text, 0.05))
             .border_1()
             .border_color(t.stroke2)
@@ -1256,11 +1496,11 @@ impl Reader {
                 |c| icon("plus", 14.0, c).into_any_element(), cx, |this, _, cx| {
                     if let Some(d) = &mut this.print { d.copies = (d.copies + 1).min(99); cx.notify(); }
                 }));
-        let copies_row = row().mt(px(8.0)).child(label("Copies")).child(stepper);
+        let copies_row = row().mt(px(8.0)).child(label("Copies")).child(super::key_ring(stepper, on(Stop::Copies), crate::theme::tokens::radius::CONTROL, t));
 
         // colour (colour printers only)
         let color_row = d.caps().filter(|c| c.color_device).map(|_| {
-            row().mt(px(8.0)).child(label("Print in")).child(segmented(
+            row().mt(px(8.0)).child(label("Print in")).child(super::key_ring(segmented(
                 "print-color",
                 &["Color", "Black & white"],
                 if d.color { 0 } else { 1 },
@@ -1271,11 +1511,11 @@ impl Reader {
                         cx.notify();
                     }
                 }),
-            ))
+            ), on(Stop::Color), crate::theme::tokens::radius::CARD, t))
         });
 
         // orientation: each sheet its own way (Auto), or all portrait / landscape
-        let orient_row = row().mt(px(8.0)).child(label("Orientation")).child(segmented(
+        let orient_row = row().mt(px(8.0)).child(label("Orientation")).child(super::key_ring(segmented(
             "print-orient",
             &["Auto", "Portrait", "Landscape"],
             d.orient as usize,
@@ -1290,7 +1530,7 @@ impl Reader {
                     cx.notify();
                 }
             }),
-        ));
+        ), on(Stop::Orient), crate::theme::tokens::radius::CARD, t));
 
         // footer
         let n = d.page_count();
@@ -1302,7 +1542,6 @@ impl Reader {
             (n, c) => format!("{n} pages × {c}"),
         };
         let enabled = d.can_print() && !self.printing;
-        let (btn, btn_hover, btn_pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         let print_btn = div()
             .id("print-go")
             .h(px(32.0))
@@ -1312,21 +1551,15 @@ impl Reader {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
             .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .when(enabled, |b| {
-                b.bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
-                    .border_1()
-                    .border_color(with_alpha(lighter(btn, -0.12), 0.9))
-                    .text_color(t.btn_text)
-                    .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
-                    .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(btn_hover, 0.05), 0.), linear_color_stop(btn_hover, 1.))))
-                    .active(move |s| s.bg(btn_pressed))
+                super::primary_look(b, t)
                     .tooltip(tip("Print (Enter)", t))
                     .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.print_go(w, cx)))
             })
-            .when(!enabled, |b| b.bg(with_alpha(t.text, 0.08)).text_color(with_alpha(t.text, 0.35)))
+            .when(!enabled, |b| b.bg(with_alpha(t.text, 0.08)).text_color(t.disabled))
             .child("Print");
         let footer = div()
             .flex()
@@ -1334,10 +1567,10 @@ impl Reader {
             .when(stacked, |r| r.flex_col())
             .gap(px(8.0))
             .child(div().when(stacked, |d| d.w_full()).when(!stacked, |d| d.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(t.text3).child(count))
-            .child(self.ghost("print-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
+            .child(super::key_ring(self.ghost("print-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
-                |this, _, cx| this.close_print(cx)).when(stacked, |b| b.min_w_0()))
-            .child(print_btn);
+                |this, _, cx| this.close_print(cx)).when(stacked, |b| b.min_w_0()), on(Stop::Cancel), crate::theme::tokens::radius::CONTROL, t))
+            .child(super::key_ring(print_btn, on(Stop::Go), crate::theme::tokens::radius::CONTROL, t));
 
         let layout = d.batch.as_ref().filter(|b| b.photos).map(|b| {
             let selected = PhotoLayout::ALL.iter().position(|l| *l == b.layout).unwrap_or(0);
@@ -1353,21 +1586,21 @@ impl Reader {
                 .flex()
                 .flex_col()
                 .flex_none()
-                .child(row().mt(px(8.)).child(label("Layout")).child(segmented(
+                .child(row().mt(px(8.)).child(label("Layout")).child(super::key_ring(segmented(
                     "photo-grid",
                     &["Full page", "2-up", "4-up", "9-up"],
                     selected,
                     cx,
                     choose(0),
-                )))
-                .child(row().mt(px(4.)).child(label("Size (cm)")).child(segmented(
+                ), on(Stop::Grid), crate::theme::tokens::radius::CARD, t)))
+                .child(row().mt(px(4.)).child(label("Size (cm)")).child(super::key_ring(segmented(
                     "photo-cm",
                     &["10 × 15", "13 × 18", "20 × 25"],
                     selected.checked_sub(4).unwrap_or(usize::MAX),
                     cx,
                     choose(4),
-                )))
-                .child(row().mt(px(8.)).child(label("Framing")).child(segmented(
+                ), on(Stop::Cm), crate::theme::tokens::radius::CARD, t)))
+                .child(row().mt(px(8.)).child(label("Framing")).child(super::key_ring(segmented(
                     "photo-crop",
                     &["Fit whole", "Crop to fill"],
                     usize::from(b.crop),
@@ -1378,7 +1611,7 @@ impl Reader {
                             cx.notify();
                         }
                     }),
-                )))
+                ), on(Stop::Crop), crate::theme::tokens::radius::CARD, t)))
         });
         let note = d
             .submit_error
@@ -1426,7 +1659,7 @@ impl Reader {
                     .mt(px(14.0))
                     .flex()
                     .flex_col()
-                    .child(row().child(label("Printer")).child(picker))
+                    .child(row().child(label("Printer")).child(super::key_ring(picker, on(Stop::Picker), crate::theme::tokens::radius::CONTROL, t)))
                     .child(summary_row)
                     .when(d.batch.is_none(),|v|v.child(pages_row))
                     .when_some(selection,|v,s|v.child(div().mt(px(6.)).text_size(px(12.)).text_color(t.text2).child(s)))
@@ -1438,7 +1671,7 @@ impl Reader {
                     })
                     .children(color_row)
                     .child(orient_row)
-                    .when_some(note,|v,s|v.child(div().mt(px(7.)).text_size(px(12.)).text_color(t.err).child(s.clone()))),
+                    .when_some(note,|v,s|v.child(super::error_line(t, s.clone(), 12.0).mt(px(7.)))),
             )
             .child(div().mt(px(16.0)).when(geo.compact, |r| r.flex_none()).child(footer))
     }
@@ -1456,7 +1689,7 @@ impl Reader {
         let x = if geo.compact { (self.win.0 - width) / 2.0 } else { (px_ + pw - width).max(8.0) };
         let below = py_ + ph + 4.0;
         let y = if geo.compact { (self.win.1 - h) / 2.0 } else if below + h <= self.win.1 - 8.0 { below } else { (py_ - 4.0 - h).max(8.0) };
-        let (hover, pressed) = (t.hover, t.pressed);
+        let tile = t.hover_tile(false, false);
         div()
             .id("print-list")
             .occlude()
@@ -1467,7 +1700,7 @@ impl Reader {
             .max_h(px(h))
             .overflow_y_scroll()
             .p(px(4.0))
-            .rounded(px(8.0))
+            .rounded(px(crate::theme::tokens::radius::MENU))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -1491,9 +1724,9 @@ impl Reader {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .rounded(px(4.0))
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
+                    .rounded(px(crate::theme::tokens::radius::MENU_ITEM))
+                    .group(crate::theme::TILE_GROUP)
+                    .hover(move |s| tile.on(s))
                     .when(width >= 180.0, |r| r.child(icon("print", 16.0, if selected { t.accent_fg } else { t.text3 })))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(t.text).child(p.name.clone()))
                     .when(p.default && width >= 180.0, |r| r.child(div().flex_none().text_size(px(11.0)).text_color(t.text3).child("Default")))

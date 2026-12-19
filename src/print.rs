@@ -26,18 +26,22 @@ pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i
 
 /// One step of a print job (on the PDF thread): the first starts the document, then each prints
 /// one page, the last ends the document. `Some(result)` when the job is over.
-pub fn step(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
-    let r = step_page(api, doc, job);
+pub fn step(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
+    let r = step_page(doc, job);
     if r.is_some() {
         // (the job is over: the copy a form prints from goes)
-        doc.drop_print_copy(api);
+        doc.drop_print_copy();
     }
     r
 }
 
-fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
+fn step_page(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
     let dc = HDC(job.dc as *mut c_void);
     if !job.started {
+        // (a form prints as filled in now: edits during the job wait for the next one)
+        if !doc.freeze_print_copy() {
+            return Some(Err("Couldn't prepare a copy of the filled form for printing.".into()));
+        }
         let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
         let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
         if unsafe { StartDocW(dc, &info) } <= 0 {
@@ -72,7 +76,7 @@ fn step_page(api: &Api, doc: &mut Document, job: &mut PrintJob) -> Option<Result
     // (a document with a form prints from its copy with the fields flattened in: vector output,
     // and fields marked not to print stay off paper)
     let ok = unsafe { StartPage(dc) } > 0
-        && doc.printable(api).is_some_and(|d|d.render_to_dc(api, p, dc.0, x, y, w, h, rotate, job.gray))
+        && doc.printable().is_some_and(|d|d.render_to_dc(p, dc.0, x, y, w, h, rotate, job.gray))
         && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
@@ -130,7 +134,7 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var_os("SKYLEAF_PHOTO_PRINT_SOURCE").unwrap());
         let output = std::path::Path::new(&output);
         assert!(!output.exists());
-        let files = batch::inspect(None, vec![path], 0).unwrap();
+        let files = batch::inspect(None, vec![path], 0, None).unwrap();
         let setup = crate::printers::Setup::load("Microsoft Print to PDF").unwrap();
         let plan = batch::Plan::new(files, setup.paper().unwrap(), batch::Layout::Full, false, 1).unwrap();
         assert_eq!(
@@ -148,32 +152,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("skyleaf-print-test-{}.pdf", std::process::id()));
         std::fs::write(&path, crate::pdf::tests::tiny_pdf()).unwrap();
         let mut doc = Document::open(&api, &path, None).unwrap();
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            let mut info = BITMAPINFO::default();
-            info.bmiHeader = BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: 400,
-                biHeight: -200, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-            let old = SelectObject(dc, bmp.into());
-            let _ = PatBlt(dc, 0, 0, 400, 200, WHITENESS);
-            assert!(doc.render_to_dc(&api, 0, dc.0, 0, 0, 400, 200, 0, false));
-            let _ = GdiFlush();
-            let px = std::slice::from_raw_parts(bits as *const u8, 400 * 200 * 4);
-            let at = |x: usize, y: usize| &px[(y * 400 + x) * 4..(y * 400 + x) * 4 + 3];
-            assert_eq!(at(90, 110), &[0, 0, 0]);
-            assert_eq!(at(10, 10), &[255, 255, 255]);
-            SelectObject(dc, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(dc);
-        }
-        doc.close(&api);
+        let mut surface = crate::dib::Dib::new(400, 200).unwrap();
+        assert!(unsafe { PatBlt(surface.dc, 0, 0, 400, 200, WHITENESS) }.as_bool());
+        assert!(doc.render_to_dc(0, surface.dc.0, 0, 0, 400, 200, 0, false));
+        let px = surface.bytes().unwrap();
+        let at = |x: usize, y: usize| &px[(y * 400 + x) * 4..(y * 400 + x) * 4 + 3];
+        assert_eq!(at(90, 110), &[0, 0, 0]);
+        assert_eq!(at(10, 10), &[255, 255, 255]);
+        drop(doc);
         let _ = std::fs::remove_file(&path);
     }
 

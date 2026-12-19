@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    App, Bounds, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
     UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
@@ -196,14 +196,15 @@ impl TextInput {
             self.replace_text_in_range(None, &one_line, window, cx);
         }
     }
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
-        }
+    fn copy_selection(&self, window: &Window) -> bool {
+        !self.selected.is_empty() && !self.masked && crate::backdrop::hwnd(window)
+            .is_some_and(|h| crate::clipboard::text(h.0 as isize, &self.content[self.selected.clone()]))
+    }
+    fn copy(&mut self, _: &Copy, window: &mut Window, _: &mut Context<Self>) {
+        self.copy_selection(window);
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected.clone()].to_string()));
+        if self.copy_selection(window) {
             self.replace_text_in_range(None, "", window, cx)
         }
     }

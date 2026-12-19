@@ -551,6 +551,7 @@ impl WindowsWindow {
             params.bounds,
             this.state.borrow().scale_factor,
             this.state.borrow().border_offset,
+            params.windows_work_area_fit, // Skyleaf patch
         )?;
         if params.show {
             unsafe { SetWindowPlacement(hwnd, &placement)? };
@@ -1430,6 +1431,7 @@ fn retrieve_window_placement(
     initial_bounds: Bounds<Pixels>,
     scale_factor: f32,
     border_offset: WindowBorderOffset,
+    work_fit: Option<WindowsWorkAreaFit>, // Skyleaf patch
 ) -> Result<WINDOWPLACEMENT> {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -1444,6 +1446,29 @@ fn retrieve_window_placement(
     };
     let bounds = bounds.to_device_pixels(scale_factor);
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
+    // Skyleaf patch: avoid a second, visible SetWindowPos after the first draw.
+    // rcNormalPosition uses workspace coordinates for an overlapped window.
+    if let Some(fit) = work_fit {
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut origin = POINT::default();
+        let mut outer = RECT::default();
+        if unsafe { GetMonitorInfoW(display.handle, &mut monitor) }.as_bool()
+            && unsafe { GetWindowRect(hwnd, &mut outer) }.is_ok()
+            && unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
+        {
+            let r = &mut placement.rcNormalPosition;
+            let work = monitor.rcWork;
+            let w = work.right - work.left;
+            let h = work.bottom - work.top;
+            let max_width = (w as f32 * fit.max_width.clamp(0.0, 1.0)) as i32;
+            let width = (r.right - r.left).min(max_width.max(1));
+            let height = if fit.full_height { h + border_offset.height_offset } else { (r.bottom - r.top).min(h) };
+            r.left = monitor.rcMonitor.left + (w - width) / 2;
+            r.top = monitor.rcMonitor.top + if fit.full_height { outer.top - origin.y } else { (h - height) / 2 };
+            r.right = r.left + width;
+            r.bottom = r.top + height;
+        }
+    }
     Ok(placement)
 }
 

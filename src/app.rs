@@ -2,8 +2,7 @@
 //! draws pages and their tiles at the screen's exact pixels), the floating size bar and a thin
 //! scroll bar. All state lives here; PDF work happens on the PDF thread (pdf.rs).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Bound;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{ScrollStrategy, UniformListScrollHandle, img, uniform_list};
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Corners, CursorStyle, Div, Entity, ExternalPaths,
+    AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Corners, CursorStyle, Div, Entity, ExternalPaths,
     FocusHandle, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage,
     ScrollDelta, ScrollWheelEvent, SharedString, Stateful, Window, WindowBounds, WindowControlArea, actions, canvas,
     div, linear_color_stop, linear_gradient, point, px, size, svg,
@@ -22,10 +21,10 @@ use crate::layout::{self, Anchor, Layout};
 use crate::input::{self, TextInput};
 use crate::positions::Positions;
 use crate::select::{Caret, Layer, Selection, Target};
-use crate::pdf::{DocInfo, Msg, NIGHT, OpenError, OutlineItem, PrintJob, RectsJob, SearchJob, TileKey, TileReq, Worker};
+use crate::pdf::{DocInfo, Msg, NIGHT, OpenError, OutlineItem, PrintJob, TileKey, TileReq, Worker};
 use crate::settings::{Settings, Zoom};
-use crate::theme::{self, CAPTION_FONT, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
-use crate::{backdrop, dialog, icons, print, search, trace};
+use crate::theme::{self, DISPLAY_FONT, NUM_FONT, Theme, UI_FONT};
+use crate::{backdrop, dialog, icons, print, trace};
 
 actions!(
     skyleaf,
@@ -33,13 +32,18 @@ actions!(
         Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
-        FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, AskSaveYes, AskSaveNo, PrintGo, PrintPrev, PrintNext, PrintFirst,
-        PrintLast, ToggleClean, TogglePin, DeletePhoto, ConfirmRecycle, ToggleSidebar
+        FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, PrintGo, PrintPrev, PrintNext, PrintFirst,
+        PrintLast, ToggleClean, TogglePin, ToggleSidebar, OpenSettings, MenuNext, MenuPrev,
+        MenuFirst, MenuLast, MenuRun, OpenMore, TabNext, TabPrev, DialogRun, DialogUp, DialogDown
     ]
 );
 
+mod card;
+mod find;
+use find::Finder;
 mod forms_ui;
 mod menus;
+mod welcome;
 mod clean;
 mod flyout;
 mod thumbnail_strip;
@@ -48,10 +52,12 @@ mod print_dialog;
 mod photo_files;
 mod photos;
 mod photo_actions;
+mod photo_save;
 use photo_files::PhotoTab;
 mod updates;
+mod settings_ui;
 use forms_ui::AskSave;
-use menus::RecentFile;
+use welcome::RecentFile;
 use print_dialog::PrintDialog;
 use updates::UpdateCard;
 
@@ -64,14 +70,44 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
         KeyBinding::new("ctrl-p", Print, r),
-        KeyBinding::new("delete", DeletePhoto, Some("Photo")),
+        KeyBinding::new("ctrl-,", OpenSettings, r),
+        // the menus: F10 opens More with the keyboard in it (as Windows' menu bars), then arrows
+        KeyBinding::new("f10", OpenMore, r),
+        KeyBinding::new("down", MenuNext, Some("Menu")),
+        KeyBinding::new("tab", MenuNext, Some("Menu")),
+        KeyBinding::new("up", MenuPrev, Some("Menu")),
+        KeyBinding::new("shift-tab", MenuPrev, Some("Menu")),
+        KeyBinding::new("home", MenuFirst, Some("Menu")),
+        KeyBinding::new("end", MenuLast, Some("Menu")),
+        KeyBinding::new("enter", MenuRun, Some("Menu")),
+        KeyBinding::new("space", MenuRun, Some("Menu")),
+        // Tab through a dialog's field and buttons (the field passes it on), Enter on a button;
+        // Space is taken in the dialogs' key handlers, so fields still type spaces (section 6)
+        KeyBinding::new("tab", TabNext, Some(crate::input::CONTEXT)),
+        KeyBinding::new("shift-tab", TabPrev, Some(crate::input::CONTEXT)),
+        KeyBinding::new("tab", TabNext, Some("PwCard")),
+        KeyBinding::new("shift-tab", TabPrev, Some("PwCard")),
+        KeyBinding::new("enter", DialogRun, Some("PwCard")),
+        KeyBinding::new("tab", TabNext, p),
+        KeyBinding::new("shift-tab", TabPrev, p),
+        KeyBinding::new("up", DialogUp, p),
+        KeyBinding::new("down", DialogDown, p),
         KeyBinding::new("ctrl-c", CopyText, Some("Photo")),
         KeyBinding::new("ctrl-insert", CopyText, Some("Photo")),
-        KeyBinding::new("enter", ConfirmRecycle, Some("RecycleCard")),
+        // (the recycle card: Enter takes the highlighted, safe choice; Delete again moves the photo)
+        KeyBinding::new("enter", CloseFind, Some("RecycleCard")),
         KeyBinding::new("ctrl-f", Find, r),
         KeyBinding::new("f3", FindNext, r),
         KeyBinding::new("shift-f3", FindPrev, r),
         KeyBinding::new("escape", CloseFind, r),
+        // A modal card owns the keyboard. Reader actions must not act on
+        // the document underneath it, even when a search box has focus.
+        KeyBinding::new("escape", CloseFind, Some("ReaderDialog")),
+        KeyBinding::new("ctrl-w", CloseFind, Some("ReaderDialog")),
+        KeyBinding::new("ctrl-f4", CloseFind, Some("ReaderDialog")),
+        KeyBinding::new("ctrl-p", Print, p),
+        KeyBinding::new("ctrl-s", Save, sc),
+        KeyBinding::new("f12", SaveAs, sc),
         KeyBinding::new("ctrl-g", GoToPage, r),
         KeyBinding::new("ctrl-=", ZoomIn, r),
         KeyBinding::new("ctrl-+", ZoomIn, r),
@@ -108,8 +144,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", FormUndo, f),
         KeyBinding::new("ctrl-y", FormRedo, f),
         KeyBinding::new("ctrl-shift-z", FormRedo, f),
-        KeyBinding::new("enter", AskSaveYes, sc),
-        KeyBinding::new("n", AskSaveNo, sc),
         KeyBinding::new("ctrl-shift-r", RotateLeft, r),
         KeyBinding::new("pagedown", PageDown, d),
         KeyBinding::new("space", PageDown, d),
@@ -138,57 +172,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", PrintLast, p),
     ]);
     input::bind_keys(cx);
-}
-
-/// Text search: the query, the hits found so far (page → (first char, char count)), which one
-/// is current, and where the hits on the pages shown lie.
-#[derive(Default)]
-struct Finder {
-    open: bool,
-    query: String,
-    id: u64,
-    hits: BTreeMap<u32, Vec<(u32, u32)>>,
-    total: usize,
-    progress: (usize, usize),
-    current: Option<(u32, usize)>,
-    rects: HashMap<u32, Vec<Vec<[f32; 4]>>>,
-    asked: HashSet<u32>,
-    reveal: bool,
-}
-
-impl Finder {
-    fn searching(&self) -> bool {
-        self.progress.0 < self.progress.1
-    }
-
-    /// 1-based position of the current hit among all hits found.
-    fn ordinal(&self) -> usize {
-        match self.current {
-            Some((p, i)) => self.hits.range(..p).map(|(_, v)| v.len()).sum::<usize>() + i + 1,
-            None => 0,
-        }
-    }
-
-    fn step(&mut self, dir: i32) {
-        let Some((p, i)) = self.current.or_else(|| self.hits.keys().next().map(|&p| (p, 0))) else { return };
-        let here = self.hits.get(&p).map(|v| v.len()).unwrap_or(0);
-        self.current = if dir > 0 {
-            if i + 1 < here {
-                Some((p, i + 1))
-            } else {
-                self.hits
-                    .range((Bound::Excluded(p), Bound::Unbounded))
-                    .next()
-                    .or_else(|| self.hits.iter().next())
-                    .map(|(&q, _)| (q, 0))
-            }
-        } else if i > 0 {
-            Some((p, i - 1))
-        } else {
-            self.hits.range(..p).next_back().or_else(|| self.hits.iter().next_back()).map(|(&q, v)| (q, v.len() - 1))
-        };
-        self.reveal = true;
-    }
 }
 
 /// The title bar: compact, as Windows 11 draws its own (a multiple of 4, so that it is a whole
@@ -321,29 +304,27 @@ const RESIZE_REST: Duration = Duration::from_millis(120);
 /// The tiles of a page to have ready at a scroll: column, row, the tile's rectangle in the page
 /// and whether it is on screen (the others: a quarter of a view to each side, half a view above
 /// and below).
-fn page_tiles(p: layout::PageBox, (sx, sy): (i32, i32), (vwi, vhi): (i32, i32), is_visible: bool) -> Vec<(i32, i32, (i32, i32, i32, i32), bool)> {
+fn page_tiles(p: layout::PageBox, (sx, sy): (i32, i32), (vwi, vhi): (i32, i32), is_visible: bool) -> impl Iterator<Item = (i32, i32, (i32, i32, i32, i32), bool)> {
     let ahead = vhi / 2;
     let g = layout::grid(p.w, p.h);
     let cols = |from: i32, to: i32, size: i32, n: i32| ((from / size).clamp(0, n), (to / size + 1).clamp(0, n));
     let (tx0, tx1) = cols(sx - vwi / 4 - p.x, sx + vwi + vwi / 4 - p.x, g.tw.max(1), g.nx);
     let (ty0, ty1) = cols(sy - ahead - p.y, sy + vhi + ahead - p.y, g.th.max(1), g.ny);
-    let mut tiles = vec![];
-    for ty in ty0..ty1 {
-        for tx in tx0..tx1 {
+    (ty0..ty1).flat_map(move |ty| {
+        (tx0..tx1).filter_map(move |tx| {
             let (x, y, w, h) = g.rect(p.w, p.h, tx, ty);
             let (ax, ay) = (p.x + x, p.y + y);
             // only tiles across from the view (deep zoom: not the whole width)
             if ax + w < sx - vwi / 4 || ax > sx + vwi + vwi / 4 {
-                continue;
+                return None;
             }
             let on_screen = is_visible && ax + w > sx && ax < sx + vwi && ay + h > sy && ay < sy + vhi;
             if !on_screen && !(ay + h > sy - ahead && ay < sy + vhi + ahead) {
-                continue;
+                return None;
             }
-            tiles.push((tx, ty, (x, y, w, h), on_screen));
-        }
-    }
-    tiles
+            Some((tx, ty, (x, y, w, h), on_screen))
+        })
+    })
 }
 
 /// The line between two panes (hit area; drawn as a hairline).
@@ -393,6 +374,8 @@ struct Side {
     /// HIDE_AFTER later.
     poked: Instant,
     hovered: bool,
+    /// In clean view F9 keeps the floating strip visible until pressed again.
+    held: bool,
     contents: bool,
     pages: UniformListScrollHandle,
     /// Variable-height rows, allocated only when the clean thumbnail strip is first drawn.
@@ -401,6 +384,7 @@ struct Side {
     followed: Option<(usize, bool)>,
     thumbs: HashMap<u32, Thumb>,
     wanted: Vec<ThumbnailRequest>,
+    failed: HashMap<ThumbnailRequest, u8>,
     outline: Option<Arc<Vec<OutlineItem>>>,
     outline_asked: bool,
 }
@@ -416,6 +400,24 @@ struct Thumb {
 type ThumbnailRequest = (u64, u32, i32, i32, u8);
 
 impl Side {
+    fn thumbnail_requests(&mut self, mut missing: Vec<ThumbnailRequest>) -> Option<Vec<ThumbnailRequest>> {
+        if !self.failed.is_empty() {
+            // Allow another attempt if the sheet comes into view later.
+            self.failed.retain(|key, _| missing.contains(key));
+            missing.retain(|key| self.failed.get(key).is_none_or(|&n| n < 2));
+        }
+        if missing == self.wanted { return None; }
+        self.wanted.clone_from(&missing);
+        Some(missing)
+    }
+
+    fn thumbnail_failed(&mut self, key: ThumbnailRequest) {
+        if self.wanted.contains(&key) {
+            *self.failed.entry(key).or_default() += 1;
+            self.wanted.retain(|&k| k != key);
+        }
+    }
+
     fn new() -> Side {
         Side {
             t: 0.0,
@@ -423,6 +425,7 @@ impl Side {
             last_step: None,
             poked: Instant::now(),
             hovered: false,
+            held: false,
             contents: false,
             pages: UniformListScrollHandle::new(),
             sheets: None,
@@ -430,11 +433,17 @@ impl Side {
             followed: None,
             thumbs: HashMap::new(),
             wanted: vec![],
+            failed: HashMap::new(),
             outline: None,
             outline_asked: false,
         }
     }
 }
+
+/// Whether the main window is see-through (Windows' acrylic). It is flat in the theme's `bg`,
+/// as Preview's calm background behind a page (the owner's choice for Sky design 0.5,
+/// DESIGN-NOTES.md); the drawn glass is for floating panels.
+const MAIN_GLASS: bool = false;
 
 const SIDE_W: f32 = 168.0;
 /// One small page in the panel: the box it fits in, and the row it takes.
@@ -637,15 +646,23 @@ pub struct Reader {
     view: (f32, f32),
     scale: f32,
     toast: Option<SharedString>,
+    /// The toast is an error (D23: red with the warning sign; it stays until clicked).
+    toast_error: bool,
     toast_id: u64,
+    rotation_hint: Option<u64>,
     /// The grip and the scrollbar at the pointer, and the document whose scroll line is lingering.
     clean: bool,
     grip: bool,
     bar_near: Option<usize>,
     bar_until: Option<(u64, Instant)>,
+    /// The scroll bar under the pointer (its thumb widens, Sky design section 6).
+    bar_hover: Option<usize>,
+    /// Counts the scroll bar's showings (each fade is its own animation).
+    bar_gen: usize,
     bar_timer: Option<gpui::Task<()>>,
     side_timer: Option<gpui::Task<()>>,
     /// The sidebar column's slide (0 closed, 1 open) and its last step.
+    sidebar_open: bool,
     sidebar_t: f32,
     sidebar_step: Option<Instant>,
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
@@ -679,7 +696,15 @@ pub struct Reader {
     wheel_fine: Option<Instant>,
     paper_window: Option<clean::PaperWindow>,
     /// A clean window's zoom under way: its picture stretched in a layered window over it.
-    zoom_cover: std::cell::RefCell<Option<clean::ZoomCover>>,
+    zoom_cover: Option<clean::ZoomCover>,
+    /// The drawn glass of the floating panels open now, taken as each opened (by panel), and
+    /// which panels the frame being drawn shows (the others' are let go).
+    backdrops: std::cell::RefCell<HashMap<&'static str, crate::glass::Backdrop>>,
+    backdrops_shown: std::cell::RefCell<Vec<&'static str>>,
+    /// Glass let go of (a panel closed, moved or changed theme): freed from the GPU next frame.
+    backdrops_retired: std::cell::RefCell<Vec<Arc<RenderImage>>>,
+    /// Settings, while it is open.
+    settings_window: Option<gpui::WindowHandle<settings_ui::SettingsWindow>>,
     presented_file: Option<u64>,
     opening_paper: Option<clean::OpeningPaper>,
     presentation_held: bool,
@@ -698,6 +723,8 @@ pub struct Reader {
     /// The last wheel notch: when, which way (down), and how many in this run.
     wheel_run: Option<(Instant, bool, u32)>,
     printing: bool,
+    /// The document a PDF print job is printing from (its tab can't close until the job ends).
+    printing_doc: Option<u64>,
     asking: bool,
     /// The last press on the page: when, where and how many in a row (double, triple click).
     clicks: Option<(Instant, (f32, f32), u32)>,
@@ -710,6 +737,9 @@ pub struct Reader {
     page_input: Entity<TextInput>,
     pw_input: Entity<TextInput>,
     focus_pw: bool,
+    /// The password card's buttons by keyboard: what holds it, and Cancel (1) or Open (2).
+    pw_focus: FocusHandle,
+    pw_key: Option<u8>,
     /// Skyleaf's print dialog, while it is open; its keyboard focus, and its page-range field.
     print: Option<PrintDialog>,
     /// Tiles a form redrew under: drawn again (shown until then).
@@ -725,6 +755,11 @@ pub struct Reader {
     update: Option<UpdateCard>,
     update_seq: u64,
     restart_after_close: bool,
+    /// The files open when the update finished installing, in tab order: the new version opens
+    /// them (taken before the close asks about changes, which closes tabs one by one).
+    restart_paths: Vec<PathBuf>,
+    /// The update's files are being swapped: the window can't close and the card can't cancel.
+    installing_update: bool,
     /// An update was installed while this copy runs (it starts with the next start).
     update_installed: bool,
     update_focus: FocusHandle,
@@ -737,8 +772,19 @@ pub struct Reader {
     /// The More menu, and when a click outside closed it (so the button doesn't reopen it).
     more: bool,
     more_closed: Option<Instant>,
+    /// The list of tabs that don't fit in the title bar.
+    tab_menu: bool,
+    /// The find bar moved to the left, off a hit at the top of the document.
+    find_left: bool,
+    /// Which of the find, page, password and page-range fields has the keyboard.
+    field_on: [bool; 4],
+    /// The open menu's keyboard: what holds it, and the item it is on.
+    menu_focus: FocusHandle,
+    menu_key: Option<usize>,
+    menu_scroll: gpui::ScrollHandle,
     /// The recent files in the empty window.
     recent: Vec<RecentFile>,
+    start_key: Option<welcome::StartItem>,
     recent_dirty: bool,
     recent_loading: bool,
     /// The window (owner of Windows' dialogs).
@@ -767,8 +813,18 @@ pub struct Reader {
     win: (f32, f32),
 }
 
+struct Opening {
+    path: Option<PathBuf>,
+    settings: Settings,
+    print_paths: Option<Vec<PathBuf>>,
+    positions: Positions,
+    first_pdf: Option<Msg>,
+    sized: bool,
+}
+
 impl Reader {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, opening: Opening) -> Self {
+        let Opening { path, settings, print_paths, positions, first_pdf, sized } = opening;
         let print_only = print_paths.is_some();
         let clean_start = settings.clean_start && !print_only;
         let focus = cx.focus_handle();
@@ -801,12 +857,18 @@ impl Reader {
             cx.notify();
         })
         .detach();
+        // Moving without a resize can change which side has room for a popup.
+        cx.observe_window_bounds(window, |this, _, cx| {
+            if this.flyout.is_some() || (this.t.side.t > 0.0 && !this.sidebar_docked()) {
+                cx.notify();
+            }
+        }).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && this.t.photo.is_some() && this.t.opening.is_none()
                 && let Some(worker) = &this.photo_worker {
                 worker.refresh_folder(this.t.doc_id);
             }
-            let glass = backdrop::glass_supported();
+            let glass = MAIN_GLASS && backdrop::glass_supported();
             if glass != this.glass {
                 this.glass = glass;
                 this.applied = None;
@@ -831,8 +893,7 @@ impl Reader {
         })
         .detach();
 
-        // a PDF opens with its whole page in view
-        let (fit, zoom) = (Fit::Page, 1.0);
+        let (fit, zoom) = Self::opening_zoom(settings.default_zoom, settings.zoom);
         let page_input = cx.new(|cx| TextInput::new("", cx));
         let range_input = cx.new(|cx| TextInput::new("e.g. 1-3, 5", cx));
         cx.subscribe(&range_input, |this, input, _: &input::Changed, cx| {
@@ -847,11 +908,12 @@ impl Reader {
         });
 
         let opening = path.clone();
+        let initial = window.viewport_size();
         let mut reader = Reader {
             print_only,
-            opened_size: (settings.width, settings.height),
+            opened_size: (initial.width.into(), initial.height.into()),
             print_shown: false,
-            size_to_doc: !print_only && !settings.sized,
+            size_to_doc: !print_only && !sized,
             fitted: None,
             focus,
             worker,
@@ -865,14 +927,16 @@ impl Reader {
             wanted: vec![],
             settings,
             system_light: backdrop::system_light(),
-            glass: backdrop::glass_supported(),
+            glass: MAIN_GLASS && backdrop::glass_supported(),
             applied: None,
             title_dirty: true,
             drag: None,
             view: (0.0, 0.0),
             scale: 1.0,
             toast: None,
+            toast_error: false,
             toast_id: 0,
+            rotation_hint: None,
             wheel_run: None,
             clean_anim: None,
             zoom_glide: None,
@@ -884,7 +948,11 @@ impl Reader {
             painted: Default::default(),
             wheel_fine: None,
             paper_window: None,
-            zoom_cover: std::cell::RefCell::new(None),
+            zoom_cover: None,
+            backdrops: Default::default(),
+            backdrops_shown: Default::default(),
+            backdrops_retired: Default::default(),
+            settings_window: None,
             presented_file: None,
             opening_paper: None,
             presentation_held: clean_start && opening.is_some(),
@@ -901,8 +969,11 @@ impl Reader {
             grip: false,
             bar_near: None,
             bar_until: None,
+            bar_hover: None,
+            bar_gen: 0,
             bar_timer: None,
             side_timer: None,
+            sidebar_open: false,
             sidebar_t: 0.0,
             sidebar_step: None,
             pinned: false,
@@ -911,6 +982,7 @@ impl Reader {
             watching: false,
             flyout: None,
             printing: false,
+            printing_doc: None,
             asking: false,
             clicks: None,
             find_input,
@@ -921,6 +993,8 @@ impl Reader {
             page_input,
             pw_input,
             focus_pw: false,
+            pw_focus: cx.focus_handle(),
+            pw_key: None,
             print: None,
             stale: HashSet::new(),
             failed: HashMap::new(),
@@ -930,6 +1004,8 @@ impl Reader {
             update: None,
             update_seq: 0,
             restart_after_close: false,
+            restart_paths: vec![],
+            installing_update: false,
             update_installed: false,
             update_focus: cx.focus_handle(),
             focus_update: false,
@@ -939,7 +1015,14 @@ impl Reader {
             fill_toasted: HashSet::new(),
             more: false,
             more_closed: None,
+            tab_menu: false,
+            find_left: false,
+            field_on: [false; 4],
+            menu_focus: cx.focus_handle(),
+            menu_key: None,
+            menu_scroll: gpui::ScrollHandle::new(),
             recent: vec![],
+            start_key: None,
             recent_dirty: true,
             recent_loading: false,
             hwnd: 0,
@@ -947,7 +1030,7 @@ impl Reader {
             focus_print: false,
             range_input,
             focus_doc: false,
-            positions: if print_only { Positions::default() } else { Positions::load() },
+            positions,
             t: TabState::new(fit, zoom, if path.is_some() { 1 } else { 0 }, opening),
             tabs: vec![TabState::new(Fit::Width, 1.0, 0, None)],
             cur: 0,
@@ -961,7 +1044,14 @@ impl Reader {
         };
         if let (Some(worker), Some(path)) = (first_photo, path) {
             reader.t.photo = Some(photo_files::PhotoTab::new(path));
+            // The preview often finished while DirectX was starting. Give the
+            // first render that result without waiting for the folder scan.
+            if let Ok(first) = worker.rx.try_recv() {
+                reader.photo_message(first);
+            }
             reader.attach_photo_worker(worker, cx);
+        } else if !print_only && let Some(first) = first_pdf.or_else(|| reader.worker.rx.try_recv().ok()) {
+            reader.on_msg(first, cx);
         }
         if let Some(paths) = print_paths { reader.open_print_paths(paths, cx); }
         reader
@@ -1007,28 +1097,66 @@ impl Reader {
         cx.notify();
     }
 
-    fn toggle_night(&mut self, cx: &mut Context<Self>) {
-        self.settings.night = !self.settings.night;
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
-        self.drop_thumbs();
-        let text = if self.settings.night { "Night pages: on" } else { "Night pages: off" };
-        self.show_toast(text.into(), cx);
-        cx.notify();
-    }
-
     fn drop_thumbs(&mut self) {
         for (_, th) in self.t.side.thumbs.drain() {
             self.to_drop.push(th.image);
         }
         self.t.side.wanted.clear();
+        self.t.side.failed.clear();
     }
 
     fn theme(&self) -> Theme {
         theme::theme(theme::kind_for(self.settings.theme, self.system_light), self.glass)
     }
 
+    /// The drawn glass behind the floating panel `id` at (x, y, w, h) (logical px in the
+    /// window): taken from the screen the first frame the panel is drawn (the screen still shows
+    /// what is under it then), and again if it moved. None: the panel is solid.
+    pub(crate) fn panel_glass(&self, id: &'static str, rect: (f32, f32, f32, f32), t: &Theme) -> Option<crate::glass::Backdrop> {
+        self.backdrops_shown.borrow_mut().push(id);
+        // (Windows' transparency effects off: the panel is solid, DESIGN section 7)
+        if self.hwnd == 0 || self.background || !backdrop::transparency_on() {
+            return None;
+        }
+        let mut kept = self.backdrops.borrow_mut();
+        let fresh = |b: &crate::glass::Backdrop| (b.at.0 - rect.0).abs() < 0.5 && (b.at.1 - rect.1).abs() < 0.5 && (b.size.0 - rect.2).abs() < 0.5 && b.size.1 >= rect.3 - 0.5 && b.kind == t.kind;
+        if let Some(b) = kept.get(id).filter(|b| fresh(b)) {
+            return Some(b.clone());
+        }
+        let b = crate::glass::take(windows::Win32::Foundation::HWND(self.hwnd as *mut _), rect, self.scale, t.kind)?;
+        if let Some(old) = kept.insert(id, b.clone()) {
+            self.backdrops_retired.borrow_mut().push(old.image);
+        }
+        Some(b)
+    }
+
+    /// Lets go of the glass of panels the last frame did not show (call at the start of a frame).
+    fn forget_closed_panels(&self) {
+        let shown = std::mem::take(&mut *self.backdrops_shown.borrow_mut());
+        let mut retired = self.backdrops_retired.borrow_mut();
+        self.backdrops.borrow_mut().retain(|id, b| {
+            let keep = shown.contains(id);
+            if !keep {
+                retired.push(b.image.clone());
+            }
+            keep
+        });
+    }
+
     /// The zoom to remember: a fit mode, or the size it was set to.
+    fn opening_zoom(default: crate::settings::DefaultZoom, last: Zoom) -> (Fit, f32) {
+        use crate::settings::DefaultZoom;
+        match default {
+            DefaultZoom::Page => (Fit::Page, 1.0),
+            DefaultZoom::Width => (Fit::Width, 1.0),
+            DefaultZoom::Last => match last {
+                Zoom::Page => (Fit::Page, 1.0),
+                Zoom::Width => (Fit::Width, 1.0),
+                Zoom::Fixed(z) => (Fit::Free, z),
+            },
+        }
+    }
+
     fn zoom_setting(&self) -> Zoom {
         if self.t.photo.is_some() { return self.settings.zoom }
         if let Some(zoom) = self.clean_saved_zoom() { return zoom }
@@ -1060,12 +1188,13 @@ impl Reader {
         self.settings.maximized = maximized;
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
-        self.remember_position();
         for i in 0..self.tabs.len() {
             if i != self.cur {
                 self.with_tab(i, |r| r.remember_position());
             }
         }
+        // Put the visible document first in Recents on the next launch.
+        self.remember_position();
         self.positions.save();
     }
 
@@ -1073,8 +1202,8 @@ impl Reader {
     /// down it), so it reopens there.
     fn remember_position(&mut self) {
         if let Some(photo) = &self.t.photo {
-            if photo.image.is_some() {
-                self.positions.set(&photo.path, 0, 0.0, self.t.rot);
+            if photo.image.is_some() && photo.reloading.is_none() {
+                self.positions.set_photo(&photo.path, self.t.rot, photo.stamp);
             }
             return;
         }
@@ -1088,17 +1217,38 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.ask_save.is_some() {
-            // (opened once the save question is answered)
+        let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
+        if occupied && self.settings.separate_window(&path) {
+            let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+                .arg("--new-window").arg(&path).spawn());
+            if result.is_ok() { return; }
+            self.show_toast("Couldn't open a new window. Opening a tab instead.".into(), cx);
+        }
+        self.open_tab(path, cx);
+    }
+
+    fn modal_open(&self) -> bool {
+        self.print.is_some() || self.ask_save.is_some() || self.recycle_prompt.is_some() || self.update.is_some()
+    }
+
+    fn open_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.start_key = None;
+        // Explorer and a file drop can arrive independently of keyboard focus.
+        // A tab switch would close a print preview or even cancel a batch job.
+        if self.modal_open() || self.asking {
             self.pending_opens.push(path);
             return;
         }
-        self.close_print(cx);
+        if matches!(self.close_later, Some(forms_ui::CloseLater::Window(_))) || self.close_window_pending {
+            self.close_later = None;
+            self.close_window_pending = false;
+            self.restart_cancelled(cx);
+        }
         let key = path.to_string_lossy().to_lowercase();
         let same = |t: &TabState| {
             t.opening.as_ref()
                 .or(t.doc.as_ref().map(|d| &d.path))
-                .or(t.photo.as_ref().map(|p| &p.path))
+                .or(t.photo.as_ref().filter(|p| p.error.is_none()).map(|p| &p.path))
                 .or(t.password.as_ref().map(|p| &p.path))
                 .is_some_and(|p| p.to_string_lossy().to_lowercase() == key)
         };
@@ -1142,7 +1292,7 @@ impl Reader {
         // (a glide lands, and the GPU's copy of a photo is only kept for the tab in front)
         self.finish_glide();
         self.finish_page_glide();
-        self.release_whole();
+        self.release_whole(self.split.is_some_and(|s| s.other == i));
         let old = self.cur;
         std::mem::swap(&mut self.t, &mut self.tabs[self.cur]);
         std::mem::swap(&mut self.t, &mut self.tabs[i]);
@@ -1173,8 +1323,8 @@ impl Reader {
             self.toggle_clean(cx);
             return;
         }
-        if self.split.is_some() {
-            self.split = None;
+        if let Some(split) = self.split.take() {
+            self.with_tab(split.other, |r| r.release_whole(false));
         } else if self.tabs.len() >= 2 {
             let other = if self.cur + 1 < self.tabs.len() { self.cur + 1 } else { self.cur - 1 };
             self.split = Some(Split { other, live_left: other > self.cur, ratio: 0.5, sync: false, sync_at: None });
@@ -1220,17 +1370,17 @@ impl Reader {
 
     /// The window's shared parts follow the tab now shown.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.zoom_cover = None;
         if self.opening_paper.take().is_some() && let Some(native) = &self.paper_window {
             native.cancel();
         }
         self.recycle_prompt = None;
         self.close_print(cx);
-        self.more = false;
+        self.close_menus();
         self.recent_dirty = true;
         self.title_dirty = true;
         self.press = None;
         self.hover = Hover::None;
-        self.menu = None;
         self.drag = None;
         self.t.page_edit = false;
         let q = self.t.find.query.clone();
@@ -1252,10 +1402,8 @@ impl Reader {
         if self.t.side.outline.is_none() {
             self.t.side.outline_asked = false;
         }
-        let rects = &self.t.find.rects;
-        self.t.find.asked.retain(|p| rects.contains_key(p));
         let f = &self.t.find;
-        if f.open && (f.searching() || (f.progress.1 == 0 && !f.query.is_empty())) {
+        if f.open && f.progress.1 == 0 && !f.query.is_empty() {
             self.restart_search(cx);
         }
         cx.notify();
@@ -1263,9 +1411,7 @@ impl Reader {
 
     /// A new empty tab after the current one, shown.
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        let (fit, zoom) = if self.t.photo.is_some() {
-            match self.settings.zoom { Zoom::Width => (Fit::Width,1.), Zoom::Page => (Fit::Page,1.), Zoom::Fixed(z) => (Fit::Free,z) }
-        } else { (self.t.fit,self.t.zoom) };
+        let (fit, zoom) = Self::opening_zoom(self.settings.default_zoom, self.zoom_setting());
         if let Some(s) = &mut self.split {
             if s.other > self.cur {
                 s.other += 1;
@@ -1340,10 +1486,12 @@ impl Reader {
 
     /// Closes a document on the PDF thread and drops its tiles.
     fn forget_doc(&mut self, doc_id: u64, opening_id: u64) {
-        for id in [doc_id, opening_id] {
+        for id in [doc_id, if opening_id != doc_id { opening_id } else { 0 }] {
             if id != 0 {
                 self.worker.close(id);
                 self.stale.retain(|k| k.doc != id);
+                // (its tiles' failures go with it: the map doesn't grow with each file opened)
+                self.failed.retain(|k, _| k.doc != id);
                 let keys: Vec<TileKey> = self.tiles.keys().filter(|k| k.doc == id).copied().collect();
                 for k in keys {
                     if let Some(t) = self.tiles.remove(&k) {
@@ -1387,10 +1535,15 @@ impl Reader {
 
     fn open_with(&mut self, path: PathBuf, password: Option<String>, cx: &mut Context<Self>) {
         self.remember_position();
-        self.positions.save();
+        self.recent_dirty = true;
+        if self.positions.pending() { self.positions.save(); } else { self.positions.refresh(); }
         self.next_id += 1;
-        if self.t.opening_id != self.t.doc_id {
-            if let Some(worker) = &self.photo_worker { worker.close(self.t.opening_id); }
+        if self.t.photo.as_ref().is_some_and(|p| p.error.is_some()) {
+            // A failed photo can be replaced in-place. Retire its folder and
+            // worker subscription even when the next item is also a photo.
+            self.drop_photo();
+        } else if self.t.opening_id != self.t.doc_id && let Some(worker) = &self.photo_worker {
+            worker.close(self.t.opening_id);
         }
         self.t.opening_id = self.next_id;
         if crate::photo::is_photo(&path) {
@@ -1399,14 +1552,14 @@ impl Reader {
             self.start_photo(path, (w.max(1.) as u32, h.max(1.) as u32), cx);
             return;
         }
+        // Remember the PDF zoom before dropping the photo's independent view.
+        self.finish_page_glide();
+        let last = self.zoom_setting();
         if self.t.photo.is_some() {
             self.drop_photo();
         }
-        // (a PDF opens with its whole page in view; a zoom still gliding lands first, or its
-        // end would put the fit back)
-        self.finish_page_glide();
         if !self.clean {
-            (self.t.fit, self.t.zoom) = (Fit::Page, 1.0);
+            (self.t.fit, self.t.zoom) = Self::opening_zoom(self.settings.default_zoom, last);
         }
         self.worker.open(self.t.opening_id, path.clone(), password);
         self.t.opening = Some(path);
@@ -1422,7 +1575,7 @@ impl Reader {
         };
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
-            Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
+            Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::ThumbFailed { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
             Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } | Msg::FormDone { doc } => Some(self.tab_of(*doc, false)),
             Msg::Found { id, .. } | Msg::Searched { id, .. } | Msg::HitRects { id, .. } => Some(
                 if self.t.find.id == *id { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].find.id == *id) },
@@ -1533,6 +1686,7 @@ impl Reader {
                     trace::mark("first tile");
                 }
                 self.stale.remove(&key);
+                self.failed.remove(&key);
                 if let Some(old) = self.tiles.insert(key, Tile { image, bytes, used: self.frame, warm: false }) {
                     self.tile_bytes -= old.bytes;
                     self.to_drop.push(old.image);
@@ -1541,36 +1695,34 @@ impl Reader {
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
             Msg::Thumb { doc, page, w, h, look, image } if self.settings.thumbnails && doc == self.t.doc_id => {
+                self.t.side.failed.remove(&(doc, page, w, h, look));
                 if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, look, image, used: self.frame }) {
                     self.to_drop.push(old.image);
                 }
             }
             Msg::Thumb { image, .. } => self.to_drop.push(image),
+            Msg::ThumbFailed { doc, page, w, h, look } => {
+                self.t.side.thumbnail_failed((doc, page, w, h, look));
+            }
             Msg::Outline { doc, items } if doc == self.t.doc_id => self.t.side.outline = Some(items),
             Msg::Layer { doc, page, layer } if doc == self.t.doc_id => {
-                self.t.layers.insert(page, layer);
+                if self.t.layers_asked.remove(&page) {
+                    self.t.layers.insert(page, layer);
+                }
             }
             Msg::Copied { doc, text } if self.has_doc(doc) => {
-                let n = text.chars().filter(|c| !c.is_whitespace()).count();
-                if n == 0 {
+                if text.is_empty() {
                     self.show_toast("There's no text to copy here (the page may be a scan)".into(), cx);
-                } else {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                } else if crate::clipboard::wide(self.hwnd, &text) {
                     self.show_toast("Copied".into(), cx);
+                } else {
+                    self.show_error(crate::clipboard::ERROR.into(), cx);
                 }
             }
-            Msg::Found { id, page, hits } if id == self.t.find.id => {
-                self.t.find.total += hits.len();
-                self.t.find.hits.insert(page, hits);
-                if self.t.find.current.is_none() {
-                    self.t.find.current = Some((page, 0));
-                    self.t.find.reveal = true;
-                }
-            }
+            Msg::CopyFailed { doc } if self.has_doc(doc) => self.show_error(crate::clipboard::ERROR.into(), cx),
+            Msg::Found { id, page, hits } if id == self.t.find.id => self.t.find.found(page, hits),
             Msg::Searched { id, done, total } if id == self.t.find.id => self.t.find.progress = (done, total),
-            Msg::HitRects { id, page, rects } if id == self.t.find.id => {
-                self.t.find.rects.insert(page, rects);
-            }
+            Msg::HitRects { id, page, rects } if id == self.t.find.id => self.t.find.measured(page, rects),
             Msg::Preview { req, image } => self.got_preview(req, image),
             Msg::FormDirty { doc, rects, edit } => self.got_form_dirty(doc, rects, edit),
             Msg::FormChanged { .. } => {
@@ -1580,10 +1732,15 @@ impl Reader {
                 }
             }
             Msg::FormFocus { focus, .. } => self.got_form_focus(focus, cx),
-            Msg::FormCopied { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Msg::FormCopied { text } => {
+                if !crate::clipboard::text(self.hwnd, &text) {
+                    self.show_error(crate::clipboard::ERROR.into(), cx);
+                }
+            }
             Msg::FormDone { .. } => self.t.inflight = self.t.inflight.saturating_sub(1),
-            Msg::TileFailed { key } => {
-                *self.failed.entry(key).or_default() += 1;
+            Msg::TileFailed { key } if self.has_doc(key.doc) => {
+                let count = self.failed.entry(key).or_default();
+                *count = count.saturating_add(1);
                 // (the PDF thread took it off its list: the next frame sends the list again)
                 self.wanted.clear();
             }
@@ -1591,200 +1748,21 @@ impl Reader {
             Msg::Saved { path, result, .. } => self.got_saved(path, result, cx),
             Msg::Printed { result } => {
                 self.printing = false;
+                self.printing_doc = None;
                 let text = match result {
                     Ok(1) => "Sent 1 page to the printer".to_string(),
                     Ok(n) => format!("Sent {n} pages to the printer"),
-                    Err(e) => e,
+                    Err(e) => {
+                        self.show_error(e, cx);
+                        String::new()
+                    }
                 };
-                self.show_toast(text, cx);
+                if !text.is_empty() {
+                    self.show_toast(text, cx);
+                }
             }
             _ => {}
         }
-    }
-
-    // ---- search ----------------------------------------------------------------------------
-
-    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.t.find.open = true;
-        self.find_input.update(cx, |i, cx| i.select_all_text(cx));
-        let handle = gpui::Focusable::focus_handle(self.find_input.read(cx), cx);
-        window.focus(&handle);
-        if !self.t.find.query.is_empty() && self.t.find.hits.is_empty() {
-            self.restart_search(cx);
-        }
-        cx.notify();
-    }
-
-    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.t.find.open {
-            return;
-        }
-        self.t.find.open = false;
-        self.search_seq += 1;
-        self.t.find.id = self.search_seq;
-        self.worker.search(self.t.find.id, None);
-        let query = std::mem::take(&mut self.t.find.query);
-        self.t.find = Finder { id: self.t.find.id, query, ..Finder::default() };
-        self.t.find.hits.clear();
-        window.focus(&self.focus);
-        cx.notify();
-    }
-
-    /// Starts the search again for the current query (it changed, or another document opened),
-    /// from the page on screen on.
-    fn restart_search(&mut self, cx: &mut Context<Self>) {
-        self.search_seq += 1;
-        let id = self.search_seq;
-        let query = std::mem::take(&mut self.t.find.query);
-        let open = self.t.find.open;
-        self.t.find = Finder { id, query, open, ..Finder::default() };
-        let folded = search::fold_query(&self.t.find.query);
-        if self.background {
-            return; // (a tab not shown searches when it is shown again)
-        }
-        match &self.t.doc {
-            Some(doc) if open && !folded.is_empty() => {
-                let n = doc.pages.len() as u32;
-                let start = (self.current_page() as u32).min(n.saturating_sub(1));
-                let order: Vec<u32> = (start..n).chain(0..start).collect();
-                self.t.find.progress = (0, order.len());
-                self.worker.search(id, Some(SearchJob { id, doc: self.t.doc_id, query: folded, order, next: 0 }));
-            }
-            _ => self.worker.search(id, None),
-        }
-        cx.notify();
-    }
-
-    fn find_step(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.t.find.open {
-            self.open_find(window, cx);
-            return;
-        }
-        self.t.find.step(dir);
-        cx.notify();
-    }
-
-    /// Asks for the hit rectangles of `pages` that have hits, and brings the current hit into
-    /// view when it changed. Called while preparing a frame.
-    fn find_frame(&mut self, l: &Layout, visible: std::ops::Range<usize>, window: &mut Window) {
-        if self.t.find.hits.is_empty() {
-            return;
-        }
-        let mut ask: Vec<u32> = visible.map(|p| p as u32).filter(|p| self.t.find.hits.contains_key(p)).collect();
-        if let Some((p, _)) = self.t.find.current {
-            ask.push(p);
-        }
-        for p in ask {
-            if !self.t.find.rects.contains_key(&p) && self.t.find.asked.insert(p) {
-                let hits = self.t.find.hits[&p].clone();
-                self.worker.rects(RectsJob { id: self.t.find.id, doc: self.t.doc_id, page: p, hits });
-            }
-        }
-        // (once a zoom's glide has landed: a scroll started on the way would be lost)
-        let Some((p, i)) = self.t.find.current.filter(|_| self.t.find.reveal && self.page_glide.is_none()) else { return };
-        let Some(page) = l.pages.get(p as usize).copied() else { return };
-        let (vw, vh) = self.view_dev();
-        let margin = (48.0 * self.scale) as f64;
-        let bottom = (self.margin_bottom() * self.scale) as f64;
-        let base = self.t.target.unwrap_or(self.t.scroll);
-        let to = match self.t.find.rects.get(&p).and_then(|r| r.get(i)).filter(|r| !r.is_empty()) {
-            Some(rs) => {
-                let rs: Vec<[f32; 4]> = rs.iter().map(|r| rot_rect(self.t.rot, *r)).collect();
-                let x0 = rs.iter().map(|r| r[0]).fold(1.0f32, f32::min) as f64 * page.w as f64 + page.x as f64;
-                let x1 = rs.iter().map(|r| r[2]).fold(0.0f32, f32::max) as f64 * page.w as f64 + page.x as f64;
-                let y0 = rs.iter().map(|r| r[1]).fold(1.0f32, f32::min) as f64 * page.h as f64 + page.y as f64;
-                let y1 = rs.iter().map(|r| r[3]).fold(0.0f32, f32::max) as f64 * page.h as f64 + page.y as f64;
-                self.t.find.reveal = false;
-                let y_ok = y0 >= base.1 + margin && y1 <= base.1 + vh - bottom;
-                let x_ok = x0 >= base.0 + margin / 2.0 && x1 <= base.0 + vw - margin / 2.0;
-                if y_ok && x_ok {
-                    return;
-                }
-                let y = if y_ok { base.1 } else { y0 - vh * 0.3 };
-                let x = if x_ok { base.0 } else { x0 - vw * 0.3 };
-                (x, y)
-            }
-            // not measured yet: go to its page now; the exact spot follows when it's known
-            None => {
-                let top = page.y as f64;
-                if top + page.h as f64 > base.1 && top < base.1 + vh {
-                    return;
-                }
-                (base.0, top - (self.margin_top() * self.scale) as f64)
-            }
-        };
-        self.t.target = Some(self.clamp(to));
-        window.request_animation_frame();
-    }
-
-    fn find_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let f = &self.t.find;
-        let (count, count_color) = if f.query.trim().is_empty() {
-            (String::new(), t.text3)
-        } else if f.total == 0 {
-            (if f.searching() { "…".into() } else { "No results".into() }, if f.searching() { t.text3 } else { t.err })
-        } else {
-            (format!("{} / {}{}", f.ordinal(), f.total, if f.searching() { "+" } else { "" }), t.text2)
-        };
-        let has = f.total > 0;
-        let narrow = self.clean && self.grip_button_rows() > 0;
-        let margin = if narrow { 4.0 } else { 24.0 };
-        let width = (self.view.0 - 2.0 * margin).clamp(1.0, 360.0);
-        let button_w = if narrow { 20.0 } else { 28.0 };
-        let count_row = narrow && width < 130.0 && !count.is_empty();
-        let height = if count_row { 76.0 } else if narrow { 58.0 } else { 36.0 };
-        let top = if self.clean {
-            if narrow && self.win.1 < self.grip_bottom() + height + 12.0 { 4.0 } else { self.grip_bottom() + 8.0 }
-        } else {
-            self.top_h() + 8.0
-        };
-        div()
-            .id("findbar")
-            .occlude()
-            .absolute()
-            .top(px(top))
-            // (over the live pane, two side by side)
-            .right(px(margin + (self.win.0 - self.left - self.view.0).max(0.0)))
-            .w(px(if narrow { width } else { width.max(200.0) }))
-            .h(px(height))
-            .flex()
-            .items_center()
-            .gap(px(2.0))
-            .pl(px(10.0))
-            .pr(px(4.0))
-            .when(narrow, |d| d.flex_wrap().justify_center().gap(px(1.0)).px(px(2.0)))
-            .rounded(px(10.0))
-            .bg(t.pill)
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
-            .when(!narrow, |d| d.child(icon("search", 16.0, t.text3)))
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .when(!narrow, |d| d.ml(px(6.0)).flex_1())
-                    .when(narrow, |d| d.w_full().flex_none().h(px(24.0)).px(px(3.0)))
-                    .text_size(px(13.0))
-                    .line_height(px(20.0))
-                    .text_color(t.text)
-                    .child(self.find_input.clone()),
-            )
-            .when(!narrow || !count.is_empty(), |d| {
-                d.child(div().px(px(if narrow { 1.0 } else { 6.0 })).min_w_0().truncate()
-                    .when(count_row, |d| d.w_full().flex_none().text_center())
-                    .font_family(NUM_FONT).text_size(px(12.0)).text_color(count_color).child(count))
-            })
-            .when(!narrow, |d| d.child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).flex_none().bg(t.stroke2)))
-            .child(self.ghost("find-prev", t, button_w, 28.0, has, false, "Previous (Shift+Enter)".into(),
-                |c| icon("up", 16.0, c).into_any_element(), cx, |this, w, cx| this.find_step(-1, w, cx)))
-            .child(self.ghost("find-next", t, button_w, 28.0, has, false, "Next (Enter)".into(),
-                |c| icon("down", 16.0, c).into_any_element(), cx, |this, w, cx| this.find_step(1, w, cx)))
-            .child(self.ghost("find-close", t, button_w, 28.0, true, false, "Close (Esc)".into(),
-                |c| icon("close", 16.0, c).into_any_element(), cx, |this, w, cx| this.close_find(w, cx)))
     }
 
     // ---- text, links, go to page, password ----------------------------------------------------
@@ -1818,18 +1796,25 @@ impl Reader {
         (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0).then_some((i, x, y))
     }
 
-    /// Asks for the text layers of the pages shown; forgets far-away ones.
+    /// Keep the full visible range, including when many tiny pages fit on the screen.
+    /// Retire queued work and its UI tracking together, so a return trip can request it again.
     fn request_layers(&mut self, visible: std::ops::Range<usize>) {
-        for p in visible.clone() {
+        let nearby = visible.start.saturating_sub(8)..visible.end.saturating_add(8);
+        let before = self.t.layers_asked.len();
+        let keep = |page: u32| nearby.contains(&(page as usize));
+        if self.t.layers.len() > visible.len() + 16 {
+            self.t.layers.retain(|&p, _| keep(p));
+        }
+        self.t.layers_asked.retain(|&p| keep(p));
+        let pruned = self.t.find.trim(&nearby);
+        if pruned || self.t.layers_asked.len() != before {
+            self.worker.retain_page_work(self.t.doc_id, nearby, self.t.find.current.map(|(p, _)| p));
+        }
+        for p in visible {
             let p = p as u32;
             if !self.t.layers.contains_key(&p) && self.t.layers_asked.insert(p) {
                 self.worker.layer(self.t.doc_id, p);
             }
-        }
-        if self.t.layers.len() > 48 {
-            let keep = |p: u32| (p as i64 - visible.start as i64).abs() < 24;
-            self.t.layers.retain(|&p, _| keep(p));
-            self.t.layers_asked.retain(|&p| keep(p));
         }
     }
 
@@ -1838,6 +1823,12 @@ impl Reader {
         window.focus(&self.focus);
         if self.t.doc.is_some() || self.t.photo.is_some() {
             self.menu = Some((ev.position.x.into(), ev.position.y.into()));
+            self.more = false;
+            self.tab_menu = false;
+            self.focus_menu(false, window);
+            // GPUI otherwise re-focuses the pane after this right-click,
+            // sending arrows, Home and Enter to the file behind the menu.
+            window.prevent_default();
             cx.notify();
         }
     }
@@ -1890,6 +1881,7 @@ impl Reader {
         if self.t.doc.is_none() || self.clean_controls_blocked() {
             return;
         }
+        self.close_menus();
         self.t.page_edit = true;
         let n = (self.current_page() + 1).to_string();
         self.page_input.update(cx, |i, cx| i.set_text(&n, cx));
@@ -1942,7 +1934,7 @@ impl Reader {
     /// Enter in a text field: go to the page typed, open with the password, or find the next hit.
     fn on_submit(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.print.is_some() {
-            self.print_go(window, cx);
+            self.print_range_done(window, cx);
         } else if self.t.page_edit {
             self.end_page_edit(true, window, cx);
         } else if self.t.password.is_some() {
@@ -1958,18 +1950,16 @@ impl Reader {
             self.focus_doc = true;
             cx.notify();
         } else if self.ask_save.is_some() {
-            self.ask_save_answer(2, window, cx);
-        } else if self.update_closable() {
-            self.close_update(cx);
+            self.ask_save_answer(forms_ui::SaveChoice::Cancel, window, cx);
         } else if self.print.is_some() {
             self.print_escape(cx);
-        } else if self.more {
-            self.more = false;
+        } else if self.update.is_some() {
+            self.close_update(cx);
+        } else if self.menu_open() {
+            self.close_menus();
             cx.notify();
         } else if self.t.form_focus.is_some() {
             self.form_leave(cx);
-        } else if self.menu.take().is_some() {
-            cx.notify();
         } else if self.t.page_edit {
             self.end_page_edit(false, window, cx);
         } else if self.t.password.is_some() {
@@ -1983,116 +1973,81 @@ impl Reader {
         }
     }
 
-    fn context_menu(&self, t: &Theme, at: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
-        let can_copy = self.t.selection.is_some_and(|s| !s.is_empty()) && self.t.doc.as_ref().is_some_and(|d| d.can_copy);
-        let (vw, vh) = (self.win.0, self.win.1 + self.top_h());
-        let w = (vw - 8.0).clamp(1.0, 220.0);
-        let item = |id: &'static str, label: &'static str, keys: &'static str, enabled: bool| {
-            let (hover, text, text3) = (t.hover, t.text, t.text3);
-            div()
-                .id(id)
-                .h(px(32.0))
-                .flex_none()
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(24.0))
-                .rounded(px(4.0))
-                .text_size(px(13.0))
-                .text_color(if enabled { text } else { with_alpha(text, 0.35) })
-                .when(enabled, move |d| d.hover(move |s| s.bg(hover)))
-                .child(label)
-                .when(w >= 214.0, |d| d.child(div().text_size(px(12.0)).text_color(text3).child(keys)))
-        };
-        let h = 6.0 * 32.0 + 8.0 + 9.0 + 9.0;
-        let x = at.0.min(vw - w - 8.0).max(4.0);
-        let y = if at.1 + h > vh - 8.0 { (at.1 - h).max(self.top_h()) } else { at.1 };
-        div()
-            .id("menu")
-            .occlude()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
-            .max_h(px((vh - y - 4.0).max(1.0)))
-            .overflow_y_scroll()
-            .p(px(4.0))
-            .flex()
-            .flex_col()
-            .rounded(px(8.0))
-            .bg(t.pill)
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu = None;
-                cx.notify();
-            }))
-            .child(item("m-copy", "Copy", "Ctrl+C", can_copy).when(can_copy, |d| {
-                d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.menu = None;
-                    this.copy_selection(cx);
-                    cx.notify();
-                }))
-            }))
-            .child(item("m-all", "Select all", "Ctrl+A", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.menu = None;
-                this.select_all(cx);
-            })))
-            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
-            .child(item("m-find", "Find…", "Ctrl+F", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                this.menu = None;
-                this.open_find(w, cx);
-            })))
-            .child(item("m-page", "Go to page…", "Ctrl+G", true).on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                this.menu = None;
-                this.start_page_edit(w, cx);
-            })))
-            .child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(t.stroke2))
-            .child(item("m-rot-r", "Rotate right", "Ctrl+R", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.menu = None;
-                this.rotate(1, cx);
-            })))
-            .child(item("m-rot-l", "Rotate left", "Ctrl+Shift+R", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.menu = None;
-                this.rotate(-1, cx);
-            })))
-    }
-
     /// A paper-sized window may be smaller than a dialog. Let the whole card scroll,
     /// keeping its normal layout and focus target inside the viewport.
     fn fit_clean_card(&self, id: &'static str, width: f32, card: Stateful<Div>) -> AnyElement {
         if !self.clean || (width >= 400.0 && self.win.1 >= 320.0) {
             return card.into_any_element();
         }
+        self.scroll_card(id, width, 400.0, None, card)
+    }
+
+    /// The buttons are at the bottom. Keyboard navigation can bring them
+    /// back into view even in a short landscape window.
+    fn scroll_card(&self, id: &'static str, width: f32, max_w: f32, scroll: Option<&gpui::ScrollHandle>, card: Stateful<Div>) -> AnyElement {
+        let height = (self.win.1 - self.top_h() - 8.0).max(1.0);
+        if scroll.is_some() && width >= max_w + 32.0 && height >= 520.0 {
+            return card.into_any_element();
+        }
         div().id(id).occlude()
-            .w(px((width - 8.0).clamp(1.0, 400.0)))
-            .max_h(px((self.win.1 - 8.0).max(1.0)))
+            .w(px((width - 8.0).clamp(1.0, max_w)))
+            .max_h(px(height))
             .overflow_y_scroll()
+            .when_some(scroll, |d, s| d.track_scroll(s))
             .child(card.block_mouse_except_scroll().w_full().p(px(if width < 200.0 { 6.0 } else { 12.0 })))
             .into_any_element()
+    }
+
+    /// Tab in the password card: the field, Cancel, Open, round (`by` 1 forward, 2 back).
+    fn pw_tab(&mut self, by: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let field = gpui::Focusable::focus_handle(self.pw_input.read(cx), cx);
+        let at = if field.is_focused(window) { 0 } else { self.pw_key.unwrap_or(0) };
+        let next = (at + by) % 3;
+        if next == 0 {
+            self.pw_key = None;
+            window.focus(&field);
+        } else {
+            self.pw_key = Some(next);
+            window.focus(&self.pw_focus);
+        }
+        cx.notify();
     }
 
     fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let prompt = self.t.password.as_ref()?;
         let name = prompt.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         let narrow = self.clean && self.view.0 < 225.0;
         Some(
             div().absolute().inset_0().flex().items_center().justify_center().pb(px(self.top_h())).child(self.fit_clean_card("password-scroll", self.view.0,
                 div()
                     .id("password")
                     .occlude()
+                    .track_focus(&self.pw_focus)
+                    .key_context("PwCard")
+                    .on_action(cx.listener(|r, _: &TabNext, w, cx| r.pw_tab(1, w, cx)))
+                    .on_action(cx.listener(|r, _: &TabPrev, w, cx| r.pw_tab(2, w, cx)))
+                    .on_action(cx.listener(|r, _: &DialogRun, _, cx| match r.pw_key {
+                        Some(1) => r.cancel_password(cx),
+                        Some(2) => r.submit_password(cx),
+                        _ => {}
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|r, _, _, _| r.pw_key = None))
+                    // (Space on a button; not bound as a key, so the field still types spaces)
+                    .on_key_down(cx.listener(|r, ev: &gpui::KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "space" && r.pw_key.is_some() {
+                            match r.pw_key {
+                                Some(1) => r.cancel_password(cx),
+                                _ => r.submit_password(cx),
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
                     .w(px(400.0))
                     .p(px(24.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(crate::theme::tokens::radius::WINDOW))
                     .bg(t.pill)
                     .border_1()
                     .border_color(t.stroke2)
@@ -2108,16 +2063,18 @@ impl Reader {
                             .px(px(10.0))
                             .flex()
                             .items_center()
-                            .rounded(px(6.0))
+                            .rounded(px(crate::theme::tokens::radius::CONTROL))
+                            .relative()
                             .bg(with_alpha(t.text, 0.05))
                             .border_1()
                             .border_color(if prompt.wrong { t.err } else { t.stroke2 })
                             .text_size(px(13.0))
                             .line_height(px(20.0))
                             .text_color(t.text)
-                            .child(self.pw_input.clone()),
+                            .child(self.pw_input.clone())
+                            .child(field_line(self.field_on[2] && !prompt.wrong, &t)),
                     )
-                    .when(prompt.wrong, |d| d.child(div().text_size(px(12.0)).text_color(t.err).child("That password didn't work. Try again.")))
+                    .when(prompt.wrong, |d| d.child(error_line(t, "That password didn't work. Try again.", 12.0)))
                     .child(
                         div()
                             .mt(px(12.0))
@@ -2125,27 +2082,26 @@ impl Reader {
                             .justify_end()
                             .when(narrow, |r| r.flex_col())
                             .gap(px(8.0))
-                            .child(self.ghost("pw-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
+                            .child(key_ring(self.ghost("pw-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
-                                |this, _, cx| this.cancel_password(cx)).when(narrow, |b| b.min_w_0()))
-                            .child(
-                                div()
-                                    .id("pw-open")
-                                    .h(px(32.0))
-                                    .px(px(20.0))
-                                    .flex()
-                                    .items_center()
-                                    .when(narrow, |b| b.px(px(4.0)).justify_center())
-                                    .rounded(px(6.0))
-                                    .bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
-                                    .text_color(t.btn_text)
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(hover, 0.05), 0.), linear_color_stop(hover, 1.))))
-                                    .active(move |s| s.bg(pressed))
+                                |this, _, cx| this.cancel_password(cx)).when(narrow, |b| b.min_w_0()), self.pw_key == Some(1), crate::theme::tokens::radius::CONTROL, t))
+                            .child(key_ring(
+                                primary_look(
+                                    div()
+                                        .id("pw-open")
+                                        .h(px(32.0))
+                                        .px(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .when(narrow, |b| b.px(px(4.0)).justify_center()),
+                                    t,
+                                )
                                     .child("Open")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_password(cx))),
-                            ),
+                                self.pw_key == Some(2),
+                                crate::theme::tokens::radius::CONTROL,
+                                t,
+                            )),
                     ),
             )),
         )
@@ -2155,40 +2111,37 @@ impl Reader {
 
     fn hide_side(&mut self) {
         self.side_timer = None;
-        if let Some(p) = &mut self.t.photo && !p.thumb_pending.is_empty() {
-            p.thumb_pending.clear();
-            if let Some(w) = &self.photo_worker { w.thumbnails(self.t.doc_id, Vec::new(), 0); }
+        if let Some(p) = &mut self.t.photo && p.thumbs.cancel() && let Some(w) = &self.photo_worker {
+            w.thumbnails(self.t.doc_id, Vec::new(), 0);
         }
         let side = &mut self.t.side;
         side.target = 0.0;
         side.t = 0.0;
         side.hovered = false;
+        side.held = false;
         side.last_step = None;
     }
 
-    fn toggle_thumbnails(&mut self, cx: &mut Context<Self>) {
-        self.settings.thumbnails = !self.settings.thumbnails;
+    fn set_thumbnails(&mut self, enabled: bool) {
+        if self.settings.thumbnails == enabled { return; }
+        self.settings.thumbnails = enabled;
         if !self.settings.thumbnails {
+            self.sidebar_open = false;
             self.hide_side();
             self.worker.thumbs(vec![]);
             for i in 0..self.tabs.len() {
                 self.with_tab(i, |r| {
                     r.drop_thumbs();
                     if let Some(p) = &mut r.t.photo {
-                        r.to_drop.extend(p.thumbs.drain().map(|(_, image)| image));
-                        p.view.failed_thumbs.clear();
-                        if !p.thumb_pending.is_empty() {
-                            p.thumb_pending.clear();
-                            if let Some(w) = &r.photo_worker { w.thumbnails(r.t.doc_id, Vec::new(), 0); }
+                        if p.thumbs.cancel() && let Some(w) = &r.photo_worker {
+                            w.thumbnails(r.t.doc_id, Vec::new(), 0);
                         }
+                        p.thumbs.clear(&mut r.to_drop);
                     }
                     r.t.side.sheets = None;
                 });
             }
         }
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
-        self.show_toast(if self.settings.thumbnails { "Page thumbnails on" } else { "Page thumbnails off" }.into(), cx);
     }
 
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
@@ -2208,7 +2161,7 @@ impl Reader {
             self.t.side.target = 1.0;
             cx.notify();
         }
-        if self.side_timer.is_none() && !self.t.side.hovered {
+        if self.side_timer.is_none() && !self.t.side.hovered && !self.t.side.held {
             self.side_timer = Some(cx.spawn(async move |this, cx| {
                 let mut wait = HIDE_AFTER;
                 loop {
@@ -2284,9 +2237,8 @@ impl Reader {
     }
 
     fn request_thumbnails(&mut self, missing: Vec<ThumbnailRequest>) {
-        if missing != self.t.side.wanted {
-            self.t.side.wanted = missing.clone();
-            self.worker.thumbs(missing);
+        if let Some(list) = self.t.side.thumbnail_requests(missing) {
+            self.worker.thumbs(list);
         }
     }
 
@@ -2303,38 +2255,16 @@ impl Reader {
                 let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
                 let image = self.thumbnail_image(i, (dw, dh), look, &mut missing);
                 let here = i == current;
-                let (hover, accent, stroke) = (t.hover, t.accent_fg, t.stroke2);
+                let stroke = t.stroke2;
                 div()
                     .id(("thumb", i))
                     .h(px(THUMB_ROW))
                     .w_full()
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
-                    .rounded(px(6.0))
-                    .hover(move |s| s.bg(hover))
-                    .child(
-                        div()
-                            .w(px(w))
-                            .h(px(h))
-                            .flex_none()
-                            .bg(paper)
-                            .rounded(px(2.0))
-                            .overflow_hidden()
-                            .when(here, |d| d.border_2().border_color(accent))
-                            .when(!here, |d| d.border_1().border_color(stroke))
-                            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) }])
-                            .when_some(image, |d, im| d.child(img(im).size_full())),
-                    )
-                    .child(
-                        div()
-                            .font_family(NUM_FONT)
-                            .text_size(px(11.0))
-                            .text_color(if here { t.accent_fg } else { t.text3 })
-                            .child((i + 1).to_string()),
-                    )
+                    .group(ROW_GROUP)
+                    .child(page_plate(t, here, w, h, paper, stroke, image, i + 1))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go_to_page(i, cx)))
                     .into_any_element()
             })
@@ -2366,7 +2296,7 @@ impl Reader {
             .filter_map(|i| items.get(i).map(|it| (i, it.clone())))
             .map(|(i, it)| {
                 let current = here == Some(i);
-                let (hover, chosen) = (t.hover, t.chosen);
+                let tile = t.hover_tile(false, false);
                 let target = it.target.clone();
                 div()
                     .id(("toc", i))
@@ -2376,11 +2306,11 @@ impl Reader {
                     .items_center()
                     .pl(px(10.0 + it.depth as f32 * 12.0))
                     .pr(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(px(crate::theme::tokens::radius::CONTROL))
                     .text_size(px(12.5))
                     .text_color(if current { t.text } else { t.text2 })
-                    .when(current, move |d| d.bg(chosen).font_weight(FontWeight::SEMIBOLD))
-                    .when(!current, move |d| d.hover(move |s| s.bg(hover)))
+                    .when(current, |d| t.in_use_tile().on(d).font_weight(FontWeight::SEMIBOLD))
+                    .when(!current, move |d| d.hover(move |s| tile.on(s)))
                     .child(div().min_w_0().truncate().child(it.title.clone()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(tg) = target.clone() {
@@ -2393,8 +2323,19 @@ impl Reader {
     }
 
     fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.clean || self.t.photo.is_some() {
+        if self.clean {
             return self.clean_thumbnail_strip(t, self.scale, self.view, false, cx);
+        }
+        if self.t.photo.is_some() {
+            let w = thumbnail_strip::WIDTH.min(self.view.0).max(1.0);
+            let (top, height) = self.strip_vertical(w, self.view.1);
+            let bd = self.panel_glass("photos", (self.left, self.top_h() + top, w, height), t);
+            let strip = self.clean_thumbnail_strip(t, self.scale, (w, height), true, cx);
+            return glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
+                .id("photo-panel").absolute().left_0().top(px(top)).w(px(w)).h(px(height))
+                .opacity(self.t.side.t)
+                .on_hover(cx.listener(|r, hover: &bool, _, cx| r.side_hover(*hover, cx)))
+                .child(strip).into_any_element();
         }
         let scale = self.scale;
         let e = 1.0 - (1.0 - self.t.side.t).powi(3); // ease-out
@@ -2415,8 +2356,9 @@ impl Reader {
                 self.t.side.pages.scroll_to_item(current, ScrollStrategy::Center);
             }
         }
+        // (a segmented choice: the chosen segment white on `fill`, D22; the other lit by the hover tile)
         let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
-            let (hover, chosen) = (t.hover, t.chosen);
+            let (tile, fill) = (t.hover_tile(false, true), t.fill);
             div()
                 .id(id)
                 .flex_1()
@@ -2424,12 +2366,12 @@ impl Reader {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(6.0))
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if on { t.text } else { t.text2 })
-                .when(on, move |d| d.bg(chosen))
-                .when(!on, move |d| d.hover(move |s| s.bg(hover)))
+                .text_color(if on { t.fill_text } else { t.text2 })
+                .when(on, move |d| d.bg(fill))
+                .when(!on, move |d| d.hover(move |s| tile.on(s)))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.t.side.contents = id == "tab-toc";
@@ -2439,13 +2381,17 @@ impl Reader {
         };
         let theme = t.clone();
         let theme2 = t.clone();
-        div()
+        let bottom = if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 };
+        // (on the family's drawn glass, D13: taken where it comes to rest, once, as it starts to
+        // slide in; it slides with the panel)
+        let bd = self.panel_glass("side", (self.left + 12.0, self.top_h() + 12.0, SIDE_W, (self.view.1 - 12.0 - bottom).max(1.0)), t);
+        glass_box(bd.as_ref(), t, crate::theme::tokens::radius::WINDOW, self.scale)
             .id("side")
             .occlude()
             .absolute()
             // as far from the bottom as from the top; above the size bar only where they'd meet
             .top(px(12.0))
-            .bottom(px(if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 }))
+            .bottom(px(bottom))
             .left(px(x))
             .w(px(SIDE_W))
             .opacity(e)
@@ -2453,14 +2399,6 @@ impl Reader {
             .flex_col()
             .p(px(6.0))
             .gap(px(4.0))
-            .rounded(px(10.0))
-            .bg(with_alpha(t.pill, if t.dark() { 0.78 } else { 0.80 }))
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx)))
             .when(has_toc, |d| {
                 d.child(
@@ -2469,7 +2407,7 @@ impl Reader {
                         .flex_none()
                         .gap(px(2.0))
                         .p(px(2.0))
-                        .rounded(px(8.0))
+                        .rounded(px(crate::theme::tokens::radius::CARD))
                         .bg(t.hover)
                         .child(tab("tab-pages", "Pages", !contents, cx))
                         .child(tab("tab-toc", "Contents", contents, cx)),
@@ -2509,15 +2447,32 @@ impl Reader {
         }
     }
 
-    fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Something went wrong: said in red with the warning sign, wrapped, and kept until it is
+    /// clicked away (or another note replaces it), so a path in it can be read and copied.
+    pub(super) fn show_error(&mut self, text: String, cx: &mut Context<Self>) {
+        self.rotation_hint = None;
         self.toast = Some(text.into());
+        self.toast_error = true;
+        self.toast_id += 1;
+        cx.notify();
+    }
+
+    fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        self.note_for(text, Duration::from_secs(4), cx);
+    }
+
+    fn note_for(&mut self, text: String, time: Duration, cx: &mut Context<Self>) {
+        self.rotation_hint = None;
+        self.toast = Some(text.into());
+        self.toast_error = false;
         self.toast_id += 1;
         let id = self.toast_id;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
+            cx.background_executor().timer(time).await;
             let _ = this.update(cx, |r, cx| {
                 if r.toast_id == id {
                     r.toast = None;
+                    r.rotation_hint = None;
                     cx.notify();
                 }
             });
@@ -2531,6 +2486,7 @@ impl Reader {
             return;
         }
         let Some(hwnd) = backdrop::hwnd(window) else { return };
+        self.close_menus();
         let owner = hwnd.0 as isize;
         self.asking = true;
         let (tx, rx) = flume::bounded(1);
@@ -2541,6 +2497,7 @@ impl Reader {
             let chosen = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
+                cx.notify(); // drain any Explorer requests, even on Cancel
                 if let Some(p) = chosen {
                     r.open(p, cx);
                 }
@@ -2552,7 +2509,7 @@ impl Reader {
     fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_leave(cx);
         if self.t.doc.is_none() && self.t.photo.as_ref().is_none_or(|p| p.image.is_none()) { return }
-        if self.printing || self.asking {
+        if self.printing || self.asking || (self.t.photo.is_some() && !self.photo_ready()) {
             return;
         }
         if self.t.doc.as_ref().is_some_and(|d| !d.can_print) {
@@ -2605,7 +2562,7 @@ impl Reader {
 
     fn scroll_to(&mut self, to: (f64, f64), smooth: bool, cx: &mut Context<Self>) {
         let to = self.clamp(to);
-        if self.clean && !smooth && to != self.t.scroll {
+        if !smooth && to != self.t.scroll {
             self.show_clean_scroll(Instant::now(), cx);
         }
         if smooth {
@@ -2621,7 +2578,7 @@ impl Reader {
     /// the point `at` (or the middle) keeping its place.
     fn zoom_to(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_zoom(zoom, at, cx); return }
-        if self.clean && self.zoom_paper(Some(zoom)) { return }
+        if self.clean && self.zoom_paper(Some(zoom), cx) { return }
         let Some(anchor) = self.zoom_anchor(at) else { return };
         self.glide_page(zoom.clamp(layout::MIN_ZOOM, self.zoom_cap()), anchor, Fit::Free, cx);
     }
@@ -2629,7 +2586,7 @@ impl Reader {
     /// A touchpad's zooming (or a wheel that turns freely) with Ctrl: the pages follow at once,
     /// scaled as they are; they are drawn anew once the fingers have rested.
     fn zoom_by(&mut self, factor: f32, at: (f64, f64), cx: &mut Context<Self>) {
-        if self.clean && self.zoom_paper(Some(self.t.zoom * factor)) { return }
+        if self.clean && self.zoom_paper(Some(self.t.zoom * factor), cx) { return }
         let Some(anchor) = self.zoom_anchor(Some(at)) else { return };
         self.page_glide = None;
         self.t.anchor = Some(anchor);
@@ -2678,7 +2635,7 @@ impl Reader {
 
     fn set_fit(&mut self, fit: Fit, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_fit(cx); return }
-        if self.clean && self.zoom_paper(if fit == Fit::Page { None } else { Some(self.t.zoom) }) { return }
+        if self.clean && self.zoom_paper(if fit == Fit::Page { None } else { Some(self.t.zoom) }, cx) { return }
         // keep the page in view, its top at the top of the window
         let anchor = self.t.layout.is_some().then(|| Anchor {
             page: self.current_page(),
@@ -2818,7 +2775,7 @@ impl Reader {
                             t.warm = true;
                             self.warm.push(t.image.clone());
                         }
-                        if self.stale.contains(&key) {
+                        if self.stale.contains(&key) && self.failed.get(&key).is_none_or(|&n| n < 2) {
                             want.push((prio, TileReq { key, x, y, w, h }));
                         }
                     }
@@ -2943,8 +2900,9 @@ impl Reader {
                 let actual = self.zoom_glide.is_some() || self.t.fit == Fit::Free;
                 if actual && (self.zoom_goal() - 1.0).abs() < 0.001 { self.photo_fit(cx); }
                 else { self.photo_zoom(1.0, Some(self.photo_pointer(ev.position)), cx); }
-            } else if (!self.clean || self.paper_window.is_some()) && self.photo_fits_view() && !window.is_maximized() {
-                // a whole photo: holding it anywhere moves the window
+            } else if (self.clean && !ev.modifiers.shift && !window.is_maximized())
+                || (!self.clean && self.photo_fits_view() && !window.is_maximized()) {
+                // Shift-drag pans a zoomed image when a clean window owns the plain drag.
                 self.start_window_move();
             } else {
                 // (a glide lands at once: the drag starts from where the photo was going)
@@ -3101,14 +3059,19 @@ impl Reader {
         cx.notify();
     }
 
-    fn on_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pos: (f32, f32) = (ev.position.x.into(), ev.position.y.into());
         if self.print.is_some() {
             return;
         }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if self.settings.thumbnails && self.clean && pos.0 >= self.left && pos.0 < self.left + 16.0 && pos.1 > self.top_h() {
+            if self.settings.thumbnails && self.settings.edge_thumbnails && !self.sidebar_docked()
+                && self.sidebar_t == 0.0 && !self.more && self.menu.is_none() && !self.tab_menu
+                && pos.1 > self.top_h() && !self.clean_controls_blocked()
+                && ((pos.0 >= self.left && pos.0 < self.left + 16.0)
+                    || (pos.0 >= self.win.0 - 16.0 && pos.0 < self.win.0
+                        && self.sidebar_fed() && self.right_edge_opens_strip(window))) {
                 self.poke_side(cx);
             }
             return;
@@ -3187,7 +3150,7 @@ impl Reader {
             return;
         };
         let now = Instant::now();
-        if self.clean && t != self.t.scroll {
+        if t != self.t.scroll {
             self.show_clean_scroll(now, cx);
         }
         let dt = self.t.last_step.map(|l| (now - l).as_secs_f64()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
@@ -3248,12 +3211,8 @@ impl Reader {
             scale: scale.to_bits(), view_w: if tight { paper_width } else { vw as i32 }, rot: self.t.rot, tight };
         // the pages one under another at a zoom (turned, if the view is)
         let column = |zoom: f32| {
-            if turned {
-                let turned: Vec<(f32, f32)> = doc.pages.iter().map(|p| (p.1, p.0)).collect();
-                Rc::new(layout::layout(&turned, zoom, scale, vw as i32))
-            } else {
-                Rc::new(layout::layout(&doc.pages, zoom, scale, vw as i32))
-            }
+            let widest = if turned { doc.tallest } else { doc.widest };
+            Rc::new(layout::column(&doc.pages, turned, widest, zoom, scale, vw as i32))
         };
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
             let new = if tight { Rc::new(layout::paper_layout(&doc.pages, turned, paper_width, scale)) } else { column(self.t.zoom) };
@@ -3385,7 +3344,7 @@ impl Reader {
                         shown.push(key);
                         cold |= !t.warm;
                     }
-                    if self.stale.contains(&key) {
+                    if self.stale.contains(&key) && self.failed.get(&key).is_none_or(|&n| n < 2) {
                         let dist = ((ax + w / 2 - cx_) as i64).abs() + ((ay + h / 2 - cy_) as i64).abs();
                         want.push((if on_screen { dist } else { 1_000_000_000 + dist }, TileReq { key, x, y, w, h }));
                     }
@@ -3485,33 +3444,30 @@ impl Reader {
                 }
             }
             let mut marks = vec![];
+            // At high zoom a long selection or a common search term can extend
+            // far beyond this pane. Do not enqueue invisible quads for GPUI.
+            let mut mark = |bounds, pad: f32, kind| {
+                let r = rot_rect(self.t.rot, bounds);
+                let x = (p.x - sx) as f32 + r[0] * p.w as f32 - pad;
+                let y = (p.y - sy) as f32 + r[1] * p.h as f32 - pad;
+                let w = (r[2] - r[0]) * p.w as f32 + 2.0 * pad;
+                let h = (r[3] - r[1]) * p.h as f32 + 2.0 * pad;
+                if x < vw as f32 && y < vh as f32 && x + w > 0. && y + h > 0. {
+                    marks.push((x, y, w, h, kind));
+                }
+            };
             if let Some(rects) = self.t.find.rects.get(&(i as u32)) {
                 for (n, hit) in rects.iter().enumerate() {
                     let current = self.t.find.current == Some((i as u32, n));
-                    for r in hit {
-                        let r = &rot_rect(self.t.rot, *r);
-                        let pad = 1.5 * scale;
-                        marks.push((
-                            (p.x - sx) as f32 + r[0] * p.w as f32 - pad,
-                            (p.y - sy) as f32 + r[1] * p.h as f32 - pad,
-                            (r[2] - r[0]) * p.w as f32 + 2.0 * pad,
-                            (r[3] - r[1]) * p.h as f32 + 2.0 * pad,
-                            current as u8,
-                        ));
+                    for &r in hit {
+                        mark(r, 1.5 * scale, current as u8);
                     }
                 }
             }
             if let (Some(sel), Some(layer)) = (self.t.selection, self.t.layers.get(&(i as u32))) {
                 let (a, b) = sel.on_page(i as u32, layer.chars.len() as u32);
                 for r in layer.rects(a, b) {
-                    let r = rot_rect(self.t.rot, r);
-                    marks.push((
-                        (p.x - sx) as f32 + r[0] * p.w as f32,
-                        (p.y - sy) as f32 + r[1] * p.h as f32,
-                        (r[2] - r[0]) * p.w as f32,
-                        (r[3] - r[1]) * p.h as f32,
-                        2,
-                    ));
+                    mark(r, 0., 2);
                 }
             }
             pages.push(PaintPage { x: p.x - sx, y: p.y - sy, w: p.w, h: p.h, under, tiles, marks });
@@ -3546,25 +3502,30 @@ impl Reader {
         (pages, bar, visible_tiles)
     }
 
-    /// Frees tiles: at once those of a size no page has now (unless just drawn as a stand-in),
-    /// then the least recently used beyond the budget.
-    /// After every pane is prepared: one wish list for the PDF thread, then tiles freed.
+    /// Update the worker after preparing both panes. Resend even an unchanged
+    /// list if a requested tile was just evicted from the duplicate filter.
     fn finish_frame(&mut self, mut want: Vec<(i64, TileReq)>, window: &mut Window) {
         want.sort_by_key(|(p, _)| *p);
-        let keys: Vec<TileKey> = want.iter().map(|(_, r)| r.key).collect();
-        if keys != self.wanted {
-            self.wanted = keys;
-            self.worker.want(want.into_iter().map(|(_, r)| r).collect());
-        }
         let l = self.t.layout.as_ref().map(|(_, l)| l.clone());
         self.evict(l.as_deref(), window);
-        // (sent after the wish list: a dropped tile wished for again comes in the next frame's list)
-        self.worker.forget(std::mem::take(&mut self.forgotten));
+        let changed = self.wanted.len() != want.len() || self.wanted.iter().zip(&want).any(|(k, (_, r))| *k != r.key)
+            || self.forgotten.iter().any(|k| self.wanted.contains(k));
+        let requests = changed.then(|| {
+            self.wanted.clear();
+            self.wanted.extend(want.iter().map(|(_, r)| r.key));
+            want.into_iter().map(|(_, r)| r).collect()
+        });
+        self.worker.tiles(requests, std::mem::take(&mut self.forgotten));
     }
 
+    /// Retire other sizes unless still being used as stand-ins, then trim by age.
     fn evict(&mut self, l: Option<&Layout>, window: &mut Window) {
         let frame = self.frame;
         let look = self.look();
+        if !self.failed.is_empty() && let Some(layout) = l {
+            self.failed.retain(|k, _| k.doc != self.t.doc_id || (k.look == look &&
+                layout.pages.get(k.page as usize).is_some_and(|p| p.w as u32 == k.page_w && p.h as u32 == k.page_h)));
+        }
         let stale: Vec<TileKey> = self
             .tiles
             .iter()
@@ -3614,6 +3575,92 @@ const BAR_PAD: f32 = 4.0;
 // ---- drawing -------------------------------------------------------------------------------
 
 /// "Skyleaf 0.3.2 · 29 Nov 2026": the version and the day it was built.
+/// Symmetric rails keep the document at the window centre, independent of
+/// how many commands are enabled. Reserve the native caption hit areas first.
+struct TitleFit {
+    button: f32,
+    caption: f32,
+    rail: f32,
+    theme: bool,
+    tabs: std::ops::Range<usize>,
+    more: bool,
+    plus: bool,
+}
+
+impl TitleFit {
+    fn new(width: f32, size: f32, count: usize, current: usize, tools: usize) -> Self {
+        let n = count.max(1);
+        let button = (theme::tokens::size::ICON_BUTTON * size).round().clamp(24.0, ((width - 120.0) / 13.0).floor().max(24.0));
+        let caption = if width < 560.0 { theme::tokens::size::TITLE_BAR_HEIGHT } else { theme::tokens::size::CAPTION_BUTTON_WIDTH };
+        let step = button + 2.0;
+        let left = 8.0 + tools as f32 * step;
+        let right = 8.0 + 3.0 * caption + step;
+        let theme = width >= 2.0 * (right + step).max(left) + 144.0;
+        let rail = left.max(right + if theme { step } else { 0.0 });
+        let room = (width - rail * 2.0 - 8.0).max(0.0);
+        let more = n > 1 && room < n as f32 * 66.0;
+        let shown = if more { (((room - step) / 66.0) as usize).clamp(1, n - 1) } else { n };
+        let first = current.saturating_sub(shown / 2).min(n - shown);
+        Self { button, caption, rail, theme, tabs: first..first + shown, more,
+            // The Open button is always present. Reserve the second shortcut for roomy strips.
+            plus: n > 1 && room >= n as f32 * 186.0 + step }
+    }
+}
+
+#[cfg(test)]
+mod chrome_tests {
+    use super::*;
+
+    #[test]
+    fn opening_zoom_is_independent_of_the_previous_fit() {
+        use crate::settings::DefaultZoom;
+        for z in [Zoom::Page, Zoom::Width, Zoom::Fixed(1.25)] {
+            assert_eq!(Reader::opening_zoom(DefaultZoom::Page, z), (Fit::Page, 1.0));
+            assert_eq!(Reader::opening_zoom(DefaultZoom::Width, z), (Fit::Width, 1.0));
+        }
+        assert_eq!(Reader::opening_zoom(DefaultZoom::Last, Zoom::Fixed(1.25)), (Fit::Free, 1.25));
+        assert_eq!(Reader::opening_zoom(DefaultZoom::Last, Zoom::Page), (Fit::Page, 1.0));
+    }
+
+    #[test]
+    fn keep_names_before_showing_a_second_open_button() {
+        let regular = TitleFit::new(786.0, 1.0, 2, 0, 5);
+        assert!(!regular.plus && !regular.more);
+        assert!(TitleFit::new(1200.0, 1.0, 2, 0, 5).plus);
+    }
+
+    #[test]
+    fn keep_current_tab_and_click_targets_at_every_size() {
+        for width in [420., 460., 560., 720., 1200.] {
+            for size in [0.5, 1., 1.5] {
+                for count in [1, 2, 9, 50] {
+                    let f = TitleFit::new(width, size, count, count - 1, 6);
+                    assert!(f.button >= 24.0 && f.tabs.contains(&(count - 1)));
+                    assert!(2.0 * f.rail + 64.0 + if f.more { f.button } else { 0.0 } <= width);
+                    assert_eq!(f.more, f.tabs.len() < count);
+                }
+            }
+        }
+    }
+}
+
+/// A small, non-interactive position indicator for short menus and Settings.
+/// The scroll handle has the measured viewport and content extent at paint time.
+fn overflow_thumb(scroll: &gpui::ScrollHandle, tint: Hsla) -> impl IntoElement {
+    let scroll = scroll.clone();
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let h = f32::from(bounds.size.height);
+        let extra = f32::from(scroll.max_offset().height);
+        if h < 8. || extra < 1. { return; }
+        let thumb = (h * h / (h + extra)).clamp(8., h);
+        let travel = (-f32::from(scroll.offset().y) / extra).clamp(0., 1.);
+        let y = bounds.origin.y + px(((h - thumb) * travel).round());
+        let rect = Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(thumb)));
+        window.paint_quad(gpui::fill(rect, tint).corner_radii(px(theme::tokens::radius::SCROLL_THUMB)));
+    })
+    .absolute().top(px(6.)).bottom(px(6.)).right(px(1.)).w(px(3.))
+}
+
 fn version_label() -> String {
     format!("Skyleaf {} · {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
 }
@@ -3628,8 +3675,158 @@ fn lighter(mut c: Hsla, by: f32) -> Hsla {
     c
 }
 
+/// `c` with `a` (0 to 1) of white over it.
+fn whiten(c: Hsla, a: f32) -> Hsla {
+    let mut r: gpui::Rgba = c.into();
+    r.r += (1.0 - r.r) * a;
+    r.g += (1.0 - r.g) * a;
+    r.b += (1.0 - r.b) * a;
+    r.into()
+}
+
+/// The primary button's look (Sky design D22): white words, 12 px semibold, on `fill` with a
+/// slight top light and a darker bottom edge; under the pointer a little whiter, with the glow.
+pub(crate) fn primary_look(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
+    let fill = t.fill;
+    let tile = t.hover_tile(false, true);
+    let lit = whiten(fill, crate::theme::tokens::hover_tile::PRIMARY_HOVER_WHITE_ALPHA / 255.0);
+    d.rounded(px(crate::theme::tokens::radius::CONTROL))
+        .bg(linear_gradient(180., linear_color_stop(whiten(fill, 0.06), 0.), linear_color_stop(fill, 1.)))
+        .border_1()
+        .border_color(lighter(fill, -0.10))
+        .text_color(t.fill_text)
+        .text_size(px(crate::theme::tokens::type_::button::SIZE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .hover(move |s| tile.on(s).bg(linear_gradient(180., linear_color_stop(whiten(lit, 0.06), 0.), linear_color_stop(lit, 1.))))
+        .active(move |s| s.bg(lighter(fill, -0.04)))
+}
+
+/// A floating panel on the family's drawn glass (Sky design section 7): the backdrop under the
+/// content, clipped to the panel's corners, a one-pixel hairline and the soft shadow of what
+/// floats; solid `surface` where there is no backdrop. The caller places the returned box
+/// (absolute, left, top, width, max height) and puts the content (scrolling if need be) inside.
+pub(crate) fn glass_box(bd: Option<&crate::glass::Backdrop>, t: &Theme, radius: f32, scale: f32) -> Div {
+    let hairline = if t.dark() { with_alpha(gpui::white(), 30.0 / 255.0) } else { with_alpha(gpui::black(), 30.0 / 255.0) };
+    // (the hairline and the contact line are one physical pixel, as Skyshot's, at any scale)
+    let one = 1.0 / scale.max(1.0);
+    let d = div()
+        .relative()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .border(px(one))
+        .border_color(hairline)
+        .shadow(vec![
+            BoxShadow { color: with_alpha(gpui::black(), if t.dark() { 0.36 } else { 0.16 }), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.) },
+            BoxShadow { color: with_alpha(gpui::black(), 70.0 / 255.0 * if t.dark() { 1.0 } else { 0.4 }), offset: point(px(0.), px(0.)), blur_radius: px(0.5 * one), spread_radius: px(one) },
+        ]);
+    match bd {
+        Some(b) => d.child(img(b.image.clone()).absolute().top(px(-one)).left(px(-one)).w(px(b.size.0)).h(px(b.size.1))),
+        None => d.bg(t.pill),
+    }
+}
+
+/// The group a row with a hover tile carries (the tile is drawn on a part of the row).
+pub(crate) const ROW_GROUP: &str = "sky-row";
+
+/// A page's thumbnail and its number on one plate (Preview's shape): the page shown has the
+/// quiet in-use tile under both, 6 px beyond the thumbnail, and the row under the pointer the
+/// hover tile (Sky design D21).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn page_plate(t: &Theme, here: bool, w: f32, h: f32, paper: Hsla, stroke: Hsla, image: Option<Arc<RenderImage>>, number: usize) -> Div {
+    let tile = t.hover_tile(false, false);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .pt(px(6.0))
+        .pb(px(3.0))
+        .rounded(px(crate::theme::tokens::radius::CARD))
+        .when(here, |d| t.in_use_tile().on(d))
+        .when(!here, |d| d.group_hover(ROW_GROUP, move |s| tile.on(s)))
+        .child(
+            div()
+                .w(px(w))
+                .h(px(h))
+                .flex_none()
+                .bg(paper)
+                .rounded(px(crate::theme::tokens::radius::MENU_ITEM))
+                .overflow_hidden()
+                .when(!here, |d| d.border_1().border_color(stroke))
+                .when_some(image, |d, im| d.child(img(im).size_full())),
+        )
+        .child(
+            div()
+                .font_family(NUM_FONT)
+                .text_size(px(11.0))
+                .text_color(if here { t.text } else { t.text3 })
+                .child(number.to_string()),
+        )
+}
+
+/// Something that went wrong (Sky design D23): the warning sign and the words in red, wrapped
+/// onto more lines rather than cut off.
+pub(crate) fn error_line(t: &Theme, text: impl Into<SharedString>, size: f32) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.0))
+        .text_size(px(size))
+        .line_height(px(size + 6.0))
+        .text_color(t.err)
+        .child(div().flex_none().h(px(size + 6.0)).flex().items_center().child(icon("warn", size + 2.0, t.err)))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(text.into()))
+}
+
+/// Skyleaf's logo in colour (Sky design section 13): the family's leaf with Skyleaf's green
+/// gradient, from design/logos/skyleaf.svg, drawn by GPUI from the SVG at any size.
+pub(crate) fn logo(size: f32) -> impl IntoElement {
+    // Embedded SVGs go through GPUI's RGBA-to-BGRA conversion. Raw SVG
+    // Image bytes skip it and swap red and blue on Windows.
+    img(crate::icons::LOGO).size(px(size)).flex_none()
+}
+
+/// Sky's keyboard focus (section 6): a 2 px ring just outside what the keyboard is on, laid
+/// over it (a shadow would fill under it); only when the keyboard put it there.
+fn key_ring<E: Styled + ParentElement + gpui::prelude::FluentBuilder>(e: E, on: bool, radius: f32, t: &Theme) -> E {
+    let ring = t.focus_ring;
+    e.when(on, move |e| {
+        // GPUI is relative by default. Forcing a position here moves
+        // explicitly placed controls (Settings Done and Close) on Tab.
+        e.child(
+            div().absolute().top(px(-3.0)).left(px(-3.0)).right(px(-3.0)).bottom(px(-3.0))
+                .rounded(px(radius + 3.0)).border_2().border_color(ring),
+        )
+    })
+}
+
+/// The 2 px `lit` underline of a field the keyboard is in (Sky design section 5), inside its
+/// bottom edge; the field is `relative`.
+fn field_line(on: bool, t: &Theme) -> Div {
+    div().absolute().left(px(3.0)).right(px(3.0)).bottom_0().h(px(2.0)).rounded(px(1.0)).when(on, |d| d.bg(t.lit))
+}
+
+fn caption_sign(name: &str, close: bool, t: &Theme, active: bool) -> impl IntoElement {
+    use theme::tokens::size::{CAPTION_BUTTON_TILE, CAPTION_BUTTON_TILE_RADIUS};
+    let tile = t.hover_tile(close, true);
+    let rest = if active { t.text2 } else { with_alpha(t.text2, t.text2.a * 0.45) };
+    div().size(px(CAPTION_BUTTON_TILE)).rounded(px(CAPTION_BUTTON_TILE_RADIUS))
+        .flex().items_center().justify_center()
+        .border_1().border_color(gpui::transparent_black())
+        .group_hover(theme::TILE_GROUP, move |s| tile.on(s).border_color(tile.edge))
+        .child(icon_on(name, 16.0, rest, tile.ink))
+}
+
 fn icon(name: &str, size_px: f32, color: Hsla) -> impl IntoElement {
+    // (on a button's hover tile it takes the tile's ink: deep blue on Light, white on the dark themes)
+    icon_on(name, size_px, color, crate::theme::tile_ink())
+}
+
+/// An icon that takes `ink` on the hover tile of the button it is in (a red tile's ink, say).
+fn icon_on(name: &str, size_px: f32, color: Hsla, ink: Hsla) -> impl IntoElement {
     svg().path(icons::path(name)).size(px(size_px)).flex_none().text_color(color)
+        .group_hover(crate::theme::TILE_GROUP, move |s| s.text_color(ink))
 }
 
 struct Tip {
@@ -3645,7 +3842,7 @@ impl Render for Tip {
             .text_size(px(12.0))
             .px(px(8.0))
             .py(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -3664,6 +3861,7 @@ fn tip(text: impl Into<SharedString>, theme: &Theme) -> impl Fn(&mut Window, &mu
 impl Reader {
     /// A quiet button (title bar, size bar): hover and press fills, the icon or text in the
     /// quieter text colour, brighter under the pointer.
+    #[allow(clippy::too_many_arguments)]
     fn ghost(
         &self,
         id: &'static str,
@@ -3677,8 +3875,42 @@ impl Reader {
         cx: &mut Context<Self>,
         on: impl Fn(&mut Reader, &mut Window, &mut Context<Reader>) + 'static,
     ) -> Stateful<Div> {
+        self.ghost_tile(id, t, w, h, enabled, chosen, false, tooltip, content, cx, on)
+    }
+
+    /// A ghost button that closes something: the red hover tile (D21), as the tabs' ×.
+    #[allow(clippy::too_many_arguments)]
+    fn ghost_close(
+        &self,
+        id: &'static str,
+        t: &Theme,
+        w: f32,
+        h: f32,
+        tooltip: String,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Reader, &mut Window, &mut Context<Reader>) + 'static,
+    ) -> Stateful<Div> {
+        let tile = t.hover_tile(true, true);
+        self.ghost_tile(id, t, w, h, true, false, true, tooltip, move |c| icon_on("close", 14.0, c, tile.ink).into_any_element(), cx, on)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ghost_tile(
+        &self,
+        id: &'static str,
+        t: &Theme,
+        w: f32,
+        h: f32,
+        enabled: bool,
+        chosen: bool,
+        danger: bool,
+        tooltip: String,
+        content: impl FnOnce(Hsla) -> AnyElement,
+        cx: &mut Context<Self>,
+        on: impl Fn(&mut Reader, &mut Window, &mut Context<Reader>) + 'static,
+    ) -> Stateful<Div> {
         let color = if !enabled {
-            with_alpha(t.text, 0.3)
+            t.disabled
         } else if chosen {
             t.text
         } else {
@@ -3692,221 +3924,157 @@ impl Reader {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.0))
-            .when(chosen, |d| {
-                d.bg(t.chosen).shadow(vec![BoxShadow {
-                    color: t.shadow1,
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                }])
-            })
-            .when(enabled && !chosen, |d| {
-                let (hover, pressed, text) = (t.hover, t.pressed, t.text);
-                d.hover(move |s| s.bg(hover).text_color(text)).active(move |s| s.bg(pressed))
+            .rounded(px(crate::theme::tokens::radius::CONTROL))
+            .group(crate::theme::TILE_GROUP)
+            // what is in use: the quiet blue tile; under the pointer: the glowing one (D21)
+            .when(chosen, |d| t.in_use_tile().on(d))
+            .when(enabled, |d| {
+                let tile = t.hover_tile(danger, true);
+                d.hover(move |s| tile.on(s).text_color(tile.ink))
             })
             .text_color(color)
             .child(content(color))
-            .tooltip(tip(tooltip, t))
+            .when(!self.menu_open(), |d| d.tooltip(tip(tooltip, t)))
             .when(enabled, |d| d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| on(this, window, cx))))
     }
 
     fn primary_button(&self, id: &'static str, label: &'static str, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
-        div()
-            .id(id)
-            .h(px(32.0))
-            .px(px(16.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
-            .border_1()
-            .border_color(with_alpha(lighter(btn, -0.12), 0.9))
-            .text_color(t.btn_text)
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
-            .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(hover, 0.05), 0.), linear_color_stop(hover, 1.))))
-            .active(move |s| s.bg(pressed))
+        primary_look(div().id(id).h(px(32.0)).px(px(16.0)).flex().items_center().justify_center(), t)
             .child(label)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ask_open(window, cx)))
     }
 
+    fn ui_scale(&self) -> f32 { self.settings.ui_size as f32 / 100.0 }
+
+    fn title_height(ui_size: u8) -> f32 {
+        TITLE_H.max((theme::tokens::size::ICON_BUTTON * (ui_size as f32 / 100.)).round() + 4.0)
+    }
+
+    fn normal_title_h(&self) -> f32 { Self::title_height(self.settings.ui_size) }
+
+    fn title_fit(&self) -> TitleFit {
+        let tools = 3 + usize::from(self.tabs.len() >= 2) + usize::from(self.split.is_some()) + usize::from(self.sidebar_wanted());
+        TitleFit::new(self.win.0, self.ui_scale(), self.tabs.len(), self.cur, tools)
+    }
+
     fn title_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title: SharedString = match (&self.t.doc, &self.t.opening) {
-            (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
-            (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
-            _ => "Skyleaf".into(),
-        };
+        let fit = self.title_fit();
+        let b = fit.button;
+        let interactive = !self.print_only && !self.modal_open();
+        let glyph = (16.0 * self.ui_scale()).round().clamp(10.0, b - 6.0);
         let has_doc = self.t.doc.is_some();
-        // tabs (with their "+") as soon as a PDF is open; the empty window keeps a plain title
-        let show_tabs = self.tabs.len() >= 2 || has_doc || self.t.photo.is_some() || self.t.opening.is_some();
-        let max_glyph = if window.is_maximized() { "\u{E923}" } else { "\u{E922}" };
-        let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
-            let (hover, pressed, text) = (t.hover, t.pressed, t.text);
-            div()
-                .id(id)
-                .w(px(46.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(CAPTION_FONT)
-                .text_size(px(10.0))
-                .text_color(t.text2)
+        let max_glyph = if window.is_maximized() { "restore" } else { "maximize" };
+        let caption = |id: &'static str, name: &'static str, area: WindowControlArea, close: bool| {
+            // Keep native hit testing across the entire button, including the quiet space around the tile.
+            div().id(id).w(px(fit.caption)).h(px(theme::tokens::size::TITLE_BAR_HEIGHT)).flex_none()
+                .flex().items_center().justify_center().group(theme::TILE_GROUP)
                 .window_control_area(area)
-                .when(!close, move |d| d.hover(move |s| s.bg(hover).text_color(text)).active(move |s| s.bg(pressed)))
-                .when(close, |d| {
-                    d.hover(|s| s.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
-                        .active(|s| s.bg(gpui::rgb(0xb3271a)).text_color(gpui::white()))
-                })
-                // (the glyph carries its own font: in the pressed state the button's text style
-                // was drawn with the UI font for a moment, and the × showed as a box)
-                .child(div().font_family(CAPTION_FONT).text_size(px(10.0)).child(glyph))
+                .child(caption_sign(name, close, t, window.is_window_active()))
         };
-        if self.print_only {
-            // the print window: its name to move it by, and Windows' three buttons
-            return div()
-                .h(px(TITLE_H))
-                .w_full()
-                .flex()
-                .flex_none()
-                .items_center()
-                .child(
-                    div()
-                        .h_full()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .pl(px(12.0))
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(icon("print", 16.0, t.accent_fg))
-                        .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child("Print with Skyleaf")),
-                )
-                .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
-                .child(caption("max", max_glyph, WindowControlArea::Max, false))
-                .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
-                .into_any_element();
-        }
-        div()
-            .h(px(TITLE_H))
-            .w_full()
-            .flex()
-            .flex_none()
-            .items_center()
-            .when(!show_tabs, |d| {
-                d.child(
-                    div()
-                        .h_full()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .pl(px(12.0))
-                        .pr(px(8.0))
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(icon("mark", 16.0, t.accent_fg))
-                        .child(div().text_size(px(12.0)).text_color(t.text2).truncate().child(title)),
-                )
-            })
-            .when(show_tabs, |d| d.child(self.tab_strip(t, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.0))
+        let drag = || div().h_full().flex_1().min_w_0().window_control_area(WindowControlArea::Drag);
+        let title = if self.print_only { "Print with Skyleaf".to_string() }
+            else if self.t.doc.is_none() && self.t.photo.is_none() && self.t.opening.is_none()
+                && self.t.password.is_none() && self.t.error.is_none() { "Skyleaf".to_string() }
+            else { Self::tab_name(&self.t) };
+        div().h(px(self.normal_title_h())).w_full().flex().flex_none().items_center()
+            .child(div().flex().items_center().h_full().flex_none().w(px(fit.rail)).pl(px(6.0)).gap(px(2.0))
+                .when(!self.print_only, |d| d
                     .when(self.tabs.len() >= 2, |d| {
-                        d.child(self.ghost("split", t, 32.0, 28.0, true, self.split.is_some(),
+                        d.child(self.ghost("split", t, b, b, interactive, self.split.is_some(),
                             "Two side by side (Ctrl+Shift+S)".into(),
-                            |c| icon("split", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_split(cx)))
+                            |c| icon("split", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_split(cx)))
                     })
                     .when(self.split.is_some(), |d| {
                         let on = self.split.is_some_and(|s| s.sync);
-                        d.child(self.ghost("sync", t, 32.0, 28.0, true, on,
+                        d.child(self.ghost("sync", t, b, b, interactive, on,
                             if on { "Sync scroll: on (Ctrl+Shift+L)" } else { "Sync scroll: scroll both together (Ctrl+Shift+L)" }.into(),
-                            |c| icon("link", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
+                            |c| icon("link", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
                     })
                     .when(self.sidebar_wanted(), |d| {
-                        d.child(self.ghost("sidebar", t, 32.0, 28.0, true, self.settings.sidebar,
-                            if self.settings.sidebar { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
-                            |c| icon("sidebar", 16.0, c).into_any_element(), cx, |this, _, cx| this.toggle_sidebar(cx)))
+                        d.child(self.ghost("sidebar", t, b, b, interactive, self.sidebar_open,
+                            if self.sidebar_open { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
+                            |c| icon("sidebar", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sidebar(cx)))
                     })
-                    .child(self.ghost("find", t, 32.0, 28.0, has_doc, self.t.find.open, "Find (Ctrl+F)".into(),
-                        |c| icon("search", 16.0, c).into_any_element(), cx, |this, w, cx| {
+                    .when(self.t.photo.is_some(), |d| d.child(self.ghost("turn", t, b, b,
+                        interactive && self.photo_ready(), false, "Rotate right (Ctrl+R)".into(),
+                        |c| icon("rotate-right", glyph, c).into_any_element(), cx, |this, _, cx| this.rotate(1, cx))))
+                    .when(has_doc, |d| d.child(self.ghost("find", t, b, b, interactive, self.t.find.open, "Find (Ctrl+F)".into(),
+                        |c| icon("search", glyph, c).into_any_element(), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
-                        }))
-                    .child(self.ghost("open", t, 32.0, 28.0, true, false, "Open a file (Ctrl+O)".into(),
-                        |c| icon("open", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-                    .child(self.ghost("print", t, 32.0, 28.0, !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.t.photo.as_ref().is_some_and(|p| p.image.is_some())), self.print.is_some(),
+                        })))
+                    .child(self.ghost("open", t, b, b, interactive, false, "Open a file (Ctrl+O)".into(),
+                        |c| icon("open", glyph, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
+                    .when(has_doc || self.t.photo.is_some(), |d| d.child(self.ghost("print", t, b, b, (interactive || self.print.is_some()) && !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.photo_ready()), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
-                        |c| icon("print", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx)))
-                    .child(self.ghost("more", t, 32.0, 28.0, true, self.more, "More".into(),
-                        |c| icon("more", 16.0, c).into_any_element(), cx, |this, _, cx| {
+                        |c| icon("print", glyph, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx))))
+                ).child(drag()))
+            .when(self.tabs.len() < 2 || !interactive, |d| d.child(
+                div().h_full().min_w_0().flex_1().flex().items_center().justify_center().gap(px(6.0))
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(self.t.dirty, |d| d.child(div().size(px(7.0)).rounded_full().bg(t.accent_fg)))
+                    .child(div().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text).child(title))))
+            .when(self.tabs.len() >= 2 && interactive, |d| d.child(self.tab_strip(t, &fit, cx)))
+            .child(div().flex().h_full().items_center().w(px(fit.rail)).flex_none().child(drag())
+                .when(!self.print_only, |d| d.child(div().flex().items_center().gap(px(2.0)).mr(px(6.0))
+                    .child(self.ghost("more", t, b, b, interactive, self.more, "More (F10)".into(),
+                        |c| icon("more", glyph, c).into_any_element(), cx, |this, w, cx| {
                             let just_closed = this.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
                             this.more = !this.more && !just_closed;
                             this.menu = None;
+                            this.tab_menu = false;
+                            if this.more {
+                                this.focus_menu(false, w);
+                            }
                             cx.notify();
                         }))
-                    .child(self.ghost("theme", t, 32.0, 28.0, true, false,
-                        format!("Theme: {} (click for the next)", self.settings.theme.name()),
-                        |c| icon("theme", 16.0, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx))),
-            )
-            // a hairline between the app's buttons and Windows' own
-            .child(
-                div()
-                    .w(px(17.0))
-                    .h_full()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2)),
-            )
-            .child(caption("min", "\u{E921}", WindowControlArea::Min, false))
-            .child(caption("max", max_glyph, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", WindowControlArea::Close, true))
+                    .when(fit.theme, |d| {
+                        d.child(self.ghost("theme", t, b, b, interactive, false,
+                            format!("{} theme · Switch to {}", self.settings.theme.name(), self.settings.theme.next().name()),
+                            |c| icon(self.settings.theme.glyph(), glyph, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx)))
+                    })
+                ))
+                .child(caption("min", "minimize", WindowControlArea::Min, false))
+                .child(caption("max", max_glyph, WindowControlArea::Max, false))
+                .child(caption("close", "close", WindowControlArea::Close, true)))
             .into_any_element()
     }
 
-    /// The tabs, in the title bar: the one shown raised on the glass, the others quiet; a close
-    /// button on the shown one and under the pointer; a middle click closes too. The space left
-    /// over moves the window, as the title bar does.
-    fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_strip(&self, t: &Theme, fit: &TitleFit, cx: &mut Context<Self>) -> impl IntoElement {
         let n = self.tabs.len();
+        let extra = if fit.more || fit.plus { fit.button + 2.0 } else { 0.0 };
+        let width = ((self.win.0 - fit.rail * 2.0 - 8.0 - extra) / fit.tabs.len() as f32 - 2.0).clamp(64.0, 184.0);
         let tab = |i: usize, cx: &mut Context<Self>| {
             let state = if i == self.cur { &self.t } else { &self.tabs[i] };
             let name = Self::tab_name(state);
             let active = i == self.cur;
             let beside = self.split.is_some_and(|s| s.other == i);
             let busy = state.opening.is_some();
-            let (hover, chosen, text, text2, accent) = (t.hover, t.chosen, t.text, t.text2, t.accent_fg);
+            let (chosen, text, text2, accent) = (t.chosen, t.text, t.text2, t.accent_fg);
+            // (the chosen document tab stays quiet, as a browser's; Settings' tabs are the filled ones)
+            let (tile, close_tile) = (t.hover_tile(false, false), t.hover_tile(true, true));
             let group: SharedString = format!("tab{i}").into();
+            // Reserve both insets, the close target and gaps before GPUI measures the text.
+            let mark = state.dirty || width >= 104.0;
+            let label_width = width - 8.0 - 24.0 - 4.0 - if mark { 14.0 + 4.0 } else { 0.0 };
             div()
                 .id(("tab", i))
                 .group(group.clone())
                 .h(px(28.0))
-                .w(px(184.0))
-                .min_w(px(64.0))
-                .flex_shrink()
+                .w(px(width))
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .pl(px(10.0))
-                .pr(px(4.0))
-                .rounded(px(7.0))
+                .gap(px(4.0))
+                .pl(px(6.0))
+                .pr(px(2.0))
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
                 .when(active, move |d| {
                     d.bg(chosen).shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
                 })
                 .when(beside, move |d| d.bg(with_alpha(chosen, chosen.a * 0.45)))
-                .when(!active, move |d| d.hover(move |s| s.bg(hover)))
-                .when(!state.dirty, |d| d.child(icon("mark", 14.0, if active { accent } else { with_alpha(text2, 0.6) })))
+                .when(!active, move |d| d.hover(move |s| tile.on(s)))
+                .when(!state.dirty && mark, |d| d.child(logo(14.0)))
                 // a document with unsaved changes: a dot instead of the leaf
                 .when(state.dirty, |d| {
                     d.child(
@@ -3917,8 +4085,7 @@ impl Reader {
                 })
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w(px(label_width))
                         .truncate()
                         .text_size(px(12.0))
                         .text_color(if active || beside { text } else { text2 })
@@ -3928,15 +4095,17 @@ impl Reader {
                 .child(
                     div()
                         .id(("tab-close", i))
-                        .size(px(20.0))
+                        .size(px(24.0))
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(5.0))
+                        .rounded(px(crate::theme::tokens::radius::CONTROL))
                         .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
-                        .hover(move |s| s.bg(hover))
-                        .child(icon("close", 12.0, text2))
+                        // (closing: the red tile, D21)
+                        .group(crate::theme::TILE_GROUP)
+                        .hover(move |s| close_tile.on(s))
+                        .child(icon_on("close", 12.0, text2, close_tile.ink))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.request_close_tab(i, cx);
@@ -3946,18 +4115,35 @@ impl Reader {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.switch_to(i, cx)))
                 .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.request_close_tab(i, cx)))
         };
-        let tabs: Vec<_> = (0..n).map(|i| tab(i, cx)).collect();
+        let hidden = n - fit.tabs.len();
+        let tabs: Vec<_> = fit.tabs.clone().map(|i| tab(i, cx)).collect();
         div()
             .h_full()
             .flex_1()
             .min_w_0()
             .flex()
             .items_center()
-            .child(div().w(px(8.0)).h_full().flex_none().window_control_area(WindowControlArea::Drag))
-            .child(div().flex().flex_shrink().min_w_0().items_center().gap(px(2.0)).children(tabs))
-            .child(self.ghost("new-tab", t, 28.0, 28.0, true, false, "Open another PDF in a new tab (Ctrl+O)".into(),
-                |c| icon("plus", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
-            .child(div().h_full().flex_1().min_w(px(24.0)).window_control_area(WindowControlArea::Drag))
+            .child(div().h_full().flex_1().min_w_0().window_control_area(WindowControlArea::Drag))
+            // (clipped: a tab never runs under the buttons beside it)
+            .child(div().flex().flex_shrink().min_w_0().overflow_x_hidden().items_center().gap(px(2.0)).children(tabs))
+            .when(fit.more, |d| {
+                d.child(self.ghost("all-tabs", t, fit.button, fit.button, true, self.tab_menu, format!("All tabs ({hidden} more)"),
+                    |c| icon("down", 16.0, c).into_any_element(), cx, |this, w, cx| {
+                        let just_closed = this.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
+                        this.tab_menu = !this.tab_menu && !just_closed;
+                        this.more = false;
+                        this.menu = None;
+                        if this.tab_menu {
+                            this.focus_menu(false, w);
+                        }
+                        cx.notify();
+                    }))
+            })
+            .when(fit.plus, |d| {
+                d.child(self.ghost("new-tab", t, fit.button, fit.button, true, false, "Open a file (Ctrl+O)".into(),
+                    |c| icon("plus", 16.0, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
+            })
+            .child(div().h_full().flex_1().min_w_0().window_control_area(WindowControlArea::Drag))
     }
 
     fn page_editor(&self, t: &Theme, pages: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3969,27 +4155,29 @@ impl Reader {
             .items_center()
             .gap(px(4.0))
             .when(self.clean, |d| {
-                d.occlude().h(px(34.0)).pl(px(10.0)).rounded(px(8.0)).bg(t.pill)
+                d.occlude().h(px(34.0)).pl(px(10.0)).rounded(px(crate::theme::tokens::radius::CARD)).bg(t.pill)
                     .border_1().border_color(t.stroke2)
                     .child(div().text_size(px(12.0)).text_color(t.text2).child("Page"))
             })
             .on_mouse_down_out(cx.listener(|this, _, w, cx| this.end_page_edit(false, w, cx)))
             .child(
                 div()
-                    .w(px(44.0))
-                    .h(px(24.0))
-                    .px(px(6.0))
+                    .relative()
+                    .w(px(48.0))
+                    .h(px(32.0))
+                    .px(px(8.0))
                     .flex()
                     .items_center()
-                    .rounded(px(4.0))
+                    .rounded(px(crate::theme::tokens::radius::CONTROL))
                     .bg(with_alpha(t.text, 0.06))
                     .border_1()
-                    .border_color(t.accent_fg)
+                    .border_color(t.stroke2)
                     .font_family(NUM_FONT)
                     .text_size(px(12.0))
                     .line_height(px(16.0))
                     .text_color(t.text)
-                    .child(self.page_input.clone()),
+                    .child(self.page_input.clone())
+                    .child(field_line(self.field_on[1], t)),
             )
             .child(div().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2).child(format!("/ {pages}")))
     }
@@ -3999,9 +4187,12 @@ impl Reader {
         let photo = self.t.photo.as_ref();
         let pages = photo.map_or_else(|| self.t.doc.as_ref().map_or(0, |d| d.pages.len()), |p| p.folder.len());
         let page = photo.map_or_else(|| self.current_page() + 1, |p| p.index + 1);
-        let sep = || div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).flex_none().bg(t.stroke2);
-        let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0)).text_color(c).child(s).into_any_element();
-        let sign = |name: &'static str| move |c: Hsla| icon(name, 16.0, c).into_any_element();
+        let room = self.view.0 / if photo.is_some() { 256.0 } else { 306.0 };
+        let scale = self.ui_scale().min(room).max(0.75);
+        let button = (theme::tokens::size::ICON_BUTTON * scale).round();
+        let sep = || div().w(px(1.0)).h(px(16.0 * scale)).mx(px(4.0)).flex_none().bg(t.stroke2);
+        let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0 * scale.max(0.85))).text_color(c).child(s).into_any_element();
+        let sign = |name: &'static str| move |c: Hsla| icon(name, 16.0 * scale, c).into_any_element();
         div()
             .id("sizebar")
             .occlude()
@@ -4009,7 +4200,7 @@ impl Reader {
             .items_center()
             .p(px(4.0))
             .gap(px(2.0))
-            .rounded(px(10.0))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -4017,17 +4208,17 @@ impl Reader {
                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
             ])
-            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, 32.0, 28.0, true, self.t.fit == Fit::Width, "Fit width".into(),
-                |c| icon("fit-width", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
-            .child(self.ghost("fitp", t, 32.0, 28.0, true, self.t.fit == Fit::Page,
+            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, button, button, true, self.t.fit == Fit::Width, "Fit width".into(),
+                |c| icon("fit-width", 16.0 * scale, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
+            .child(self.ghost("fitp", t, button, button, true, self.t.fit == Fit::Page,
                 if photo.is_some() { "Fit photo (Ctrl+9)" } else { "Fit page (Ctrl+9)" }.into(),
-                |c| icon("fit-page", 16.0, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
+                |c| icon("fit-page", 16.0 * scale, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
-            .child(self.ghost("smaller", t, 28.0, 28.0, self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
+            .child(self.ghost("smaller", t, button, button, self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
                 sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
-            .child(self.ghost("percent", t, 52.0, 28.0, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
+            .child(self.ghost("percent", t, 52.0 * scale, button, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
-            .child(self.ghost("larger", t, 28.0, 28.0, self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
+            .child(self.ghost("larger", t, button, button, self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
                 sign("plus"), cx, |this, _, cx| this.zoom_step(1, cx)))
             .child(sep())
             .child(if photo.is_some() {
@@ -4035,47 +4226,19 @@ impl Reader {
             } else if self.t.page_edit {
                 self.page_editor(t, pages, cx).into_any_element()
             } else {
-                self.ghost("page", t, 64.0, 28.0, true, false, "Go to page (Ctrl+G)".into(),
+                self.ghost("page", t, 64.0 * scale, button, true, false, "Go to page (Ctrl+G)".into(),
                     move |c| div().px(px(8.0)).child(num(format!("{page} / {pages}"), c)).into_any_element(), cx,
                     |this, w, cx| this.start_page_edit(w, cx))
                     .into_any_element()
             })
     }
 
-    fn empty_state(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .pb(px(self.top_h()))
-            .child(icon("mark-large", 64.0, t.accent_fg))
-            .child(div().mt(px(12.0)).font_family(DISPLAY_FONT).text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
-            .child(div().mt(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("PDFs and photos"))
-            .child(div().mt(px(24.0)).child(self.primary_button("open-big", "Open a file", t, cx)))
-            .child(div().mt(px(12.0)).text_size(px(12.0)).text_color(t.text3).child("or drop one here  ·  Ctrl+O"))
-            .children(self.recent_list(t, cx))
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(14.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .font_family(NUM_FONT)
-                    .text_size(px(11.0))
-                    .text_color(with_alpha(t.text3, t.text3.a * 0.8))
-                    .child(version_label()),
-            )
-    }
-
     fn error_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (err, path) = self.t.error.as_ref()?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let glyph = if *err == OpenError::Password { "lock" } else { "error" };
+        // (an error: the warning sign and its title in red, D23; a locked PDF is not an error)
+        let failed = *err != OpenError::Password;
+        let glyph = if failed { "warn" } else { "lock" };
         Some(
             div().absolute().inset_0().flex().items_center().justify_center().pb(px(self.top_h())).child(self.fit_clean_card("error-scroll", self.view.0,
                 div()
@@ -4086,17 +4249,17 @@ impl Reader {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(crate::theme::tokens::radius::WINDOW))
                     .bg(t.pill)
                     .border_1()
                     .border_color(t.stroke2)
                     .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
                     .child(div().flex().items_center().gap(px(8.0))
-                        .child(icon(glyph, 20.0, t.err))
-                        .child(div().when(self.clean && self.view.0 < 330.0, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(err.title())))
+                        .child(icon(glyph, 20.0, if failed { t.err } else { t.accent_fg }))
+                        .child(div().flex_1().min_w_0().whitespace_normal().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(if failed { t.err } else { t.text }).child(err.title())))
                     .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(err.detail()))
                     .child(div().text_size(px(12.0)).text_color(t.text3).truncate().child(name))
-                    .child(div().mt(px(12.0)).flex().justify_end().child(self.primary_button("open-other", "Open another PDF", t, cx)
+                    .child(div().mt(px(12.0)).flex().justify_end().child(self.primary_button("open-other", "Open a file", t, cx)
                         .when(self.clean && self.view.0 < 180.0, |b| b.px(px(4.0)).h_auto().min_h(px(32.0))))),
             )),
         )
@@ -4106,6 +4269,15 @@ impl Reader {
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme();
+        t.use_for_icons();
+        // which field has the keyboard (its underline, Sky design section 5)
+        for (i, input) in [&self.find_input, &self.page_input, &self.pw_input, &self.range_input].into_iter().enumerate() {
+            self.field_on[i] = gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window);
+        }
+        self.forget_closed_panels();
+        // (the glass let go of in the last frame leaves the GPU's atlas with this frame's drops)
+        let retired = std::mem::take(&mut *self.backdrops_retired.borrow_mut());
+        self.to_drop.extend(retired);
         if self.applied != Some((t.dark(), t.glass)) {
             backdrop::apply(window, t.dark(), t.glass);
             self.applied = Some((t.dark(), t.glass));
@@ -4129,7 +4301,7 @@ impl Render for Reader {
             self.scale = window.scale_factor();
             let vp = window.viewport_size();
             // (under Skyleaf's own title bar, as the reader's)
-            self.win = (vp.width.into(), (f32::from(vp.height) - TITLE_H).max(1.0));
+            self.win = (vp.width.into(), (f32::from(vp.height) - self.normal_title_h()).max(1.0));
             self.view = self.win;
             if self.focus_print {
                 self.focus_print = false;
@@ -4163,7 +4335,8 @@ impl Render for Reader {
         }
         if self.find_theme != Some(t.kind) {
             self.find_theme = Some(t.kind);
-            let colors = [t.text, t.text3, t.accent_fg, with_alpha(t.btn, 0.32)];
+            // (the hint in a field is `muted`: on a field's tint `muted2` fell under AA)
+            let colors = [t.text, t.text2, t.accent_fg, with_alpha(t.btn, 0.32)];
             for input in [&self.find_input, &self.page_input, &self.pw_input, &self.range_input] {
                 input.update(cx, |i, cx| {
                     i.colors = colors;
@@ -4171,8 +4344,21 @@ impl Render for Reader {
                 });
             }
         }
+        // A failed restart releases the modal and returns focus to the document.
+        // Consume its queued files and focus requests in this same render.
+        if self.close_window_pending && self.ask_save.is_none() {
+            self.close_window_pending = false;
+            if self.request_close_window(window, cx) {
+                window.remove_window();
+            }
+        }
         if self.focus_doc {
             self.focus_doc = false;
+            window.focus(&self.focus);
+        }
+        // a menu closed (Esc, a click outside): the page has the keyboard again
+        if !self.menu_open() && self.menu_focus.is_focused(window) {
+            self.menu_key = None;
             window.focus(&self.focus);
         }
         self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
@@ -4180,22 +4366,20 @@ impl Render for Reader {
             self.focus_save = false;
             window.focus(&self.save_focus);
         }
-        if self.focus_update {
+        if self.focus_update && self.ask_save.is_none() && self.print.is_none() {
             self.focus_update = false;
             window.focus(&self.update_focus);
         }
-        if self.ask_save.is_none() && !self.pending_opens.is_empty() && !self.close_window_pending {
+        if !self.pending_opens.is_empty() && !self.modal_open() && !self.asking {
+            // The window/tab preference was already applied before the request was queued.
             for p in std::mem::take(&mut self.pending_opens) {
-                self.open(p, cx);
+                self.open_tab(p, cx);
             }
         }
-        if self.close_window_pending && self.ask_save.is_none() {
-            self.close_window_pending = false;
-            if self.request_close_window(window, cx) {
-                window.remove_window();
-            }
-        }
-        if self.t.doc.is_none() && self.t.opening.is_none() && self.settings.recent && self.recent_dirty {
+        if self.recent_dirty && self.settings.recent && self.t.doc.is_none()
+            && self.t.photo.is_none() && self.t.opening.is_none()
+            && self.t.password.is_none() && self.t.error.is_none()
+        {
             self.load_recent(cx);
         }
         if self.focus_print {
@@ -4256,7 +4440,7 @@ impl Render for Reader {
             self.step_side(window);
         }
         self.step_sidebar(window);
-        if self.flyout.is_some() || (self.clean && self.t.side.t > 0.0) {
+        if self.flyout.is_some() || (self.t.side.t > 0.0 && !self.sidebar_docked()) {
             self.sync_flyout(window, cx);
         }
         // (the shift for this frame is worked out from where the pages land in it)
@@ -4351,7 +4535,8 @@ impl Render for Reader {
             // The first document frame supplies the normal anchor for Start in clean view.
             Some(div().h(px(top_this_frame)).flex_none().into_any_element())
         } else { None };
-        let root = div().id("root").key_context("Reader")
+        let modal = self.modal_open();
+        let root = div().id("root").key_context(if modal { "ReaderDialog" } else { "Reader" })
             .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
             .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
                 if this.request_close_window(w, cx) { w.remove_window(); }
@@ -4373,7 +4558,10 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Top, _, cx| this.doc_bound(false, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                for p in paths.paths() { this.open(p.clone(), cx); }
+                for p in paths.paths() {
+                    if paths.paths().len() == 1 { this.open(p.clone(), cx); }
+                    else { this.open_tab(p.clone(), cx); }
+                }
                 if !paths.paths().is_empty() { window.activate_window(); }
             }));
         if self.presentation_held {
@@ -4407,7 +4595,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Save, w, cx| this.save(false, w, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save(true, w, cx)))
             .on_action(cx.listener(|this, _: &FormCopy, _, cx| this.form_command(crate::pdf::FormEvent::Copy, cx)))
-            .on_action(cx.listener(|this, _: &FormCut, _, cx| this.form_command(crate::pdf::FormEvent::Cut, cx)))
+            .on_action(cx.listener(|this, _: &FormCut, _, cx| this.form_command(crate::pdf::FormEvent::Cut { owner: this.hwnd }, cx)))
             .on_action(cx.listener(|this, _: &FormPaste, _, cx| this.form_paste(cx)))
             .on_action(cx.listener(|this, _: &FormSelectAll, _, cx| this.form_command(crate::pdf::FormEvent::SelectAll, cx)))
             .on_action(cx.listener(|this, _: &FormUndo, _, cx| this.form_command(crate::pdf::FormEvent::Undo, cx)))
@@ -4415,10 +4603,21 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.toggle_split(cx)))
             .on_action(cx.listener(|this, _: &RotateRight, _, cx| this.rotate(1, cx)))
             .on_action(cx.listener(|this, _: &RotateLeft, _, cx| this.rotate(-1, cx)))
-            .on_action(cx.listener(|this, _: &ToggleNight, _, cx| this.toggle_night(cx)))
+            .on_action(cx.listener(|this, _: &ToggleNight, _, cx| this.toggle_setting(settings_ui::Key::Night, cx)))
             .on_action(cx.listener(|this, _: &ToggleClean, _, cx| this.toggle_clean(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenMore, w, cx| {
+                if this.clean_controls_blocked() || this.print_only {
+                    return;
+                }
+                this.menu = None;
+                this.tab_menu = false;
+                this.more = true;
+                this.focus_menu(true, w);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| if this.t.doc.is_some() { this.open_find(w, cx) }))
             .on_action(cx.listener(|this, _: &FindNext, w, cx| if this.t.doc.is_some() { this.find_step(1, w, cx) }))
@@ -4427,8 +4626,6 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &CopyText, _, cx| {
                 if this.t.photo.is_some() { this.copy_photo(cx) } else { this.copy_selection(cx) }
             }))
-            .on_action(cx.listener(|this, _: &DeletePhoto, _, cx| this.ask_delete_photo(cx)))
-            .on_action(cx.listener(|this, _: &ConfirmRecycle, _, cx| this.recycle_photo(cx)))
             .on_action(cx.listener(|this, _: &SelectAllText, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &GoToPage, w, cx| this.start_page_edit(w, cx)))
             .on_action(cx.listener(|this, _: &input::Submit, w, cx| this.on_submit(false, w, cx)))
@@ -4444,12 +4641,11 @@ impl Render for Reader {
             })
             .children(title)
             .child(panes)
-            .when(self.clean && (self.grip || self.more) && !self.clean_controls_blocked()
+            .when(self.clean && (self.clean_home() || self.grip || self.more) && !self.clean_controls_blocked()
                 && (!self.t.find.open || self.grip_button_rows() == 0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
-            .when_some(self.menu, |d, at| if self.t.photo.is_some() { d.child(self.photo_menu(&t, at, cx)) }
-                else { d.child(self.context_menu(&t, at, cx)) })
-            .when(self.more && !self.clean_controls_blocked(), |d| d.child(self.more_menu(&t, cx)))
+            .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !self.clean && !modal),
+                |d| d.child(self.popup_menu(&t, cx)))
             .children(self.print_overlay(&t, window, cx))
             .children(self.update_overlay(&t, cx))
             .children(self.ask_save_overlay(&t, cx))
@@ -4488,7 +4684,7 @@ impl Reader {
         let paper = self.paper_color();
         // text typed into a form field comes through an input handler, as for any text box
         let input = (live && self.t.form_focus.is_some()).then(|| (self.focus.clone(), cx.entity()));
-        let pointer_reader = (live && (self.clean || photo)).then(|| cx.entity().downgrade());
+        let pointer_reader = live.then(|| cx.entity().downgrade());
         let warm = if live { std::mem::take(&mut self.warm) } else { vec![] };
         let doc_view = canvas(
             |_, _, _| (),
@@ -4502,7 +4698,7 @@ impl Reader {
                                 if matches!(r.drag, Some(Drag::Thumb { .. })) || (photo && matches!(r.drag, Some(Drag::Pan { .. }))) {
                                     r.on_move(ev, w, cx);
                                     cx.stop_propagation();
-                                } else if clean && r.drag.is_none() {
+                                } else if r.drag.is_none() {
                                     r.clean_pointer(ev.position.x.into(), ev.position.y.into(), cx);
                                 }
                             });
@@ -4577,12 +4773,31 @@ impl Reader {
         let dragging_pan = matches!(self.drag, Some(Drag::Pan { .. }));
         let drop_bg = t.drop;
         // Without the gutter the thumb is over the document, including white paper in dark mode.
-        let thumb = if self.clean {
-            with_alpha(if paper.l > 0.5 { gpui::black() } else { gpui::white() }, 0.56)
+        // (the family's thumb: `border_strong`, `muted` under the pointer, section 6)
+        let (thumb, thumb_hot) = if self.clean {
+            let c = with_alpha(if paper.l > 0.5 { gpui::black() } else { gpui::white() }, 0.56);
+            (c, with_alpha(c, 0.76))
         } else {
-            t.thumb
+            (t.border_strong, t.text2)
+        };
+        let bar_hot = self.bar_hover == Some(side) || matches!(self.drag, Some(Drag::Thumb { .. }));
+        // the bar's last moment after scrolling: it fades (one animation, started once)
+        let bar_fade = if self.bar_near != Some(side) && !bar_hot {
+            self.bar_until.map(|(_, until)| until.saturating_duration_since(Instant::now())).filter(|r| *r <= clean::BAR_FADE)
+        } else {
+            None
         };
         let has_doc = self.t.doc.is_some();
+        let welcome = !has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none();
+        let size_bar = (has_doc || photo) && (!self.clean || (live && self.t.page_edit));
+        let note_bottom = if size_bar { 64.0 } else { 20.0 };
+        let turn_action = self.rotation_hint == Some(self.t.doc_id) && self.photo_save_ready();
+        let saving_photo = live && photo && self.t.saving;
+        let note = if saving_photo {
+            Some(SharedString::from("Saving…"))
+        } else {
+            self.toast.clone().filter(|_| live && (self.rotation_hint.is_none() || turn_action))
+        };
         let width = self.view.0;
         let single = self.split.is_none();
 
@@ -4599,8 +4814,10 @@ impl Reader {
             // bar included, and Windows could no longer move or maximize)
             .when(live, |d| {
                 d.track_focus(&self.focus)
-                    .key_context(if photo { "Doc Photo" } else if self.t.form_focus.is_some() { "Form" } else { "Doc" })
-                    .on_key_down(cx.listener(Self::on_form_key))
+                    .key_context(if welcome { "Welcome" } else if photo { "Doc Photo" } else if self.t.form_focus.is_some() { "Form" } else { "Doc" })
+                    .when(photo, |d| d.on_key_down(cx.listener(Self::on_photo_delete)))
+                    .when(welcome, |d| d.on_key_down(cx.listener(Self::on_start_key)))
+                    .when(!photo && !welcome, |d| d.on_key_down(cx.listener(Self::on_form_key)))
             })
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
             .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, cx| this.focus_pane(side, cx)))
@@ -4630,7 +4847,14 @@ impl Reader {
                         .top_0()
                         .bottom_0()
                         .right_0()
-                        .w(px(14.0))
+                        .w(px(crate::theme::tokens::size::SCROLLBAR_WIDTH))
+                        .on_hover(cx.listener(move |r, hover: &bool, _, cx| {
+                            let now = if *hover { Some(side) } else { None };
+                            if r.bar_hover != now && (*hover || r.bar_hover == Some(side)) {
+                                r.bar_hover = now;
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |r, ev, w, cx| {
                             r.focus_pane(side, cx);
                             r.on_bar_down(ev, w, cx);
@@ -4639,25 +4863,40 @@ impl Reader {
                         // straight down the bar is followed here)
                         .on_mouse_move(cx.listener(Self::on_move))
                         .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
-                        .child(
-                            div()
+                        .child({
+                            // 3 px, 6 under the pointer (a hover style can't change a size in
+                            // GPUI: the pointer is followed instead)
+                            let w = if bar_hot { 6.0 } else if self.clean { 4.0 } else { 3.0 };
+                            let thumb_el = div()
                                 .absolute()
-                                .right(px(3.0))
+                                .right(px(2.0))
                                 .top(px(bar.top))
                                 .h(px(bar.len))
-                                .w(px(3.0))
+                                .w(px(w))
                                 .when(self.clean, |d| {
                                     let outline = if paper.l > 0.5 { gpui::white() } else { gpui::black() };
-                                    d.w(px(4.0)).border_1().border_color(with_alpha(outline, 0.56))
+                                    d.border_1().border_color(with_alpha(outline, 0.56))
                                 })
-                                .rounded(px(3.0))
-                                .bg(thumb)
-                                .group_hover("sb", |s| s.w(px(6.0)).bg(with_alpha(thumb, (thumb.a + 0.2).min(1.0)))),
-                        ),
+                                .rounded(px(crate::theme::tokens::radius::SCROLL_THUMB))
+                                .bg(if bar_hot { thumb_hot } else { thumb });
+                            match bar_fade {
+                                Some(left) => {
+                                    let from = (left.as_secs_f32() / clean::BAR_FADE.as_secs_f32()).clamp(0.0, 1.0);
+                                    gpui::AnimationExt::with_animation(
+                                            thumb_el,
+                                            ("scroll-fade", self.bar_gen),
+                                            gpui::Animation::new(left.max(Duration::from_millis(1))),
+                                            move |d, p| d.opacity(from * (1.0 - p)),
+                                        )
+                                        .into_any_element()
+                                }
+                                None => thumb_el.into_any_element(),
+                            }
+                        }),
                 )
             })
             .when(live && (has_doc || photo) && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out() && !self.sidebar_docked(), |d| d.child(self.side_panel(t, cx)))
-            .when((has_doc || photo) && (!self.clean || (live && self.t.page_edit)), |d| {
+            .when(size_bar, |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(
                     div()
@@ -4676,22 +4915,22 @@ impl Reader {
                         }),
                 )
             })
-            .when(!has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none(), |d| {
+            .when(welcome, |d| {
                 d.child(self.empty_state(t, cx))
             })
-            .children(self.photo_error(t))
+            .children(self.photo_error(t, cx))
             .children(self.error_card(t, cx))
             .when(live, |d| d.children(self.password_card(t, cx)))
-            .when_some(match &self.hover { Hover::Link(u) if live && self.drag.is_none() => u.clone(), _ => None }, |d, url| {
+            .when_some(match &self.hover { Hover::Link(u) if live && self.drag.is_none() && self.toast.is_none() => u.clone(), _ => None }, |d, url| {
                 d.child(
                     div()
                         .absolute()
                         .left(px(12.0))
-                        .bottom(px(16.0))
-                        .max_w(px(520.0))
+                        .bottom(px(note_bottom))
+                        .max_w(px((self.view.0 - 24.0).clamp(1.0, 520.0)))
                         .px(px(10.0))
                         .py(px(5.0))
-                        .rounded(px(6.0))
+                        .rounded(px(crate::theme::tokens::radius::CONTROL))
                         .bg(t.pill)
                         .border_1()
                         .border_color(t.stroke2)
@@ -4701,15 +4940,15 @@ impl Reader {
                         .child(url),
                 )
             })
-            .when_some(self.toast.clone().filter(|_| live), |d, text| {
+            .when_some(note, |d, text| {
                 d.child(
-                    div().absolute().left_0().right_0().bottom(px(if has_doc { 64.0 } else { 20.0 })).flex().justify_center().child(
+                    div().absolute().left_0().right_0().bottom(px(note_bottom)).flex().justify_center().child(
                         div()
                             .id("toast")
                             .occlude()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
+                            .when(turn_action, |d| d.p(px(4.)))
+                            .when(!turn_action, |d| d.px(px(12.)).py(px(8.)))
+                            .rounded(px(crate::theme::tokens::radius::CARD))
                             .bg(t.pill)
                             .border_1()
                             .border_color(t.stroke2)
@@ -4719,7 +4958,40 @@ impl Reader {
                                 BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
                                 BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
                             ])
-                            .child(text),
+                            .when(turn_action, |d| d.child(self.rotation_button(text.clone(), t, cx)))
+                            .when(!turn_action && (!self.toast_error || saving_photo), |d| {
+                                d.max_w(px((self.view.0 - 16.).max(1.))).whitespace_normal().child(text.clone())
+                            })
+                            // (an error: wrapped, never cut; Copy puts it on the clipboard, a click
+                            // anywhere else on it closes it)
+                            .when(self.toast_error && !saving_photo, |d| {
+                                let copy = text.clone();
+                                d.max_w(px((self.view.0 - 24.0).clamp(1.0, 520.0)))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(12.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|r, _: &ClickEvent, _, cx| {
+                                        r.toast = None;
+                                        r.toast_error = false;
+                                        cx.notify();
+                                    }))
+                                    .child(error_line(&t, text.clone(), 13.0).flex_1().min_w_0())
+                                    .child(
+                                        div()
+                                            .id("toast-copy")
+                                            .flex_none()
+                                            .text_color(t.accent_fg)
+                                            .underline()
+                                            .child("Copy")
+                                            .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                if crate::clipboard::text(r.hwnd, &copy) {
+                                                    r.show_toast("Copied".into(), cx);
+                                                }
+                                            })),
+                                    )
+                            }),
                     ),
                 )
             })
@@ -4738,7 +5010,7 @@ pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::
             }
             let alive = window.update(cx, |r, window, cx| {
                 for p in batch.into_iter().flatten() {
-                    r.open(p, cx);
+                    r.open_tab(p, cx);
                 }
                 window.activate_window();
                 cx.notify();
@@ -4758,41 +5030,83 @@ pub fn open_more(window: gpui::WindowHandle<Reader>, paths: Vec<PathBuf>, cx: &m
     }
     let _ = window.update(cx, |r, _, cx| {
         for p in paths {
-            r.open(p, cx);
+            r.open_tab(p, cx);
         }
     });
+}
+
+/// The main screen's work area (above the taskbar), in logical px: x, y, width, height.
+pub(crate) fn work_area() -> Option<(f32, f32, f32, f32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut r = RECT::default();
+    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut RECT as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.ok()?;
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    (w > 0.0 && h > 0.0).then(|| (r.left as f32 / scale, r.top as f32 / scale, w / scale, h / scale))
 }
 
 pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let print_only = print_paths.is_some();
-    // until the user sizes the window: two thirds of the screen's height, about a page wide
+    // WIC knows the dimensions before it decodes the preview. PDFium will
+    // usually have sent the first page sizes by now too. Never wait for either.
+    let positions = if print_only { Positions::default() } else { Positions::load() };
     let mut settings = settings;
-    if !print_only && !settings.sized {
-        if let Some(screen) = cx.primary_display().map(|d| d.bounds().size) {
-            let (sw, sh): (f32, f32) = (screen.width.into(), screen.height.into());
-            let h = (sh * 0.66).round().max(320.0);
-            let w = (h * 0.82).round().clamp(420.0, (sw * 0.9).max(420.0));
-            settings.width = w;
-            settings.height = h;
+    let work = work_area();
+    let mut first_pdf = None;
+    let mut sized = false;
+    let mut short = false;
+    if !print_only && let Some((_, _, ww, wh)) = work {
+        let h = wh.round().max(320.0);
+        settings.width = (h * 0.82).round().clamp(420.0, (ww * 0.9).max(420.0));
+        settings.height = h;
+        if !settings.clean_start && let Some(path) = path.as_ref() {
+            let mut turn = positions.rot(path);
+            let content = if let Some(photos) = &first_photo {
+                photos.first_size().map(|(size, stamp)| {
+                    turn = positions.photo_rot(path, stamp);
+                    sidebar::Content::Image(size)
+                })
+            } else {
+                first_pdf = worker.rx.try_recv().ok();
+                match &first_pdf {
+                    Some(Msg::Opened { doc: 1, info }) => info.pages.first().copied().map(sidebar::Content::Page),
+                    _ => None,
+                }
+            };
+            let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.;
+            if let Some(size) = content.and_then(|c| c.opening_size(h, scale, turn, Reader::title_height(settings.ui_size), 0.)) {
+                settings.width = size.width.min(ww * 0.92).max(420.);
+                settings.height = size.short_height.unwrap_or(h);
+                short = size.short_height.is_some();
+                sized = true;
+            }
         }
     }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
-    let bounds = Bounds::centered(None, size_, cx);
+    let bounds = match work {
+        Some((wx, wy, ww, _)) if !print_only => Bounds::new(point(px(wx + ((ww - settings.width) / 2.0).max(0.0)), px(wy)), size_),
+        _ => Bounds::centered(None, size_, cx),
+    };
     // (it opens as a window, never maximized: a maximized window showed pages full-screen and
     // enlarged; the user maximizes it when they want to)
-    let maximized = false;
+    let wait_for_content = settings.clean_start && path.is_some();
+    let opening = Opening { path, settings, print_paths, positions, first_pdf, sized };
     let handle = cx
         .open_window(
             WindowOptions {
-                windows_wait_for_content: settings.clean_start && path.is_some(),
-                window_bounds: Some(if maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
+                windows_wait_for_content: wait_for_content,
+                windows_work_area_fit: (!print_only).then_some(gpui::WindowsWorkAreaFit { full_height: !short, max_width: 0.92 }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: true, ..Default::default() }),
                 window_min_size: Some(size(px(420.0), px(320.0))),
                 app_id: Some("Skyleaf".into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, first_photo, path, settings, print_paths)),
+            |window, cx| cx.new(|cx| Reader::new(window, cx, worker, first_photo, opening)),
         )
         .ok()?;
     Some(handle)
@@ -4800,6 +5114,20 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_thumbnail_retries_once_and_recovers_when_scrolled_back() {
+        let mut side = Side::new();
+        let item = (7, 2, 128, 140, 0);
+        assert_eq!(side.thumbnail_requests(vec![item]), Some(vec![item]));
+        assert_eq!(side.thumbnail_requests(vec![item]), None);
+        side.thumbnail_failed(item);
+        assert_eq!(side.thumbnail_requests(vec![item]), Some(vec![item]));
+        side.thumbnail_failed(item);
+        assert_eq!(side.thumbnail_requests(vec![item]), None);
+        side.thumbnail_requests(vec![]);
+        assert_eq!(side.thumbnail_requests(vec![item]), Some(vec![item]));
+    }
+
     #[test]
     fn a_tall_clean_sheet_keeps_distant_tile_rows_distinct() {
         let page = layout::paper_layout(&[(0.125, 14_400.)], false, 1024, 1.).pages[0];

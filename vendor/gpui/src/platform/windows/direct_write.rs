@@ -70,10 +70,9 @@ struct FontIdentifier {
 }
 
 impl DirectWriteComponent {
-    pub fn new(directx_devices: &DirectXDevices) -> Result<Self> {
+    pub fn new(directx_devices: &DirectXDevices, factory: IDWriteFactory5) -> Result<Self> {
         // todo: ideally this would not be a large unsafe block but smaller isolated ones for easier auditing
         unsafe {
-            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             // The `IDWriteInMemoryFontFileLoader` here is supported starting from
             // Windows 10 Creators Update, which consequently requires the entire
             // `DirectWriteTextSystem` to run on `win10 1703`+.
@@ -183,15 +182,20 @@ impl GPUState {
 }
 
 impl DirectWriteTextSystem {
-    pub(crate) fn new(directx_devices: &DirectXDevices) -> Result<Self> {
-        let components = DirectWriteComponent::new(directx_devices)?;
-        let system_font_collection = unsafe {
-            let mut result = std::mem::zeroed();
-            components
-                .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
-            result.unwrap()
-        };
+    pub(crate) fn system_fonts() -> Result<(IDWriteFactory5, IDWriteFontCollection1)> {
+        unsafe {
+            let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let mut collection = None;
+            factory.GetSystemFontCollection(false, &mut collection, true)?;
+            Ok((factory, collection.context("DirectWrite returned no system font collection")?))
+        }
+    }
+
+    pub(crate) fn new(
+        directx_devices: &DirectXDevices,
+        (factory, system_font_collection): (IDWriteFactory5, IDWriteFontCollection1),
+    ) -> Result<Self> {
+        let components = DirectWriteComponent::new(directx_devices, factory)?;
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
             components

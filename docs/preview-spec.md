@@ -1,6 +1,6 @@
 
 # Preview UX Spec for Skyleaf
-2026-12-08 · Zoran Beširović
+2026-12-08
 
 ## How this was measured
 Preview's core feel comes from three rules: the window is sized once at open and never moves after that, zoom snaps to a fixed ladder that includes "fit" as a stop, and the sidebar pushes the content without resizing the window.

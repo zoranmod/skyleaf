@@ -1,6 +1,6 @@
 //! The sidebar (as macOS Preview's): a column of pages (or the contents, or the folder's photos)
 //! on the left of the window that pushes the document aside, never covering it. A button in the
-//! title bar and F9 open and close it, with a short slide; it stays as it was left. Clean view
+//! title bar and F9 open and close it, with a short slide; it starts closed for each new window. Clean view
 //! keeps its own floating pages beside the paper instead.
 
 use super::*;
@@ -9,6 +9,44 @@ use super::*;
 pub(super) const COLUMN: f32 = thumbnail_strip::WIDTH + 24.0;
 /// How long the column takes to open or close.
 const SLIDE: f32 = 0.22;
+
+/// Initial dimensions may arrive during graphics setup or later, on a slow
+/// file. Both paths use the same rules and the same saved quarter turns.
+pub(super) enum Content {
+    Page((f32, f32)),
+    Image((u32, u32)),
+}
+
+pub(super) struct OpeningSize {
+    pub width: f32,
+    pub short_height: Option<f32>,
+}
+
+impl Content {
+    pub fn opening_size(self, height: f32, scale: f32, turns: u8, title: f32, column: f32) -> Option<OpeningSize> {
+        let (mut w, mut h) = match self {
+            Self::Page(pt) => pt,
+            Self::Image((w, h)) => (w as f32, h as f32),
+        };
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || scale <= 0.0 {
+            return None;
+        }
+        if turns % 2 == 1 { std::mem::swap(&mut w, &mut h); }
+        let (content, short_height) = match self {
+            Self::Image(_) => {
+                let fit = (height - title) * w / h;
+                let short = (w / scale < fit).then_some((h / scale + title).max(320.0));
+                (fit.min(w / scale), short)
+            }
+            Self::Page(_) => {
+                let room = (height - title - layout::TOP - layout::BOTTOM).max(100.0);
+                (room * w / h + 2.0 * layout::SIDE + 16.0, None)
+            }
+        };
+        let width = (content + column).round().clamp(420.0, (height * 1.8).max(420.0));
+        Some(OpeningSize { width, short_height })
+    }
+}
 
 impl Reader {
     /// Whether this window has something for a sidebar: several pages, contents, or several photos.
@@ -30,16 +68,27 @@ impl Reader {
 
     /// The sidebar is open (and has something to show).
     pub(super) fn sidebar_docked(&self) -> bool {
-        self.settings.sidebar && self.sidebar_wanted()
+        self.sidebar_open && self.sidebar_wanted()
     }
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.clean {
+            if !self.sidebar_fed() || self.clean_controls_blocked() { return; }
+            if self.t.side.target > 0.0 {
+                self.hide_side();
+            } else {
+                self.side_timer = None;
+                self.t.side.held = true;
+                self.poke_side(cx);
+            }
+            cx.notify();
+            return;
+        }
         if !self.sidebar_wanted() {
             return;
         }
-        self.settings.sidebar = !self.settings.sidebar;
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
+        self.sidebar_open = !self.sidebar_open;
+        self.hide_side();
         // (a menu opened on the page would be left where the page no longer is)
         self.menu = None;
         cx.notify();
@@ -62,7 +111,7 @@ impl Reader {
         }
         // The contents, asked for once: the column's other list, and for a document of one page
         // what decides whether there is a sidebar at all.
-        if self.settings.sidebar && self.settings.thumbnails && !self.print_only && !self.t.side.outline_asked && self.t.doc.is_some() {
+        if self.sidebar_open && self.settings.thumbnails && !self.print_only && !self.t.side.outline_asked && self.t.doc.is_some() {
             self.t.side.outline_asked = true;
             self.worker.outline(self.t.doc_id);
         }
@@ -88,10 +137,10 @@ impl Reader {
         window.request_animation_frame();
     }
 
-    /// Once, for the first document of a window the user has not sized: the window keeps its
-    /// height and takes the width that shows the whole first page (as Preview's), staying
-    /// centred. A photo's window takes the photo's shape, beside the sidebar if its folder has
-    /// more photos (so only once the folder is known). Called when a document arrives and with
+    /// Once, for the first document of a window not yet sized by hand: the window keeps its
+    /// height (the screen's) and takes the width that shows the whole first page (as
+    /// Preview's), staying centred; a photo smaller than that gets its own height too. A new window starts
+    /// with the sidebar closed, so sizing need not wait for a directory scan. Called with
     /// every frame until it has been done: nothing happens while there is nothing to fit yet.
     pub(super) fn fit_window_to_doc(&mut self) {
         if !self.size_to_doc || self.background || self.hwnd == 0 {
@@ -105,27 +154,16 @@ impl Reader {
             self.size_to_doc = false;
             return;
         }
-        let turned = |(w, h): (f32, f32)| if self.t.rot % 2 == 1 { (h, w) } else { (w, h) };
         let content = match (&self.t.doc, &self.t.photo) {
-            (_, Some(p)) => {
-                if p.image.is_none() || !p.listed || p.size.0 == 0 || p.size.1 == 0 {
-                    return;
-                }
-                // (edge to edge under the title bar, and never wider than the photo at its own size)
-                let (pw, ph) = turned((p.size.0 as f32, p.size.1 as f32));
-                ((h - TITLE_H) * pw / ph).min(pw / scale)
-            }
-            (Some(d), None) => {
-                let Some((pw, ph)) = d.pages.first().copied().map(turned).filter(|p| p.0 > 0.0 && p.1 > 0.0) else { return };
-                let room = (h - TITLE_H - layout::TOP - layout::BOTTOM).max(100.0);
-                room * pw / ph + 2.0 * layout::SIDE + 16.0
-            }
+            (_, Some(p)) if p.image.is_some() => Content::Image(p.size),
+            (Some(d), None) if !d.pages.is_empty() => Content::Page(d.pages[0]),
             _ => return,
         };
-        self.size_to_doc = false;
         let column = if self.sidebar_docked() { COLUMN } else { 0.0 };
-        let w = (content + column).round().clamp(420.0, h * 1.8);
-        if (w - w0).abs() < 8.0 {
+        let Some(OpeningSize { width: w, short_height: client_h }) =
+            content.opening_size(h, scale, self.t.rot, self.normal_title_h(), column) else { return };
+        self.size_to_doc = false;
+        if (w - w0).abs() < 8.0 && client_h.is_none_or(|ch| (ch - h).abs() < 8.0) {
             return;
         }
         // The size the window really gets comes back (see `fit_reported`): it is the size it
@@ -133,6 +171,7 @@ impl Reader {
         let (tx, rx) = flume::bounded(1);
         self.fitted = Some(rx);
         let (hwnd, client_w) = (self.hwnd, (w * scale).round() as i32);
+        let client_h = client_h.map(|ch| (ch * scale).round() as i32);
         // (from a thread of its own: sized from inside GPUI's handling, the new size is lost)
         std::thread::spawn(move || unsafe {
             use windows::Win32::Foundation::{HWND, RECT};
@@ -147,13 +186,23 @@ impl Reader {
             let work = if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() { Some(m.rcWork) } else { None };
             // (the window is sized by its outside: its own edges round the pages come on top)
             let mut width = client_w + (r.right - r.left - c.right).max(0);
+            let mut height = client_h.map_or(r.bottom - r.top, |ch| ch + (r.bottom - r.top - c.bottom).max(0));
             let centre = (r.left + r.right) / 2;
             let mut left = centre - width / 2;
+            let mut top = r.top;
             if let Some(wk) = work {
                 width = width.min(((wk.right - wk.left) as f32 * 0.92) as i32);
                 left = (centre - width / 2).clamp(wk.left, (wk.right - width).max(wk.left));
+                // (a shorter window for a small photo: in the middle of the screen's height;
+                // otherwise the client from the top of the work area to the taskbar)
+                if client_h.is_some() {
+                    height = height.min(wk.bottom - wk.top);
+                    top = wk.top + (wk.bottom - wk.top - height) / 2;
+                } else {
+                    (top, height) = full_height(hwnd, r, c, wk);
+                }
             }
-            let _ = SetWindowPos(hwnd, None, left, r.top, width, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = SetWindowPos(hwnd, None, left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
             if GetClientRect(hwnd, &mut c).is_ok() {
                 let _ = tx.send((c.right, c.bottom));
             }
@@ -185,7 +234,8 @@ impl Reader {
             .h_full()
             .flex_none()
             .overflow_hidden()
-            .bg(with_alpha(t.pill, if t.dark() { 0.55 } else { 0.65 }))
+            // (flat, the same as behind the pages: the owner's decision 1; a hairline parts them)
+            .bg(t.bg)
             .border_r_1()
             .border_color(t.stroke2)
             .child(
@@ -198,5 +248,53 @@ impl Reader {
                     .child(strip),
             )
             .into_any_element()
+    }
+}
+
+/// The window's top and height that put its client exactly on the work area's top and bottom
+/// (the window's own edges, partly invisible, outside it).
+unsafe fn full_height(
+    hwnd: windows::Win32::Foundation::HWND,
+    r: windows::Win32::Foundation::RECT,
+    c: windows::Win32::Foundation::RECT,
+    work: windows::Win32::Foundation::RECT,
+) -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    let mut p = POINT::default();
+    if !unsafe { ClientToScreen(hwnd, &mut p) }.as_bool() {
+        return (r.top, r.bottom - r.top);
+    }
+    let above = p.y - r.top;
+    let below = r.bottom - (p.y + c.bottom);
+    (work.top - above, work.bottom - work.top + above + below)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_uses_oriented_dimensions_and_limits_small_photos_to_native_pixels() {
+        let opening = |size, turns| Content::Image(size).opening_size(1048., 2., turns, 36., 0.).unwrap();
+        let small = opening((800, 600), 0);
+        assert_eq!((small.width, small.short_height), (420., Some(336.)));
+        let landscape = opening((8192, 6144), 0);
+        assert_eq!((landscape.width, landscape.short_height), (1349., None));
+        assert_eq!(opening((4000, 3000), 1).width, 759.);
+        assert_eq!(opening((3000, 4000), 0).width, 759.);
+        assert_eq!(opening((800, 600), 3).short_height, Some(436.));
+        assert_eq!(opening((100, 100), 0).short_height, Some(320.));
+        assert!((opening((8192, 200), 0).width - 1886.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn pdf_opening_size_accounts_for_saved_rotation_and_the_actual_title_height() {
+        let opening = |turns, title, column| Content::Page((600., 800.)).opening_size(1048., 1.5, turns, title, column).unwrap();
+        let page = opening(0, 36., 0.);
+        assert_eq!((page.width, page.short_height), (760., None));
+        assert_eq!(opening(1, 36., 0.).width, 1301.);
+        assert_eq!(opening(2, 48., COLUMN).width, 751. + COLUMN);
+        assert!(Content::Page((1., 0.)).opening_size(1000., 1., 0, 36., 0.).is_none());
     }
 }

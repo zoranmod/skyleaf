@@ -5,6 +5,13 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - `src/platform/windows/directx_devices.rs`: the Direct3D 11 device created while choosing the GPU
   is kept, instead of being thrown away and created again. On this PC (NVIDIA RTX 3060 Ti) each
   device costs about 90-100 ms, so this saves roughly a third of Skyleaf's start-up.
+- Optional Windows work area placement uses the measured frame and client origin
+  before the first show. A reader can request full client height or a centered
+  smaller window. Tools, popups and other consumers keep the default placement.
+- The normalized Cargo manifest makes SVG text and extra raster codecs optional.
+  Skyleaf embeds vector shapes only. Its text uses DirectWrite, documents use
+  PDFium and photos use WIC. GPUI keeps its GIF, WebP, PNG and JPEG support.
+  Other consumers can use the upstream defaults, including SVG text.
 - Removed the examples (4.8 MB of sample code and images) and their [[example]] entries.
 - `src/platform/windows/directx_atlas.rs`: a large polychrome image (a page tile) gets a texture
   of its own size instead of a whole 1024 x 1024 one; GPU memory for page tiles drops to about
@@ -70,3 +77,9 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   lost device `paint_photo` reports the stand-in's 1 x 1 size and the app reads the photo again.
 - `events.rs`: a wheel message that carries Ctrl itself (MK_CONTROL, as Windows sends for a
   touchpad's pinch, whether or not a Ctrl key is down) counts as Ctrl + wheel.
+
+- Windows startup starts DirectWrite system font collection discovery while Direct3D creates
+  its device. The UI thread still owns the device, OLE, text renderer and message window.
+  Failure to start the font thread falls back to direct initialization. A failed native
+  message window creation returns a contextual error instead of unwrapping an empty context.
+- Grid sizing in `src/taffy.rs` uses explicit f32 literals for Rust's future type inference rules.

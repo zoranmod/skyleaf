@@ -942,6 +942,8 @@ impl Window {
             windows_owned_popup,
             #[cfg(target_os = "windows")] // Skyleaf patch
             windows_wait_for_content,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_work_area_fit,
             is_movable,
             is_resizable,
             is_minimizable,
@@ -967,6 +969,8 @@ impl Window {
                 windows_owned_popup,
                 #[cfg(target_os = "windows")] // Skyleaf patch
                 windows_wait_for_content,
+                #[cfg(target_os = "windows")] // Skyleaf patch
+                windows_work_area_fit,
                 is_movable,
                 is_resizable,
                 is_minimizable,

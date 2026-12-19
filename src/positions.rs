@@ -2,7 +2,9 @@
 //! %APPDATA%\Skyleaf\positions.txt, one "page<TAB>fraction<TAB>path" line per file (the fraction
 //! written "0.5000@90" when the view was turned: older Skyleafs skip such a line rather than
 //! misread it), the most recent first, at most 500. The files above a "-" line are the recent
-//! files listed in the empty window; those below are only remembered.
+//! files listed in the empty window; those below are only remembered. Turned
+//! photos can append a file version to the angle, e.g. @90:volume.id.time.len.
+use crate::forms::FileStamp;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ struct Entry {
     frac: f32,
     /// Quarter turns clockwise.
     rot: u8,
+    photo_version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,7 +43,7 @@ fn key(path: &Path) -> String {
 }
 
 fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Skyleaf").join("positions.txt"))
+    crate::profile::path("positions.txt")
 }
 
 impl Positions {
@@ -54,14 +57,18 @@ impl Positions {
             }
             let mut it = l.splitn(3, '\t');
             let (Some(page), Some(frac), Some(path)) = (it.next(), it.next(), it.next()) else { continue };
-            let (frac, rot) = match frac.split_once('@') {
-                Some((f, deg)) => (f, deg.trim().parse::<u32>().map(|d| ((d / 90) % 4) as u8).unwrap_or(0)),
-                None => (frac, 0),
+            let (frac, rot, photo_version) = match frac.split_once('@') {
+                Some((f, angle)) => {
+                    let (deg, tag) = angle.split_once(':').map_or((angle, None), |(d, v)| (d, Some(v)));
+                    let turns = deg.trim().parse::<u32>().map(|d| ((d / 90) % 4) as u8).unwrap_or(0);
+                    (f, turns, tag.map(str::to_owned))
+                }
+                None => (frac, 0, None),
             };
             let (Ok(page), Ok(frac)) = (page.parse::<u32>(), frac.parse::<f32>()) else { continue };
             let path = path.trim();
             if !path.is_empty() && frac.is_finite() && entries.len() < MAX {
-                entries.push(Entry { key: path.to_lowercase(), page, frac: frac.clamp(0.0, 1.0), rot });
+                entries.push(Entry { key: path.to_lowercase(), page, frac: frac.clamp(0.0, 1.0), rot, photo_version });
             }
         }
         let listed = listed.unwrap_or(entries.len()).min(entries.len());
@@ -74,7 +81,11 @@ impl Positions {
             if i == self.listed {
                 out.push_str("-\n");
             }
-            let rot = if e.rot == 0 { String::new() } else { format!("@{}", e.rot as u32 * 90) };
+            let mut rot = if e.rot == 0 { String::new() } else { format!("@{}", e.rot as u32 * 90) };
+            if e.rot != 0 && let Some(tag) = &e.photo_version {
+                rot.push(':');
+                rot.push_str(tag);
+            }
             out.push_str(&format!("{}\t{:.4}{rot}\t{}\n", e.page, e.frac, e.key));
         }
         out
@@ -89,6 +100,20 @@ impl Positions {
     pub fn rot(&self, path: &Path) -> u8 {
         let k = key(path);
         self.entries.iter().find(|e| e.key == k).map_or(0, |e| e.rot)
+    }
+
+    pub fn photo_rot(&self, path: &Path, stamp: Option<FileStamp>) -> u8 {
+        let k = key(path);
+        let Some(entry) = self.entries.iter().find(|e| e.key == k) else { return 0 };
+        match &entry.photo_version {
+            Some(tag) if stamp.is_none_or(|s| s.version_tag() != *tag) => 0,
+            _ => entry.rot, // includes earlier versions of positions.txt
+        }
+    }
+
+    pub fn set_photo(&mut self, path: &Path, rot: u8, stamp: Option<FileStamp>) {
+        self.set(path, 0, 0., rot);
+        if rot & 3 != 0 { self.entries[0].photo_version = stamp.map(FileStamp::version_tag); }
     }
 
     fn take(&mut self, k: &str) -> Option<Entry> {
@@ -117,7 +142,7 @@ impl Positions {
 
     pub fn set(&mut self, path: &Path, page: u32, frac: f32, rot: u8) {
         let k = key(path);
-        self.put_first(Entry { key: k.clone(), page, frac: frac.clamp(0.0, 1.0), rot: rot & 3 });
+        self.put_first(Entry { key: k.clone(), page, frac: frac.clamp(0.0, 1.0), rot: rot & 3, photo_version: None });
         self.unlisted.remove(&k);
         self.changed.insert(k);
     }
@@ -130,55 +155,66 @@ impl Positions {
     pub fn unlist(&mut self, k: &str) {
         self.put_unlisted(k);
         self.unlisted.insert(k.to_string());
-        self.changed.remove(k);
     }
 
     pub fn clear_recent(&mut self) {
-        for (k, _) in self.recent() {
-            self.unlist(&k);
-        }
+        self.unlisted.extend(self.entries[..self.listed].iter().map(|e| e.key.clone()));
+        self.listed = 0;
     }
 
     pub fn load() -> Positions {
-        file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| Positions::parse(&t)).unwrap_or_default()
+        Self::read().unwrap_or_default()
+    }
+
+    fn read() -> Option<Positions> {
+        std::fs::read_to_string(file()?).ok().map(|t| Positions::parse(&t))
+    }
+
+    pub fn pending(&self) -> bool {
+        !self.changed.is_empty() || !self.unlisted.is_empty()
+    }
+
+    /// Another reader may have moved the place of a file or added it to Recents.
+    pub fn refresh(&mut self) {
+        if !self.pending() && let Some(latest) = Self::read() {
+            *self = latest;
+        }
     }
 
     /// What is on disk with this window's changes on top (another Skyleaf's newer places for other
     /// files stay; an old copy of them here never overwrites them).
-    pub fn merged_into(&self, mut disk: Positions) -> Positions {
-        for e in self.entries.iter().rev() {
+    pub fn merged_into(&self, disk: Positions) -> Positions {
+        // Keep the two sections in order. Clearing a list must not erase a
+        // position set just before it, or hide a different window's new file.
+        let mut result = Self::default();
+        let mut hidden = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
             if self.changed.contains(&e.key) {
-                disk.put_first(e.clone());
+                if i < self.listed { result.entries.push(e.clone()); } else { hidden.push(e.clone()); }
             }
         }
-        for k in &self.unlisted {
-            disk.put_unlisted(k);
+        for (i, e) in disk.entries.into_iter().enumerate() {
+            if self.changed.contains(&e.key) { continue; }
+            if i < disk.listed && !self.unlisted.contains(&e.key) {
+                result.entries.push(e);
+            } else {
+                hidden.push(e);
+            }
         }
-        disk
+        result.listed = result.entries.len().min(MAX);
+        result.entries.extend(hidden);
+        result.entries.truncate(MAX);
+        result
     }
 
-    /// Writes the file: read again, this window's changes put in, written to a temporary file that
-    /// then replaces it (never half written).
     pub fn save(&mut self) {
+        if !self.pending() { return; }
         let Some(f) = file() else { return };
-        if let Some(dir) = f.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Serialize the complete read/merge/replace across independent reader processes.
-        let Ok(lock) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(f.with_extension("lock")) else { return };
-        if lock.lock().is_err() { return }
-        let disk = match std::fs::read_to_string(&f) {
-            Ok(text) => Self::parse(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(_) => return,
-        };
-        let merged = self.merged_into(disk);
-        let tmp = f.with_extension(format!("txt.{}", std::process::id()));
-        if std::fs::write(&tmp, merged.text()).is_ok() && std::fs::rename(&tmp, &f).is_ok() {
+        if let Ok(merged) = crate::profile::update(&f, |old| {
+            let merged = self.merged_into(Self::parse(old));
+            (merged.text(), merged)
+        }) {
             *self = merged;
-        } else {
-            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -186,6 +222,23 @@ impl Positions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_window_cannot_apply_its_view_turn_again_to_a_saved_photo() {
+        let path = Path::new(r"C:\Photos\Old.jpg");
+        let old = crate::forms::stamp(&std::env::current_exe().unwrap()).unwrap();
+        let new = crate::forms::stamp(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").as_path()).unwrap();
+        let mut previous = Positions::default();
+        previous.set_photo(path, 1, Some(old));
+        let mut saved = Positions::default();
+        saved.set_photo(path, 0, Some(new));
+        let merged = Positions::parse(&previous.merged_into(saved).text());
+        assert_eq!(merged.photo_rot(path, Some(old)), 1);
+        assert_eq!(merged.photo_rot(path, Some(new)), 0);
+        assert_eq!(merged.photo_rot(path, None), 0);
+        let legacy = Positions::parse("0\t0.00@270\tC:\\Photos\\Old.jpg\n");
+        assert_eq!(legacy.photo_rot(path, Some(new)), 3);
+    }
 
     #[test]
     fn remembers_newest_first_and_ignores_case() {
@@ -213,6 +266,23 @@ mod tests {
         let q = Positions::parse("x\ty\tz\n2\t9\tC:\\f.pdf\n\n");
         assert_eq!(q.get(Path::new(r"C:\f.pdf")), Some((2, 1.0)));
         assert_eq!(q.entries.len(), 1);
+    }
+
+    #[test]
+    fn clearing_preserves_unsaved_places_and_other_windows_new_entries() {
+        let a = Path::new("a.pdf");
+        let mut mine = Positions::parse("1\t0\tb.pdf\n");
+        mine.set(a, 7, 0.25, 2);
+        mine.clear_recent();
+        let disk = Positions::parse("2\t0\tc.pdf\n3\t0\tb.pdf\n");
+        let merged = Positions::parse(&mine.merged_into(disk).text());
+        assert_eq!(merged.recent(), [("c.pdf".to_string(), 2)]);
+        assert_eq!(merged.get(a), Some((7, 0.25)));
+        assert_eq!(merged.rot(a), 2);
+        assert_eq!(merged.get(Path::new("b.pdf")), Some((3, 0.)));
+        mine.set(a, 9, 0., 0);
+        mine.unlist("a.pdf");
+        assert_eq!(mine.merged_into(merged).get(a), Some((9, 0.)));
     }
 
     #[test]

@@ -1,97 +1,39 @@
-//! Draws Skyleaf's app icon (Skyfold's family: a dark rounded tile with a blue line mark) into
-//! resources/skyleaf.ico and resources/icon-256.png.
+//! Draws Skyleaf's app icon into resources/skyleaf.ico and resources/icon-256.png from the Sky
+//! family's master, design/logos/skyleaf.svg (a bare glyph with Skyleaf's own green gradient,
+//! DESIGN.md section 13: the leaf with a vein that opens towards the stem).
 //!
 //!     cargo run --example make_icon
 //!
-//! Each size is drawn on its own, on that size's pixel grid: the page's outer edges sit on whole
-//! pixels and the line is a whole (or half) number of pixels wide, so small sizes stay crisp. Up to
-//! 24 px the cloud is a solid shape (a 1 px outline of it would be mush) and the line is lighter.
+//! Each size is drawn from the 64 x 64 master on its own pixel grid (16 to 256 px, as section 13
+//! lists); a strip of the small sizes, enlarged, is written beside it to check them by eye.
 
-const TOP: &str = "#1e293b";
-const BOTTOM: &str = "#0b1220";
-const LINE: &str = "#3b82f6";
-/// The line at 16–24 px: one pixel wide, so a step lighter to carry the same weight.
-const LINE_SMALL: &str = "#60a5fa";
-
-/// The cloud on the 20 × 20 grid of the app's icons (see src/icons.rs "mark"); its middle is at
-/// (CLOUD_X, CLOUD_Y).
-const CLOUD: &str = "M8.2 14h3.7a1.35 1.35 0 0 0 .15-2.69 1.95 1.95 0 0 0-3.7-.45 1.6 1.6 0 0 0-.15 3.14z";
-const CLOUD_X: f32 = 9.96;
-const CLOUD_Y: f32 = 11.85;
-
-/// The nearest whole number with the same parity as `like` (so the shape centres on whole pixels).
-fn same_parity(v: f32, like: u32) -> f32 {
-    let r = v.round() as i64;
-    if (r - like as i64) % 2 == 0 {
-        r as f32
-    } else if v >= r as f32 {
-        (r + 1) as f32
-    } else {
-        (r - 1) as f32
-    }
-}
-
-fn svg(size: u32) -> String {
-    let s = size as f32;
-    let small = size <= 24;
-    // line width: about 4.5 % of the tile, in half pixels, at least 1 px
-    let w = ((s * 0.045 * 2.0).round() / 2.0).max(1.0);
-    // the page's outer box, in whole pixels, centred
-    let h_out = same_parity(s * if small { 0.66 } else { 0.62 }, size);
-    let w_out = same_parity((h_out - w) * 11.0 / 15.0 + w, size);
-    let (x0, y0) = ((s - w_out) / 2.0 + w / 2.0, (s - h_out) / 2.0 + w / 2.0);
-    let (x1, y1) = (s - x0, s - y0);
-    let u = (x1 - x0) / 11.0; // one unit of the 20 × 20 grid
-    let fold = if small { (4.0 * u).round() } else { 4.0 * u };
-    let r = if small { 1.0 } else { 1.6 * u };
-    let fr = if small { 0.0 } else { 1.1 * u };
-    let line = if small { LINE_SMALL } else { LINE };
-    let page = format!(
-        "M{} {y0}H{}L{x1} {}V{}A{r} {r} 0 0 1 {} {y1}H{}A{r} {r} 0 0 1 {x0} {}V{}A{r} {r} 0 0 1 {} {y0}Z",
-        x0 + r,
-        x1 - fold,
-        y0 + fold,
-        y1 - r,
-        x1 - r,
-        x0 + r,
-        y1 - r,
-        y0 + r,
-        x0 + r
-    );
-    let corner = format!("M{} {y0}V{}A{fr} {fr} 0 0 0 {} {}H{x1}", x1 - fold, y0 + fold - fr, x1 - fold + fr, y0 + fold);
-    // the cloud, in the middle of the page below the turned corner
-    let k = if small { u * 1.18 } else { u };
-    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + fold + y1) / 2.0);
-    let cloud_paint = if small {
-        format!(r#"fill="{line}" stroke="{line}" stroke-width="{}""#, 0.6 / k)
-    } else {
-        format!(r#"fill="none" stroke="{line}" stroke-width="{}""#, w / k)
-    };
-    let hl = (s / 170.0).max(1.0); // the tile's inner edge: a hairline, lighter at the top
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}" viewBox="0 0 {s} {s}">
-<defs>
-<linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="{TOP}"/><stop offset="1" stop-color="{BOTTOM}"/></linearGradient>
-<linearGradient id="e" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.20"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.06"/><stop offset="1" stop-color="#fff" stop-opacity="0.03"/></linearGradient>
-</defs>
-<rect width="{s}" height="{s}" rx="{rt}" fill="url(#g)"/>
-<rect x="{hh}" y="{hh}" width="{hs}" height="{hs}" rx="{hr}" fill="none" stroke="url(#e)" stroke-width="{hl}"/>
-<g fill="none" stroke="{line}" stroke-width="{w}" stroke-linecap="round" stroke-linejoin="round"><path d="{page}"/><path d="{corner}"/></g>
-<path transform="translate({tx} {ty}) scale({k})" d="{CLOUD}" {cloud_paint} stroke-linecap="round" stroke-linejoin="round"/>
-</svg>"##,
-        rt = s * 0.23,
-        hh = hl / 2.0,
-        hs = s - hl,
-        hr = s * 0.23 - hl / 2.0,
-        tx = cx - CLOUD_X * k,
-        ty = cy - CLOUD_Y * k,
-    )
-}
-
-fn render(size: u32) -> resvg::tiny_skia::Pixmap {
-    let tree = resvg::usvg::Tree::from_str(&svg(size), &resvg::usvg::Options::default()).expect("svg");
+fn render(svg: &str, size: u32) -> resvg::tiny_skia::Pixmap {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("svg");
+    // Thin veins must not land on a single pixel or disappear at 16/20 px.
+    // Integrate colour and coverage together so the transparent cut has no
+    // dark or pale fringe against either light or dark Windows backgrounds.
+    const GRID: u32 = 4;
+    let hi = size * GRID;
+    let mut samples = resvg::tiny_skia::Pixmap::new(hi, hi).unwrap();
+    let k = hi as f32 / tree.size().width();
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(k, k), &mut samples.as_mut());
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
-    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    for y in 0..size {
+        for x in 0..size {
+            let mut sum = [0u32; 4];
+            for row in y * GRID..(y + 1) * GRID {
+                let start = ((row * hi + x * GRID) * 4) as usize;
+                for pixel in samples.data()[start..start + GRID as usize * 4].as_chunks::<4>().0 {
+                    for (channel, v) in sum.iter_mut().zip(pixel) {
+                        *channel += u32::from(*v);
+                    }
+                }
+            }
+            let count = GRID * GRID;
+            let offset = ((y * size + x) * 4) as usize;
+            pixmap.data_mut()[offset..offset + 4].copy_from_slice(&sum.map(|v| ((v + count / 2) / count) as u8));
+        }
+    }
     pixmap
 }
 
@@ -107,8 +49,14 @@ fn strip(maps: &[&resvg::tiny_skia::Pixmap], zoom: u32) -> Vec<u8> {
         for y in 0..m.height() * zoom {
             for x in 0..m.width() * zoom {
                 let p = m.pixel(x / zoom, y / zoom).unwrap();
-                if p.alpha() == 255 {
-                    out.pixels_mut()[((gap + y) * width + left + x) as usize] = p;
+                if p.alpha() > 0 {
+                    // (over the grey, as it would be drawn)
+                    let a = p.alpha() as u32;
+                    let bg = [128u32, 132, 140];
+                    let c = p.demultiply();
+                    let mix = |v: u8, b: u32| ((v as u32 * a + b * (255 - a)) / 255) as u8;
+                    out.pixels_mut()[((gap + y) * width + left + x) as usize] =
+                        resvg::tiny_skia::ColorU8::from_rgba(mix(c.red(), bg[0]), mix(c.green(), bg[1]), mix(c.blue(), bg[2]), 255).premultiply();
                 }
             }
         }
@@ -118,8 +66,10 @@ fn strip(maps: &[&resvg::tiny_skia::Pixmap], zoom: u32) -> Vec<u8> {
 }
 
 fn main() {
-    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 96, 256];
-    let maps: Vec<resvg::tiny_skia::Pixmap> = sizes.iter().map(|&s| render(s)).collect();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let svg = std::fs::read_to_string(root.join("design/logos/skyleaf.svg")).expect("design/logos/skyleaf.svg");
+    let sizes = [16u32, 20, 24, 32, 40, 48, 64, 128, 256];
+    let maps: Vec<resvg::tiny_skia::Pixmap> = sizes.iter().map(|&s| render(&svg, s)).collect();
     let pngs: Vec<Vec<u8>> = maps.iter().map(|m| m.encode_png().unwrap()).collect();
     // ICO: header, one directory entry per size, then the PNG images
     let mut ico = vec![0u8, 0, 1, 0];
@@ -137,7 +87,7 @@ fn main() {
     for png in &pngs {
         ico.extend(png);
     }
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let dir = root.join("resources");
     std::fs::write(dir.join("skyleaf.ico"), ico).unwrap();
     std::fs::write(dir.join("icon-256.png"), &pngs[sizes.len() - 1]).unwrap();
     // for a look at the small sizes: the temp folder, or the folder named in SKYLEAF_ICON_PREVIEW

@@ -15,7 +15,8 @@ pub(super) enum UpdateState {
     UpToDate,
     /// Found; `auto` when the daily check found it (it may then be skipped).
     Available { rel: Release, auto: bool, can_install: bool },
-    Downloading { rel: Release, done: u64, total: u64 },
+    /// `installing`: downloaded and checked, the files being swapped (no Cancel then).
+    Downloading { rel: Release, done: u64, total: u64, installing: bool },
     Failed { text: String },
     /// Installed: Skyleaf is closing to start the new version.
     Restarting,
@@ -23,11 +24,34 @@ pub(super) enum UpdateState {
     Installed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice { Skip, Close, Install, Page }
+
 pub(super) struct UpdateCard {
+    key: Option<Choice>,
+    scroll: gpui::ScrollHandle,
     pub(super) state: UpdateState,
     /// Bumped when the card closes or starts anew: answers for an older one are dropped.
     seq: u64,
     cancel: Arc<AtomicBool>,
+}
+
+impl UpdateCard {
+    fn new(state: UpdateState, seq: u64) -> Self {
+        Self { state, seq, cancel: Arc::new(AtomicBool::new(false)), key: None, scroll: gpui::ScrollHandle::new() }
+    }
+
+    fn actions(&self) -> &'static [Choice] {
+        use Choice::{Close, Install, Page, Skip};
+        match &self.state {
+            UpdateState::Checking | UpdateState::UpToDate | UpdateState::Installed
+                | UpdateState::Downloading { installing: false, .. } => &[Close],
+            UpdateState::Available { auto: true, .. } => &[Skip, Close, Install],
+            UpdateState::Available { auto: false, .. } => &[Close, Install],
+            UpdateState::Failed { .. } => &[Page, Close],
+            UpdateState::Downloading { installing: true, .. } | UpdateState::Restarting => &[],
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -69,14 +93,14 @@ impl Reader {
         let seq = self.update_seq;
         if self.update_installed {
             if !auto {
-                self.update = Some(UpdateCard { state: UpdateState::Installed, seq, cancel: Arc::new(AtomicBool::new(false)) });
+                self.update = Some(UpdateCard::new(UpdateState::Installed, seq));
                 self.focus_update = true;
                 cx.notify();
             }
             return;
         }
         if !auto {
-            self.update = Some(UpdateCard { state: UpdateState::Checking, seq, cancel: Arc::new(AtomicBool::new(false)) });
+            self.update = Some(UpdateCard::new(UpdateState::Checking, seq));
             self.focus_update = true;
             cx.notify();
         }
@@ -94,7 +118,9 @@ impl Reader {
     }
 
     fn got_latest(&mut self, answer: Result<Release, String>, auto: bool, seq: u64, can_install: bool, cx: &mut Context<Self>) {
-        if seq != self.update_seq {
+        if seq != self.update_seq || (auto && (!self.settings.updates || self.ask_save.is_some()
+            || self.print.is_some() || self.printing || self.asking || self.t.password.is_some()
+            || self.recycle_prompt.is_some())) {
             return; // (the card was closed, or another check started)
         }
         if answer.is_ok() || !auto {
@@ -102,7 +128,7 @@ impl Reader {
             self.settings.zoom = self.zoom_setting();
             self.settings.save();
         }
-        let card = |state| Some(UpdateCard { state, seq, cancel: Arc::new(AtomicBool::new(false)) });
+        let card = |state| Some(UpdateCard::new(state, seq));
         self.update = match answer {
             Ok(rel) if update::is_newer(&rel.version, update::current()) => {
                 if auto && rel.version == self.settings.update_skip {
@@ -119,12 +145,20 @@ impl Reader {
         cx.notify();
     }
 
-    /// Whether Esc may close the card (not while Skyleaf is restarting).
+    /// Closing is disabled after the installer has permission to replace files.
     pub(super) fn update_closable(&self) -> bool {
-        self.update.as_ref().is_some_and(|u| !matches!(u.state, UpdateState::Restarting))
+        !self.installing_update
+            && self.update.as_ref().is_some_and(|u| !matches!(u.state, UpdateState::Restarting | UpdateState::Downloading { installing: true, .. }))
+    }
+
+    /// The update's files are being swapped right now (the window waits for that).
+    pub(super) fn update_installing(&self) -> bool {
+        self.installing_update
     }
 
     pub(super) fn close_update(&mut self, cx: &mut Context<Self>) {
+        if !self.update_closable() { return; }
+        self.focus_update = false;
         if let Some(u) = &self.update {
             u.cancel.store(true, Ordering::Relaxed);
         }
@@ -143,28 +177,24 @@ impl Reader {
         self.close_update(cx);
     }
 
-    pub(super) fn toggle_daily_updates(&mut self, cx: &mut Context<Self>) {
-        self.settings.updates = !self.settings.updates;
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
-        let text = if self.settings.updates { "Daily update check: on" } else { "Daily update check: off" };
-        self.show_toast(text.into(), cx);
-    }
-
     /// Downloads, checks and installs the version on the card, then restarts Skyleaf.
     fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(UpdateCard { state: UpdateState::Available { rel, .. }, seq, cancel }) = &self.update else { return };
+        let Some(UpdateCard { state: UpdateState::Available { rel, can_install, .. }, seq, cancel, .. }) = &self.update else { return };
         let (rel, seq, cancel) = (rel.clone(), *seq, cancel.clone());
-        let Some(dir) = update::app_dir() else {
+        let Some(dir) = can_install.then(update::app_dir).flatten() else {
             // (a folder Skyleaf may not write to: the release page instead)
             cx.open_url(&rel.page);
             self.close_update(cx);
             return;
         };
-        self.update.as_mut().unwrap().state = UpdateState::Downloading { rel: rel.clone(), done: 0, total: 0 };
+        let Some(card) = &mut self.update else { return };
+        card.key = None;
+        card.state = UpdateState::Downloading { rel: rel.clone(), done: 0, total: 0, installing: false };
         cx.notify();
         enum Step {
             Progress(u64, u64),
+            /// Downloaded and checked: the files are swapped now.
+            Installing(flume::Sender<()>),
             Done(Result<(), String>),
         }
         let (tx, rx) = flume::unbounded();
@@ -182,6 +212,13 @@ impl Reader {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(String::new());
                 }
+                // The swap cannot begin until the live window has actually
+                // disabled Cancel and close. A queued notification alone can
+                // lose a race with the user closing either the card or window.
+                let (ready, ack) = flume::bounded(1);
+                if tx.send(Step::Installing(ready)).is_err() || ack.recv().is_err() {
+                    return Err(String::new());
+                }
                 update::install(new, &dir)
             });
             let _ = tx.send(Step::Done(result));
@@ -191,7 +228,8 @@ impl Reader {
                 let go_on = this
                     .update(cx, |r, cx| {
                         let Some(u) = r.update.as_mut().filter(|u| u.seq == seq) else {
-                            return matches!(step, Step::Progress(..)); // (closed: the thread stops itself)
+                            // A closed card drops the acknowledgement sender.
+                            return false;
                         };
                         match step {
                             Step::Progress(d, t) => {
@@ -201,16 +239,38 @@ impl Reader {
                                 cx.notify();
                                 true
                             }
+                            Step::Installing(ready) => {
+                                u.key = None;
+                                let UpdateState::Downloading { installing, .. } = &mut u.state else { return false };
+                                *installing = true;
+                                r.installing_update = true;
+                                if ready.send(()).is_err() {
+                                    r.installing_update = false;
+                                    u.state = UpdateState::Failed { text: "The installer stopped. Please try again.".into() };
+                                }
+                                cx.notify();
+                                r.installing_update
+                            }
                             Step::Done(Ok(())) => {
-                                u.state = UpdateState::Restarting;
+                                u.key = None;
+                                r.installing_update = false;
                                 r.update_installed = true;
+                                if r.printing || r.ask_save.is_some() {
+                                    u.state = UpdateState::Installed;
+                                    cx.notify();
+                                    return false;
+                                }
+                                u.state = UpdateState::Restarting;
                                 r.restart_after_close = true;
+                                r.restart_paths = r.open_paths();
                                 r.close_window_pending = true;
                                 cx.notify();
                                 false
                             }
                             Step::Done(Err(text)) => {
-                                u.state = if text.is_empty() { return false } else { UpdateState::Failed { text } };
+                                u.key = None;
+                                r.installing_update = false;
+                                u.state = UpdateState::Failed { text };
                                 cx.notify();
                                 false
                             }
@@ -228,54 +288,97 @@ impl Reader {
     /// The files open now, in tab order (the new Skyleaf opens them again).
     pub(super) fn open_paths(&self) -> Vec<PathBuf> {
         let path = |t: &TabState| t.opening.clone().or_else(|| t.doc.as_ref().map(|d| d.path.clone()))
-            .or_else(|| t.photo.as_ref().map(|p| p.path.clone()));
+            .or_else(|| t.photo.as_ref().map(|p| p.path.clone()))
+            .or_else(|| t.password.as_ref().map(|p| p.path.clone()));
         (0..self.tabs.len()).filter_map(|i| if i == self.cur { path(&self.t) } else { path(&self.tabs[i]) }).collect()
     }
 
-    /// The window was closed after an update was installed: the new version starts.
-    pub(super) fn restart_if_updated(&mut self) {
-        if std::mem::take(&mut self.restart_after_close) {
-            update::restart(&self.open_paths());
+    /// Spawn before allowing the current window to close. Windows can refuse
+    /// the launch, for example when the combined paths exceed its command line.
+    pub(super) fn restart_if_updated(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::take(&mut self.restart_after_close) { return true; }
+        let mut paths = std::mem::take(&mut self.restart_paths);
+        if paths.is_empty() {
+            paths = self.open_paths();
         }
+        // Keep forwarded files in the queue until Windows accepts the restart.
+        paths.extend(self.pending_opens.iter().cloned());
+        if update::restart(&paths) { return true; }
+        self.update = None;
+        self.focus_update = false;
+        self.focus_doc = true;
+        self.show_error("The update is installed, but Skyleaf couldn't restart. Close and reopen it to use the new version.".into(), cx);
+        false
     }
 
     /// Closing was cancelled (a form's changes kept): the update waits for the next start.
     pub(super) fn restart_cancelled(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.restart_after_close) {
+            self.restart_paths.clear();
             self.update = None;
+            self.focus_update = false;
+            self.focus_doc = self.ask_save.is_none();
             self.show_toast("The update is installed: the new version starts next time".into(), cx);
         }
     }
 
-    fn card_button(&self, id: &'static str, label: String, t: &Theme, cx: &mut Context<Self>, on: impl Fn(&mut Reader, &mut Context<Reader>) + 'static) -> Stateful<Div> {
-        let (btn, hover, pressed) = (t.btn, t.btn_hover, t.btn_pressed);
-        div()
+    fn choose_update(&mut self, action: Choice, cx: &mut Context<Self>) {
+        if self.update.as_ref().is_none_or(|u| !u.actions().contains(&action)) { return; }
+        match action {
+            Choice::Close => self.close_update(cx),
+            Choice::Skip => self.skip_update(cx),
+            Choice::Install => self.install_update(cx),
+            Choice::Page => {
+                cx.open_url(update::PAGE);
+                self.close_update(cx);
+            }
+        }
+    }
+
+    fn update_key(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = &mut self.update else { return };
+        // A card may arrive while the reader is typing. Installation and
+        // navigation to a website always need an explicit choice.
+        let enter = matches!(u.state, UpdateState::Installed | UpdateState::UpToDate | UpdateState::Failed { .. })
+            .then_some(Choice::Close);
+        match card::button_key(ev, u.actions(), u.key, enter) {
+            Some(card::ButtonKey::Focus(key)) => {
+                u.key = Some(key);
+                u.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            Some(card::ButtonKey::Press(action)) => self.choose_update(action, cx),
+            None => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn update_button(&self, d: Stateful<Div>, action: Choice, t: &Theme) -> Stateful<Div> {
+        super::key_ring(d, self.update.as_ref().and_then(|u| u.key) == Some(action),
+                        crate::theme::tokens::radius::CONTROL, t)
+    }
+
+    fn card_button(&self, id: &'static str, label: &'static str, t: &Theme, cx: &mut Context<Self>, action: Choice) -> Stateful<Div> {
+        let d = div()
             .id(id)
             .h(px(32.0))
             .min_w(px(88.0))
             .px(px(16.0))
-            .when(self.clean && self.win.0 < 338.0, |b| b.min_w_0().h_auto().min_h(px(32.0)).px(px(4.0)).text_center())
+            .when(self.win.0 < 400.0, |b| b.min_w_0().h_auto().min_h(px(32.0)).px(px(4.0)).text_center())
             .flex()
             .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
-            .border_1()
-            .border_color(with_alpha(lighter(btn, -0.12), 0.9))
-            .text_color(t.btn_text)
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
-            .hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(hover, 0.05), 0.), linear_color_stop(hover, 1.))))
-            .active(move |s| s.bg(pressed))
+            .justify_center();
+        let button = super::primary_look(d, t)
             .child(label)
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on(this, cx)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_update(action, cx)));
+        self.update_button(button, action, t)
     }
 
-    fn text_button(&self, id: &'static str, label: &'static str, t: &Theme, cx: &mut Context<Self>, on: impl Fn(&mut Reader, &mut Context<Reader>) + 'static) -> Stateful<Div> {
-        let narrow = self.clean && self.win.0 < 338.0;
-        self.ghost(id, t, 72.0, 32.0, true, false, String::new(), |c| div().px(px(if narrow { 4.0 } else { 12.0 })).text_size(px(13.0)).text_color(c).child(label).into_any_element(), cx, move |this, _, cx| on(this, cx))
-            .when(narrow, |b| b.min_w_0().h_auto().min_h(px(32.0)).text_center())
+    fn text_button(&self, id: &'static str, label: &'static str, t: &Theme, cx: &mut Context<Self>, action: Choice) -> Stateful<Div> {
+        let narrow = self.win.0 < 400.0;
+        let button = self.ghost(id, t, 72.0, 32.0, true, false, String::new(), |c| div().px(px(if narrow { 4.0 } else { 12.0 })).text_size(px(13.0)).text_color(c).child(label).into_any_element(), cx, move |this, _, cx| this.choose_update(action, cx))
+            .when(narrow, |b| b.min_w_0().h_auto().min_h(px(32.0)).text_center());
+        self.update_button(button, action, t)
     }
 
     /// The update card, over the document.
@@ -294,22 +397,23 @@ impl Reader {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon("mark", 20.0, t.accent_fg))
-                .child(div().when(self.clean && self.win.0 < 338.0, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text))
+                .child(super::logo(20.0))
+                .child(div().when(self.win.0 < 400.0, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text))
         };
         let line = |text: String| div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(text);
-        let narrow = self.clean && self.win.0 < 338.0;
+        let narrow = self.win.0 < 400.0;
         let row = || div().mt(px(12.0)).flex().gap(px(8.0)).when(narrow, |r| r.flex_col()).when(!narrow, |r| r.items_center());
         let mut card = div()
             .id("update-card")
             .occlude()
             .track_focus(&self.update_focus)
+            .on_key_down(cx.listener(Self::update_key))
             .w(px((self.win.0 - 32.0).min(440.0)))
             .p(px(24.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .rounded(px(8.0))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -320,26 +424,23 @@ impl Reader {
                 card = card
                     .child(title("Checking for updates…".into()))
                     .child(line("Asking GitHub for the latest version.".into()))
-                    .child(row().justify_end().child(self.text_button("upd-cancel", "Cancel", t, cx, |r, cx| r.close_update(cx))));
+                    .child(row().justify_end().child(self.text_button("upd-cancel", "Cancel", t, cx, Choice::Close)));
             }
             UpdateState::UpToDate => {
                 card = card
                     .child(title("Skyleaf is up to date".into()))
                     .child(line(format!("You have the latest version, {current}.")))
-                    .child(row().justify_end().child(self.card_button("upd-ok", "OK".into(), t, cx, |r, cx| r.close_update(cx))));
+                    .child(row().justify_end().child(self.card_button("upd-ok", "OK", t, cx, Choice::Close)));
             }
             UpdateState::Failed { text } => {
                 card = card
                     .child(title("Couldn't update".into()))
-                    .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.err).child(text.clone()))
+                    .child(super::error_line(t, text.clone(), 13.0))
                     .child(
                         row()
                             .justify_between()
-                            .child(self.text_button("upd-page", "Open download page", t, cx, |r, cx| {
-                                cx.open_url(update::PAGE);
-                                r.close_update(cx);
-                            }))
-                            .child(self.card_button("upd-ok", "OK".into(), t, cx, |r, cx| r.close_update(cx))),
+                            .child(self.text_button("upd-page", "Open download page", t, cx, Choice::Page))
+                            .child(self.card_button("upd-ok", "OK", t, cx, Choice::Close)),
                     );
             }
             UpdateState::Available { rel, auto, can_install } => {
@@ -360,7 +461,7 @@ impl Reader {
                                 .max_h(px(200.0))
                                 .overflow_y_scroll()
                                 .p(px(12.0))
-                                .rounded(px(6.0))
+                                .rounded(px(crate::theme::tokens::radius::CONTROL))
                                 .bg(t.hover)
                                 .text_size(px(12.0))
                                 .line_height(px(18.0))
@@ -372,7 +473,7 @@ impl Reader {
                         row()
                             .justify_between()
                             .child(if *auto {
-                                self.text_button("upd-skip", "Skip this version", t, cx, |r, cx| r.skip_update(cx)).into_any_element()
+                                self.text_button("upd-skip", "Skip this version", t, cx, Choice::Skip).into_any_element()
                             } else {
                                 div().into_any_element()
                             })
@@ -381,38 +482,46 @@ impl Reader {
                                     .flex()
                                     .gap(px(8.0))
                                     .when(narrow, |r| r.flex_col())
-                                    .child(self.text_button("upd-later", "Later", t, cx, |r, cx| r.close_update(cx)))
+                                    .child(self.text_button("upd-later", "Later", t, cx, Choice::Close))
                                     .child(self.card_button(
                                         "upd-install",
-                                        if can_install { "Install and restart".into() } else { "Open download page".into() },
+                                        if can_install { "Install and restart" } else { "Open download page" },
                                         t,
                                         cx,
-                                        |r, cx| r.install_update(cx),
+                                        Choice::Install,
                                     )),
                             ),
                     );
             }
-            UpdateState::Downloading { rel, done, total } => {
-                let f = if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                let what = if *total > 0 { format!("{} of {} MB", mb(*done), mb(*total)) } else { format!("{} MB", mb(*done)) };
+            UpdateState::Downloading { rel, done, total, installing } => {
+                let f = if *installing { 1.0 } else if *total > 0 { (*done as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let what = if *installing {
+                    "Replacing Skyleaf's files. It restarts by itself.".to_string()
+                } else if *total > 0 {
+                    format!("{} of {} MB", mb(*done), mb(*total))
+                } else {
+                    format!("{} MB", mb(*done))
+                };
+                let installing = *installing;
                 card = card
-                    .child(title(format!("Downloading Skyleaf {}…", rel.version)))
+                    .child(title(format!("{} Skyleaf {}…", if installing { "Installing" } else { "Downloading" }, rel.version)))
                     .child(line(what))
                     .child(
                         div()
+                            // (Sky's progress: a 4 px track with a `lit` chunk)
                             .mt(px(4.0))
-                            .h(px(6.0))
-                            .rounded(px(3.0))
+                            .h(px(crate::theme::tokens::size::PROGRESS_HEIGHT))
+                            .rounded(px(crate::theme::tokens::radius::PROGRESS))
                             .bg(t.hover)
-                            .child(div().h_full().rounded(px(3.0)).bg(t.accent_fg).w(gpui::relative(f))),
+                            .child(div().h_full().rounded(px(crate::theme::tokens::radius::PROGRESS)).bg(t.lit).w(gpui::relative(f))),
                     )
-                    .child(row().justify_end().child(self.text_button("upd-cancel", "Cancel", t, cx, |r, cx| r.close_update(cx))));
+                    .when(!installing, |c| c.child(row().justify_end().child(self.text_button("upd-cancel", "Cancel", t, cx, Choice::Close))));
             }
             UpdateState::Installed => {
                 card = card
                     .child(title("The update is installed".into()))
                     .child(line("Close Skyleaf and open it again to use the new version.".into()))
-                    .child(row().justify_end().child(self.card_button("upd-ok", "OK".into(), t, cx, |r, cx| r.close_update(cx))));
+                    .child(row().justify_end().child(self.card_button("upd-ok", "OK", t, cx, Choice::Close)));
             }
             UpdateState::Restarting => {
                 card = card.child(title("Starting the new version…".into())).child(line("Skyleaf closes and opens again in a moment.".into()));
@@ -431,7 +540,7 @@ impl Reader {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.fit_clean_card("update-scroll", self.win.0, card))
+                .child(self.scroll_card("update-scroll", self.win.0, 440.0, Some(&u.scroll), card))
                 .into_any_element(),
         )
     }

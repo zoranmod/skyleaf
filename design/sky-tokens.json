@@ -1,0 +1,749 @@
+{
+  "$comment": "Sky family design tokens, draft 0.5 (2026-12-11; 0.5 adds Skyshot 2.4.0's lit / fill / danger colours and hover tile). Source of truth for colours, type, sizes and radii shared by Skyfold, Skyleaf, Skyshot, Skyhome and DisplaySwitch. Values come from Skyfold 1.3.1 (skyfold/ui/theme.py, skyfold/oled.py, skyfold/ui/backdrop.py). Sizes are logical px at 100 % scaling. Colours are #rrggbb or #rrggbbaa (alpha last, 00-ff). Rules in words: DESIGN.md.",
+  "version": "0.5.2",
+  "themes": {
+    "$comment": "Every theme has exactly the same keys. 'system' is not a theme: it picks light or dark from the OS. Keys: bg = window; surface = fields, buttons, menus; surface2 = pressed/disabled/alternate rows; hover = hover layer; group = setting cards; tile = small icon tiles; border = hairlines; border_strong = bottom edge of fields/buttons, scroll thumbs, unchecked toggles; text/muted/muted2/disabled = text levels; accent = selection, progress, focus underline; accent_fg = accent as text or thin icon; accent_text = text on a filled accent; btn* = the primary button's fill; stop* = the destructive/stop button; *_bg/*_border/*_text = info banners; ok/warn/err/offline = status text and icons; track = empty bar track and disabled primary button.",
+    "light": {
+      "bg": "#f3f4f7",
+      "surface": "#ffffff",
+      "surface2": "#f8f9fb",
+      "hover": "#eaedf1",
+      "group": "#ffffff",
+      "tile": "#eef0f4",
+      "border": "#e2e5ea",
+      "border_strong": "#8a93a0",
+      "text": "#1a1c21",
+      "muted": "#566070",
+      "muted2": "#5f6773",
+      "disabled": "#959daa",
+      "accent": "#0f5cc8",
+      "accent_hover": "#1667d9",
+      "accent_pressed": "#0b4fae",
+      "accent_fg": "#0f5cc8",
+      "accent_text": "#ffffff",
+      "accent_soft": "#e6effc",
+      "accent_soft_border": "#c9dbf7",
+      "btn": "#0f5cc8",
+      "btn_hover": "#1667d9",
+      "btn_pressed": "#0b4fae",
+      "focus_ring": "#0f5cc8",
+      "stop": "#c42b1c",
+      "stop_hover": "#d23a2a",
+      "stop_pressed": "#a72417",
+      "stop_text": "#ffffff",
+      "warn_bg": "#fff4dc",
+      "warn_border": "#f3dfb0",
+      "warn_text": "#7a5000",
+      "err_bg": "#fdeeee",
+      "err_border": "#f3c9cc",
+      "err_text": "#b0283a",
+      "ok_bg": "#e9f6ee",
+      "ok_text": "#1f7341",
+      "ok": "#1f7341",
+      "warn": "#7a5000",
+      "err": "#b0283a",
+      "offline": "#566070",
+      "track": "#e4e7ec",
+      "lit": "#4a90ff",
+      "lit_edge": "#4a90ff",
+      "lit_ink": "#0d5be0",
+      "fill": "#2466c9",
+      "fill_text": "#ffffff",
+      "danger": "#ff453a",
+      "danger_edge": "#ff453a",
+      "danger_ink": "#b3261e",
+      "danger_fill": "#c4302b"
+    },
+    "dark": {
+      "bg": "#1e2127",
+      "surface": "#2a2e35",
+      "surface2": "#262a30",
+      "hover": "#31363e",
+      "group": "#272b31",
+      "tile": "#30353c",
+      "border": "#33383f",
+      "border_strong": "#7a8492",
+      "text": "#f3f5f8",
+      "muted": "#b3bbc6",
+      "muted2": "#959ca6",
+      "disabled": "#6e7682",
+      "accent": "#7db0ff",
+      "accent_hover": "#97c0ff",
+      "accent_pressed": "#679ff0",
+      "accent_fg": "#97c0ff",
+      "accent_text": "#06142b",
+      "accent_soft": "#283a55",
+      "accent_soft_border": "#35507a",
+      "btn": "#4a90ff",
+      "btn_hover": "#5c9bff",
+      "btn_pressed": "#3f82ea",
+      "focus_ring": "#97c0ff",
+      "stop": "#f25f55",
+      "stop_hover": "#f5736a",
+      "stop_pressed": "#e2534a",
+      "stop_text": "#250605",
+      "warn_bg": "#3a3122",
+      "warn_border": "#4d3f26",
+      "warn_text": "#f3c969",
+      "err_bg": "#432a2f",
+      "err_border": "#5a343b",
+      "err_text": "#ff9ba4",
+      "ok_bg": "#213429",
+      "ok_text": "#7fd9a4",
+      "ok": "#7fd9a4",
+      "warn": "#f3c969",
+      "err": "#ff9ba4",
+      "offline": "#b3bbc6",
+      "track": "#3a3f47",
+      "lit": "#4a90ff",
+      "lit_edge": "#97c0ff",
+      "lit_ink": "#ffffff",
+      "fill": "#2466c9",
+      "fill_text": "#ffffff",
+      "danger": "#ff453a",
+      "danger_edge": "#ff8a80",
+      "danger_ink": "#ffffff",
+      "danger_fill": "#c4302b"
+    },
+    "oled": {
+      "bg": "#000000",
+      "surface": "#1c1c1e",
+      "surface2": "#2c2c2e",
+      "hover": "#3a3a3c",
+      "group": "#1c1c1e",
+      "tile": "#2c2c2e",
+      "border": "#38383a",
+      "border_strong": "#828288",
+      "text": "#ffffff",
+      "muted": "#c0c0c6",
+      "muted2": "#a6a6ac",
+      "disabled": "#a6a6ac",
+      "accent": "#0a84ff",
+      "accent_hover": "#409cff",
+      "accent_pressed": "#087efa",
+      "accent_fg": "#80c3ff",
+      "accent_text": "#000000",
+      "accent_soft": "#102c49",
+      "accent_soft_border": "#244765",
+      "btn": "#0a84ff",
+      "btn_hover": "#409cff",
+      "btn_pressed": "#087efa",
+      "focus_ring": "#64b5ff",
+      "stop": "#ff453a",
+      "stop_hover": "#ff6961",
+      "stop_pressed": "#e63b31",
+      "stop_text": "#000000",
+      "warn_bg": "#35230c",
+      "warn_border": "#584121",
+      "warn_text": "#ffb340",
+      "err_bg": "#361b20",
+      "err_border": "#65333c",
+      "err_text": "#ff9190",
+      "ok_bg": "#112d1a",
+      "ok_text": "#54db77",
+      "ok": "#30d158",
+      "warn": "#ff9f0a",
+      "err": "#ff807b",
+      "offline": "#c0c0c6",
+      "track": "#3a3a3c",
+      "lit": "#4a90ff",
+      "lit_edge": "#97c0ff",
+      "lit_ink": "#ffffff",
+      "fill": "#2466c9",
+      "fill_text": "#ffffff",
+      "danger": "#ff453a",
+      "danger_edge": "#ff8a80",
+      "danger_ink": "#ffffff",
+      "danger_fill": "#c4302b"
+    },
+    "stealth": {
+      "bg": "#0c0c0d",
+      "surface": "#232327",
+      "surface2": "#1a1a1d",
+      "hover": "#2c2c31",
+      "group": "#202024",
+      "tile": "#29292e",
+      "border": "#36363c",
+      "border_strong": "#7a7c82",
+      "text": "#f0f0f2",
+      "muted": "#b4b6bb",
+      "muted2": "#a0a2a8",
+      "disabled": "#77797f",
+      "accent": "#d9dadd",
+      "accent_hover": "#e8e9eb",
+      "accent_pressed": "#c4c5c9",
+      "accent_fg": "#e2e3e6",
+      "accent_text": "#111214",
+      "accent_soft": "#2c2d31",
+      "accent_soft_border": "#3a3b40",
+      "btn": "#d9dadd",
+      "btn_hover": "#e8e9eb",
+      "btn_pressed": "#c4c5c9",
+      "focus_ring": "#c4c5c9",
+      "stop": "#d9dadd",
+      "stop_hover": "#e8e9eb",
+      "stop_pressed": "#c4c5c9",
+      "stop_text": "#111214",
+      "warn_bg": "#201e1a",
+      "warn_border": "#3a3529",
+      "warn_text": "#e6d3a8",
+      "err_bg": "#2a1c1d",
+      "err_border": "#3e2a2b",
+      "err_text": "#ef8a8a",
+      "ok_bg": "#1c1c1f",
+      "ok_text": "#d9dadd",
+      "ok": "#d9dadd",
+      "warn": "#e6d3a8",
+      "err": "#ef8a8a",
+      "offline": "#a0a2a8",
+      "track": "#2f3034",
+      "lit": "#d9dadd",
+      "lit_edge": "#e8e9eb",
+      "lit_ink": "#f0f0f2",
+      "fill": "#d9dadd",
+      "fill_text": "#111214",
+      "danger": "#ff453a",
+      "danger_edge": "#ff8a80",
+      "danger_ink": "#ffffff",
+      "danger_fill": "#c4302b"
+    },
+    "oled_stealth": {
+      "$comment": "stealth on true black: only these keys differ from stealth (a loader may also merge stealth + these).",
+      "bg": "#000000",
+      "surface": "#1d1d20",
+      "surface2": "#151517",
+      "hover": "#28282c",
+      "group": "#1a1a1d",
+      "tile": "#242428",
+      "border": "#303035",
+      "border_strong": "#7a7c82",
+      "text": "#f0f0f2",
+      "muted": "#b4b6bb",
+      "muted2": "#a0a2a8",
+      "disabled": "#77797f",
+      "accent": "#d9dadd",
+      "accent_hover": "#e8e9eb",
+      "accent_pressed": "#c4c5c9",
+      "accent_fg": "#e2e3e6",
+      "accent_text": "#111214",
+      "accent_soft": "#2c2d31",
+      "accent_soft_border": "#3a3b40",
+      "btn": "#d9dadd",
+      "btn_hover": "#e8e9eb",
+      "btn_pressed": "#c4c5c9",
+      "focus_ring": "#c4c5c9",
+      "stop": "#d9dadd",
+      "stop_hover": "#e8e9eb",
+      "stop_pressed": "#c4c5c9",
+      "stop_text": "#111214",
+      "warn_bg": "#201e1a",
+      "warn_border": "#3a3529",
+      "warn_text": "#e6d3a8",
+      "err_bg": "#2a1c1d",
+      "err_border": "#3e2a2b",
+      "err_text": "#ef8a8a",
+      "ok_bg": "#1c1c1f",
+      "ok_text": "#d9dadd",
+      "ok": "#d9dadd",
+      "warn": "#e6d3a8",
+      "err": "#ef8a8a",
+      "offline": "#a0a2a8",
+      "track": "#2f3034",
+      "lit": "#d9dadd",
+      "lit_edge": "#e8e9eb",
+      "lit_ink": "#f0f0f2",
+      "fill": "#d9dadd",
+      "fill_text": "#111214",
+      "danger": "#ff453a",
+      "danger_edge": "#ff8a80",
+      "danger_ink": "#ffffff",
+      "danger_fill": "#c4302b"
+    }
+  },
+  "theme_names": {
+    "$comment": "The order and English names shown in every app's Theme setting. 'system' follows the OS light/dark setting.",
+    "order": [
+      "system",
+      "light",
+      "dark",
+      "oled",
+      "stealth",
+      "oled_stealth"
+    ],
+    "labels": {
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark",
+      "oled": "OLED",
+      "stealth": "Stealth",
+      "oled_stealth": "OLED Stealth"
+    }
+  },
+  "glass": {
+    "$comment": "D13 (round 3): the family glass is Skyshot's drawn glass (src/glass.rs), see glass.drawn. The per-material layers below are the tints it uses, and what an app on Windows' own material paints during the move. oled is used by oled and oled_stealth; stealth by stealth.",
+    "light": {
+      "tint": "#f3f4f7b9",
+      "card": "#ffffffaa",
+      "stroke": "#0000000f",
+      "stroke2": "#0000001a",
+      "shade": "#00000016",
+      "foot": "#ffffff46",
+      "hover": "#0000000a",
+      "control": "#ffffffc8"
+    },
+    "dark": {
+      "tint": "#1e2127b9",
+      "card": "#ffffff0d",
+      "stroke": "#ffffff14",
+      "stroke2": "#ffffff1e",
+      "shade": "#00000046",
+      "foot": "#00000022",
+      "hover": "#ffffff14",
+      "control": "#ffffff12"
+    },
+    "stealth": {
+      "tint": "#0e0e0fc8",
+      "card": "#ffffff0d",
+      "stroke": "#ffffff14",
+      "stroke2": "#ffffff1e",
+      "shade": "#00000046",
+      "foot": "#00000022",
+      "hover": "#ffffff14",
+      "control": "#ffffff12"
+    },
+    "oled": {
+      "tint": "#000000dc",
+      "card": "#ffffff0c",
+      "stroke": "#ffffff14",
+      "stroke2": "#ffffff1e",
+      "shade": "#0000005a",
+      "foot": "#0000005a",
+      "hover": "#ffffff14",
+      "control": "#ffffff10"
+    },
+    "material": {
+      "window": "mica",
+      "popup": "acrylic",
+      "frameless_popup": "acrylic_blur_behind"
+    },
+    "drawn": {
+      "$comment": "Skyshot's recipe. Units are design units (px at 100 %) unless said otherwise.",
+      "downscale": 4,
+      "samples_per_block": 8,
+      "blur_passes": 3,
+      "blur_radius": "shorter side of the quarter-size image / 7, clamped to 5..22",
+      "noise_dither": true,
+      "calm_from": 192,
+      "calm_span": 288,
+      "calm_min_keep": 0.22,
+      "tint_alpha": {
+        "$comment": "Base tint density (0-255) as Skyshot passes it to glass::panel; denser over a bright backdrop.",
+        "window": 132,
+        "panel": 132,
+        "note": 150,
+        "over_capture": 160
+      },
+      "tint_alpha_bright_max": 215,
+      "tint_alpha_cap": 240,
+      "tint_light_inverted": true,
+      "oled_tint_alpha": [
+        238,
+        248
+      ],
+      "shadow_steps": 14,
+      "shadow_step": 2,
+      "shadow_offset_y": 8,
+      "shadow_max_alpha": 14,
+      "contact_line_alpha": 70,
+      "hairline_alpha": 30,
+      "hairline_physical_px": 1,
+      "fallback": "solid surface, same corners and shadow"
+    }
+  },
+  "hues": {
+    "$comment": "Four categorical colours (Skyfold's service colours: photos pink, drive blue, notes amber, bookmarks violet). Other apps may use them for their own categories; never as a second accent. In stealth/oled_stealth every hue is the same grey.",
+    "light": {
+      "pink": "#cc2f58",
+      "blue": "#1767c8",
+      "amber": "#9a6700",
+      "violet": "#6247c9"
+    },
+    "dark": {
+      "pink": "#f6809e",
+      "blue": "#7dacff",
+      "amber": "#f3c969",
+      "violet": "#b6a3ff"
+    },
+    "oled": {
+      "pink": "#ff6b8a",
+      "blue": "#64b5ff",
+      "amber": "#ffd60a",
+      "violet": "#bf9fff"
+    },
+    "stealth": {
+      "pink": "#9c9ea3",
+      "blue": "#9c9ea3",
+      "amber": "#9c9ea3",
+      "violet": "#9c9ea3"
+    }
+  },
+  "tray_state": {
+    "$comment": "D10 B: the status badge on the monochrome tray icon (none when all is well). Colours by the TASKBAR's theme, not the app's; mid tones, also in Stealth. Each state also has a shape.",
+    "dark": {
+      "busy": "#497fe1",
+      "paused": "#bb813b",
+      "offline": "#8491a2",
+      "error": "#df5361",
+      "attention": "#c39332"
+    },
+    "light": {
+      "busy": "#3068cd",
+      "paused": "#996321",
+      "offline": "#64748b",
+      "error": "#be3749",
+      "attention": "#956b14"
+    },
+    "shape": {
+      "busy": "arc_270_spinning",
+      "paused": "two_bars",
+      "offline": "ring",
+      "error": "square",
+      "attention": "triangle"
+    },
+    "size_of_icon": 0.4,
+    "clear_ring": true,
+    "mark_on_dark_taskbar": "#ffffff",
+    "mark_on_light_taskbar": "#1c1c1c"
+  },
+  "logo": {
+    "$comment": "D6/D15 final (round 3): bare glyph, each app its own gradient. Master SVGs in logos/<app>.svg (64 grid), mono in logos/<app>-mono.svg.",
+    "style": "bare_gradient_glyph_per_app",
+    "gradient_stops": [
+      0,
+      0.55,
+      1
+    ],
+    "gradient_direction": "bottom-left to top-right",
+    "mono": "#d9dadd",
+    "old_tile_top": "#1e293b",
+    "old_tile_bottom": "#0b1220",
+    "old_mark": "#3b82f6",
+    "gradients": {
+      "skyfold": [
+        "#2f6dff",
+        "#4f9bff",
+        "#8fd0ff"
+      ],
+      "skyleaf": [
+        "#12a06a",
+        "#2fc08a",
+        "#9fdf6a"
+      ],
+      "skyshot": [
+        "#2f6dff",
+        "#1fa8f5",
+        "#12c8c0"
+      ],
+      "skyhome": [
+        "#ff7a3d",
+        "#ffa53d",
+        "#ffd166"
+      ],
+      "displayswitch": [
+        "#6a4dff",
+        "#4f7dff",
+        "#36c2f0"
+      ]
+    },
+    "glyphs": {
+      "skyfold": "sync cloud (Codex B)",
+      "skyleaf": "veined leaf (Claude's, polished)",
+      "skyshot": "feather (unchanged)",
+      "skyhome": "house (Claude's, polished)",
+      "displayswitch": "two diagonal displays (Codex)"
+    }
+  },
+  "font": {
+    "$comment": "Windows families; on macOS use the system font (SF Pro / SF Mono); on the web the same stacks with system-ui fallbacks.",
+    "text": [
+      "Segoe UI Variable Text",
+      "Segoe UI Variable",
+      "Segoe UI",
+      "system-ui",
+      "sans-serif"
+    ],
+    "display": [
+      "Segoe UI Variable Display",
+      "Segoe UI",
+      "system-ui",
+      "sans-serif"
+    ],
+    "mono": [
+      "Cascadia Mono",
+      "Cascadia Code",
+      "Consolas",
+      "ui-monospace",
+      "monospace"
+    ],
+    "icons": [
+      "Segoe Fluent Icons",
+      "Segoe MDL2 Assets"
+    ],
+    "$comment_0_5_2": "Segoe Fluent Icons is no longer used for caption buttons (D26); their signs are drawn."
+  },
+  "type": {
+    "$comment": "px at 100 % (Qt: pt = px * 0.75). weight 600 = semibold. family: text unless noted.",
+    "caption": {
+      "size": 12,
+      "weight": 400
+    },
+    "small": {
+      "size": 12.5,
+      "weight": 400
+    },
+    "body": {
+      "size": 14,
+      "weight": 400
+    },
+    "body_strong": {
+      "size": 14,
+      "weight": 600
+    },
+    "button": {
+      "size": 12,
+      "weight": 600
+    },
+    "label": {
+      "size": 13,
+      "weight": 600
+    },
+    "section": {
+      "size": 10.5,
+      "weight": 600,
+      "transform": "none"
+    },
+    "subtitle": {
+      "size": 15.5,
+      "weight": 600,
+      "family": "display"
+    },
+    "title": {
+      "size": 20,
+      "weight": 600,
+      "family": "display"
+    },
+    "page_title": {
+      "size": 26.5,
+      "weight": 600,
+      "family": "display"
+    },
+    "hero": {
+      "size": 24,
+      "weight": 600,
+      "family": "display"
+    },
+    "title_bar": {
+      "size": 12,
+      "weight": 400
+    },
+    "mono": {
+      "size": 12.5,
+      "weight": 400,
+      "family": "mono"
+    }
+  },
+  "space": {
+    "$comment": "4 px rhythm.",
+    "xxs": 2,
+    "xs": 4,
+    "s": 8,
+    "m": 12,
+    "l": 16,
+    "xl": 24,
+    "xxl": 32
+  },
+  "radius": {
+    "control": 6,
+    "menu_item": 4,
+    "card": 8,
+    "menu": 8,
+    "window": 12,
+    "tile_small": 9,
+    "brand_tile": 10,
+    "progress": 2,
+    "scroll_thumb": 3,
+    "checkbox": 4,
+    "pill": 999,
+    "note": 14,
+    "result_card": 8
+  },
+  "size": {
+    "control_height": 32,
+    "list_item_height": 30,
+    "title_bar_height": 32,
+    "caption_button_width": 46,
+    "caption_button_tile": 26,
+    "caption_button_tile_radius": 7,
+    "title_icon_left": 19,
+    "title_text_left": 46,
+    "icon_grid": 20,
+    "icon_stroke": 1.6,
+    "icon_button": 32,
+    "toggle": {
+      "width": 40,
+      "height": 20,
+      "knob_off": 12,
+      "knob_on": 14
+    },
+    "progress_height": 4,
+    "scrollbar_width": 10,
+    "settings": {
+      "$comment": "Skyshot-style Settings (D7): glass window, left tabs, height glides to each tab's content, applies at once (D18).",
+      "width": 640,
+      "max_height": 548,
+      "sidebar_width": 172,
+      "tab": [
+        148,
+        36
+      ],
+      "tab_gap": 4,
+      "header_height": 52,
+      "row_height": 42,
+      "card_gap": 12,
+      "logo": 30
+    },
+    "tray_panel": {
+      "width": 376,
+      "height": 720,
+      "padding": 16
+    },
+    "menu": {
+      "row": 34,
+      "row_compact": 28,
+      "tile": 24,
+      "icon": 14,
+      "text_left": 49,
+      "min_width": 248,
+      "padding": 5
+    },
+    "dialog": {
+      "min_width": 500,
+      "padding": 24,
+      "logo": 44
+    },
+    "note": {
+      "$comment": "Skyshot-style note (D9/D16): one at a time, bottom-centre of the cursor's screen.",
+      "height": 52,
+      "tile": 30,
+      "tile_radius": 8,
+      "padding_x": 18,
+      "max_detail_width": 380,
+      "bottom_gap": 26,
+      "hold_with_button_ms": 7000,
+      "saved_ms": 1500
+    },
+    "settings_size_slider": {
+      "min": 50,
+      "max": 150,
+      "step": 5,
+      "mark": 100
+    }
+  },
+  "placement": {
+    "$comment": "Tray popups: centred on the click, above it, inside the work area with tray_gap. Notes: bottom-centre of the cursor's screen.",
+    "tray_gap": 10,
+    "note_bottom": 26
+  },
+  "motion": {
+    "$comment": "Skyshot's values (D20). The hover tile glides 140 ms, shows 100, fades 120; a list without glide fades in 90.",
+    "window_open_ms": 160,
+    "window_open_from_scale": 0.96,
+    "window_close_ms": 110,
+    "hover_glide_ms": 140,
+    "hover_in_ms": 100,
+    "hover_out_ms": 120,
+    "hover_fade_only_ms": 90,
+    "dwell_open_ms": 250,
+    "switch_ms": 140,
+    "tab_change_ms": 180,
+    "tab_slide": 8,
+    "ease_out": "cubic-bezier(0.215, 0.61, 0.355, 1)",
+    "note_in_ms": 140,
+    "note_hold_ms": 2400,
+    "note_hold_per_char_ms": 35,
+    "note_out_ms": 240,
+    "note_swipe_dismiss": true,
+    "respect_reduced_motion": true
+  },
+  "shadow": {
+    "$comment": "Only what floats has a shadow (menus, toasts, popups). On glass the OS draws it.",
+    "card_light": "#00000010",
+    "card_dark": "#00000046"
+  },
+  "release_assets": {
+    "$comment": "D4: stable names, no version, so releases/latest/download/<name> always gets the newest.",
+    "windows_zip": "<App>-windows-x64.zip",
+    "windows_installer": "<App>-Setup-x64.exe",
+    "mac_zip": "<App>-mac.zip",
+    "checksum": "<file>.sha256"
+  },
+  "note_result_card": {
+    "$comment": "NOTE A: only for a result to handle (Skyshot's capture card).",
+    "width": 236,
+    "height": 188,
+    "picture_height": 148,
+    "actions_height": 40,
+    "inset": 18,
+    "hold_still_ms": 3000,
+    "hold_video_ms": 5000
+  },
+  "$comment_colours_0_5": "lit = blue for what carries no words (hover tile, glow, in-use tile, outlines, switches, sliders, progress); fill + fill_text = under white words (primary button, chosen tab, lit menu row); danger / danger_fill the same for red; lit_ink / danger_ink = an icon on a lit tile. Stealth themes map them to their greys. accent / btn / accent_text stay while apps move over.",
+  "hover_tile": {
+    "$comment": "Skyshot's draw::hover_tile / in_use_tile (D21). Alphas of 255; widths in design units times the scale. Light theme: fills times fill_scale_light.",
+    "single": {
+      "fill_alpha": 110,
+      "edge_alpha": 150,
+      "glow": [
+        [
+          10,
+          6
+        ],
+        [
+          6,
+          11
+        ],
+        [
+          3,
+          20
+        ]
+      ]
+    },
+    "row": {
+      "fill_alpha": 52,
+      "edge_alpha": 110,
+      "glow": [
+        [
+          7,
+          5
+        ],
+        [
+          3.5,
+          10
+        ]
+      ]
+    },
+    "in_use": {
+      "fill_alpha": 64,
+      "edge_alpha": 90,
+      "glow": []
+    },
+    "fill_scale_light": 0.7,
+    "primary_hover_white_alpha": 20,
+    "chosen_ring": {
+      "gap": 1,
+      "width": 2
+    },
+    "min_press": 24
+  },
+  "$comment_icons_0_5_1": "D24: glyphs stand bare everywhere. The tile colours (themes.*.tile), radius.tile_small, size.menu.tile and size.note.tile/tile_radius stay only while apps move over; new code draws no tile behind an icon. Glyph sizes: 16 in menus, 20 in notes and headers."
+}

@@ -1,5 +1,5 @@
-//! One Skyleaf at a time: a PDF opened from Explorer while Skyleaf runs goes to the running
-//! window, in a new tab, instead of starting a second copy.
+//! The first reader accepts files configured to open as tabs. Other file types
+//! keep their own process and window.
 //!
 //! The running copy owns a hidden message-only window; a new copy finds it, hands over the
 //! path with WM_COPYDATA, lets it come to the front and exits. A named mutex settles two copies
@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -20,16 +20,17 @@ use windows::Win32::System::Threading::{
     CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetWindowThreadProcessId,
     RegisterClassW, SendMessageTimeoutW, HWND_MESSAGE, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA,
     WNDCLASSW,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// Marks Skyleaf's own WM_COPYDATA ("SKLF").
 const MAGIC: usize = 0x534B_4C46;
 /// Files waiting to be opened at most (more are refused until these are taken).
 const QUEUE: usize = 64;
+const MAX_UNITS: usize = 32_767;
 
 /// What the running copy is asked: show this file (or just come to the front).
 pub type Request = Option<PathBuf>;
@@ -59,7 +60,7 @@ pub enum Start {
 }
 
 /// Hands `path` to a running Skyleaf, or sets this copy up to receive.
-pub fn start(paths: &mut Vec<PathBuf>) -> Start {
+pub fn start(paths: &mut Vec<PathBuf>, separate: bool) -> Start {
     if skipped() {
         return Start::Alone;
     }
@@ -67,19 +68,33 @@ pub fn start(paths: &mut Vec<PathBuf>) -> Start {
     // (the handle is kept for the life of the process: it marks this copy as the first)
     let first = unsafe {
         match CreateMutexW(None, false, &mutex) {
-            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    // A second window must not keep the first reader's marker
+                    // alive after its IPC window has closed.
+                    let _ = CloseHandle(handle);
+                    false
+                } else {
+                    // The first process owns this marker until process exit.
+                    true
+                }
+            },
             Err(_) => true,
         }
     };
     if !first {
+        if separate { return Start::Alone; }
         // the first copy may still be starting: give it a moment to open its mailbox
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(hwnd) = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, PCWSTR::null()) }.ok() {
-                if paths.is_empty() && send(hwnd, None) {
-                    return Start::Forwarded;
-                }
-                let sent = paths.iter().take_while(|p| send(hwnd, Some(p))).count();
+                // Supply a real sender window for the whole batch. If the other
+                // process cannot verify it, keep the files in this process.
+                let Some(source) = message_window(w!("STATIC")) else { return Start::Alone };
+                let activate = paths.is_empty() && send(hwnd, source, None);
+                let sent = paths.iter().take_while(|p| send(hwnd, source, Some(p))).count();
+                unsafe { let _ = DestroyWindow(source); }
+                if activate { return Start::Forwarded; }
                 if sent > 0 {
                     paths.drain(..sent);
                     if paths.is_empty() { return Start::Forwarded }
@@ -99,40 +114,43 @@ pub fn start(paths: &mut Vec<PathBuf>) -> Start {
     }
 }
 
-/// Whether the window belongs to this same skyleaf.exe (the path goes to nobody else).
-fn same_program(pid: u32) -> bool {
-    let Ok(me) = std::env::current_exe() else { return false };
+/// A consistency check for both ends of WM_COPYDATA. A supplied HWND
+/// is not an authentication token. Always validate the message separately.
+fn peer_pid(window: HWND) -> Option<u32> {
+    if window.0.is_null() { return None; }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)); }
+    if pid == 0 || pid == std::process::id() { return None; }
+    let me = std::env::current_exe().ok()?;
+    let mut buf = vec![0u16; (me.as_os_str().len() + 1).clamp(260, MAX_UNITS + 1)];
+    let mut len = buf.len() as u32;
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(h);
-        ok && PathBuf::from(OsString::from_wide(&buf[..len as usize])).to_string_lossy().to_lowercase()
-            == me.to_string_lossy().to_lowercase()
+        result.ok()?;
     }
+    let other = OsString::from_wide(&buf[..len as usize]);
+    (other == me.as_os_str() || other.to_str()?.to_lowercase() == me.to_str()?.to_lowercase()).then_some(pid)
 }
 
-fn send(hwnd: HWND, path: Option<&Path>) -> bool {
+fn send(hwnd: HWND, source: HWND, path: Option<&Path>) -> bool {
     let wide: Vec<u16> = path.map(|p| p.as_os_str().encode_wide().collect()).unwrap_or_default();
+    if wide.len() > MAX_UNITS { return false; }
     let data = COPYDATASTRUCT {
         dwData: MAGIC,
         cbData: (wide.len() * 2) as u32,
         lpData: if wide.is_empty() { std::ptr::null_mut() } else { wide.as_ptr() as *mut _ },
     };
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == std::process::id() || !same_program(pid) {
-            return false;
-        }
+        let Some(pid) = peer_pid(hwnd) else { return false };
         // (so the running copy may bring its window to the front)
         let _ = AllowSetForegroundWindow(pid);
         let mut answer = 0usize;
         let ok = SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
-            WPARAM(0),
+            WPARAM(source.0 as usize),
             LPARAM(&data as *const COPYDATASTRUCT as isize),
             SMTO_ABORTIFHUNG,
             5000,
@@ -151,46 +169,70 @@ fn listen(class: &HSTRING) -> Option<flume::Receiver<Request>> {
         if RegisterClassW(&wc) == 0 {
             return None;
         }
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            PCWSTR::null(),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .ok()?;
     }
+    message_window(PCWSTR(class.as_ptr()))?;
     Some(rx)
+}
+
+fn message_window(class: PCWSTR) -> Option<HWND> {
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0), class, PCWSTR::null(), WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance.into()), None,
+        ).ok()
+    }
+}
+
+/// Do not probe the filesystem on the receiving UI thread. A UNC path may
+/// need network I/O. The document worker will handle a missing file.
+fn request(units: &[u16]) -> Option<Request> {
+    if units.is_empty() { return Some(None); }
+    if units.len() > MAX_UNITS || units.contains(&0) { return None; }
+    let path = PathBuf::from(OsString::from_wide(units));
+    if !path.is_absolute() || path.file_name().is_none() { return None; }
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::UNC(..) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..) => Some(Some(path)),
+        _ => None,
+    }
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-        if data.dwData != MAGIC || data.cbData % 2 != 0 || data.cbData > 64 * 1024 {
+        if data.dwData != MAGIC || !data.cbData.is_multiple_of(2) || data.cbData as usize > MAX_UNITS * 2
+            || peer_pid(HWND(wparam.0 as *mut _)).is_none() {
             return LRESULT(0);
         }
-        let path = if data.cbData == 0 || data.lpData.is_null() {
-            None
+        let units = if data.cbData == 0 {
+            &[]
         } else {
-            let units = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2) };
-            let p = PathBuf::from(OsString::from_wide(units));
-            // (a full path to a file that is there; anything else is refused)
-            // (only the form of the path here: checking the file could hang on a network share;
-            // opening it reports a missing file)
-            if !p.is_absolute() {
-                return LRESULT(0);
-            }
-            Some(p)
+            let ptr = data.lpData.cast::<u16>();
+            if ptr.is_null() || !ptr.is_aligned() { return LRESULT(0); }
+            // Windows copies this payload into the receiver for the duration of the callback.
+            unsafe { std::slice::from_raw_parts(ptr, data.cbData as usize / 2) }
         };
+        let Some(path) = request(units) else { return LRESULT(0) };
         let taken = SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
         return LRESULT(taken as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_copied_without_opening_them_or_losing_unicode() {
+        assert_eq!(request(&[]), Some(None));
+        for path in [r"C:\test\đž 1.pdf", r"\\server\share\image.jpg", r"\\?\D:\image.webp", r"\\?\UNC\host\share\one.pdf"] {
+            assert_eq!(request(&path.encode_utf16().collect::<Vec<_>>()), Some(Some(path.into())));
+        }
+        for path in [r"file.pdf", r"C:relative.pdf", r"\name.pdf", "C:\\ab\0cd.pdf", r"C:\", r"\\.\pipe\example"] {
+            assert_eq!(request(&path.encode_utf16().collect::<Vec<_>>()), None);
+        }
+        assert!(request(&vec![1; MAX_UNITS + 1]).is_none());
+    }
 }

@@ -1,6 +1,6 @@
 # Preview zoom fluidity and look (measured on the Mac, 2026-12-09)
 
-From the Preview UX spec doc: https://claude.ai/artifact/DFjGwPMh4QPCpLTRBgAHDs
+Based on the [Preview UX specification](preview-spec.md).
 
 
 ## Zoom fluidity and look

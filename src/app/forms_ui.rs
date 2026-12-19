@@ -13,11 +13,22 @@ pub(super) enum CloseLater {
     Window(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveChoice { Discard, Cancel, Save }
+
 /// Closing a document with changes: which, and whether the whole window is closing.
 pub(super) struct AskSave {
     pub doc_id: u64,
     pub window: bool,
     pub error: Option<String>,
+    key: Option<SaveChoice>,
+    scroll: gpui::ScrollHandle,
+}
+
+impl AskSave {
+    fn new(doc_id: u64, window: bool) -> Self {
+        Self { doc_id, window, error: None, key: None, scroll: gpui::ScrollHandle::new() }
+    }
 }
 
 fn mods(m: &gpui::Modifiers) -> i32 {
@@ -43,18 +54,20 @@ impl Reader {
         let (CloseLater::Tab(waiting) | CloseLater::Window(waiting)) = pending;
         if waiting != doc { return }
         let Some(i) = self.tab_of(doc, false) else { self.close_later = None; return };
-        if success && self.tab_has_pending_form_work(i) { return }
+        if success && self.tab_has_pending_writes(i) { return }
         self.close_later = None;
         if success {
             match pending {
                 CloseLater::Tab(_) => self.request_close_tab(i, cx),
                 CloseLater::Window(_) => self.close_window_pending = true,
             }
+        } else if matches!(pending, CloseLater::Window(_)) {
+            self.restart_cancelled(cx);
         }
         cx.notify();
     }
 
-    fn tab_has_pending_form_work(&self, i: usize) -> bool {
+    fn tab_has_pending_writes(&self, i: usize) -> bool {
         let tab = if i == self.cur { &self.t } else { &self.tabs[i] };
         tab.inflight > 0 || tab.saving
     }
@@ -77,9 +90,7 @@ impl Reader {
         self.send_form(FormEvent::Mouse { page, fx, fy, kind: MouseKind::Down, mods: mods(m) });
         self.drag = Some(Drag::Field { page });
         // (so the first keys typed right after the click aren't lost; the engine's answer follows)
-        if self.t.form_focus.map(|f| f.2) != Some(field.rect) {
-            self.t.form_focus = Some((page, field.kind, field.rect));
-        }
+        self.t.form_focus = Some((page, field.kind, field.rect));
         cx.notify();
         true
     }
@@ -159,6 +170,7 @@ impl Reader {
             let tile = [x as f32 / pw as f32, y as f32 / ph as f32, (x + w) as f32 / pw as f32, (y + h) as f32 / ph as f32];
             if rects.iter().any(|(p, r)| *p == k.page && hits(tile, rot_rect(k.look & 3, *r))) {
                 self.stale.insert(k);
+                if edit { self.failed.remove(&k); }
                 // The PDF thread may have drawn this tile (and taken it off its list) in the same
                 // batch of messages: the list it has is no longer the one remembered here, so the
                 // next frame sends it whole again (else a field could stop showing what's typed).
@@ -174,6 +186,7 @@ impl Reader {
                     }
                 }
                 // (the PDF thread may have taken the earlier request already)
+                r.t.side.failed.retain(|k, _| !rects.iter().any(|(p, _)| *p == k.1));
                 r.t.side.wanted.clear();
             });
         }
@@ -205,6 +218,10 @@ impl Reader {
 
     /// Ctrl+S (`as_new` false: the same file) or Save as (F12).
     pub(super) fn save(&mut self, as_new: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.t.photo.is_some() {
+            self.save_photo(as_new, cx);
+            return;
+        }
         let Some(doc) = &self.t.doc else { return };
         // (edits still on their way count: the save is queued behind them)
         if doc.forms != 1 || self.t.saving || (!as_new && !self.t.dirty && self.t.inflight == 0) {
@@ -219,9 +236,9 @@ impl Reader {
             self.ask_save_as(path, cx);
         } else {
             self.t.saving = true;
-            self.worker.save(self.t.doc_id, path);
+            self.worker.save(self.t.doc_id, crate::forms::SaveTarget::Current);
         }
-        self.menu = None;
+        self.close_menus();
         cx.notify();
     }
 
@@ -245,14 +262,14 @@ impl Reader {
             let chosen = rx.recv_async().await.ok().flatten();
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
+                cx.notify();
                 if let Some(i) = r.tab_of(doc_id, false) {
-                    if let Some(path) = chosen {
-                        r.worker.save(doc_id, path);
+                    if let Some(target) = chosen {
+                        r.worker.save(doc_id, target);
                     } else {
                         r.with_tab(i, |r| r.t.saving = false);
                         r.resume_form_close(doc_id, false, cx);
                     }
-                    cx.notify();
                 }
             });
         })
@@ -269,6 +286,12 @@ impl Reader {
                 let renamed = self.t.doc.as_ref().is_some_and(|d| d.path != path);
                 if renamed {
                     if let Some(d) = &mut self.t.doc {
+                        // (a restart after an update opens the form under its new name)
+                        for p in &mut self.restart_paths {
+                            if *p == d.path {
+                                *p = path.clone();
+                            }
+                        }
                         d.path = path;
                     }
                     self.show_toast(format!("Saved as {name}"), cx);
@@ -296,7 +319,7 @@ impl Reader {
                 };
                 match &mut self.ask_save {
                     Some(a) if a.doc_id == self.t.doc_id => a.error = Some(text),
-                    _ => self.show_toast(text, cx),
+                    _ => self.show_error(text, cx),
                 }
             }
         }
@@ -308,7 +331,13 @@ impl Reader {
         if self.ask_save.is_some() || i >= self.tabs.len() {
             return;
         }
-        if self.tab_has_pending_form_work(i) {
+        // (a PDF being printed is read page by page: closing it would stop the printout)
+        let doc = if i == self.cur { self.t.doc_id } else { self.tabs[i].doc_id };
+        if self.printing_doc == Some(doc) {
+            self.show_toast("Still printing. This tab can close once the printer has every page.".into(), cx);
+            return;
+        }
+        if self.tab_has_pending_writes(i) {
             self.switch_to(i, cx);
             self.close_later = Some(CloseLater::Tab(self.t.doc_id));
             return;
@@ -319,7 +348,7 @@ impl Reader {
             return;
         }
         self.switch_to(i, cx);
-        self.ask_save = Some(AskSave { doc_id: self.t.doc_id, window: false, error: None });
+        self.ask_save = Some(AskSave::new(self.t.doc_id, false));
         self.focus_save = true;
         cx.notify();
     }
@@ -331,7 +360,25 @@ impl Reader {
         if self.ask_save.is_some() {
             return false;
         }
-        if let Some(i) = (0..self.tabs.len()).find(|&i| self.tab_has_pending_form_work(i)) {
+        // (closing now would stop a printout or an update's files halfway)
+        if self.printing {
+            self.show_toast("Still printing. Skyleaf can close once the printer has every page.".into(), cx);
+            return false;
+        }
+        if self.update_installing() {
+            self.show_toast("Installing the update. Skyleaf closes by itself in a moment.".into(), cx);
+            return false;
+        }
+        if self.update_closable() { self.close_update(cx); }
+        // Dismiss the previous card before a Save prompt takes the keyboard.
+        self.close_print(cx);
+        self.recycle_prompt = None;
+        if !self.pending_opens.is_empty() && !self.restart_after_close {
+            self.focus_doc = true;
+            cx.notify();
+            return false;
+        }
+        if let Some(i) = (0..self.tabs.len()).find(|&i| self.tab_has_pending_writes(i)) {
             self.switch_to(i, cx);
             self.close_later = Some(CloseLater::Window(self.t.doc_id));
             return false;
@@ -340,15 +387,14 @@ impl Reader {
         match first {
             Some(i) => {
                 self.switch_to(i, cx);
-                self.ask_save = Some(AskSave { doc_id: self.t.doc_id, window: true, error: None });
+                self.ask_save = Some(AskSave::new(self.t.doc_id, true));
                 self.focus_save = true;
                 cx.notify();
                 false
             }
             None => {
                 self.save_window(window);
-                self.restart_if_updated();
-                true
+                self.restart_if_updated(cx)
             }
         }
     }
@@ -360,25 +406,45 @@ impl Reader {
         self.t.dirty = false;
         let i = self.cur;
         self.close_tab(i, cx);
-        self.close_window_pending = a.window;
+        // (a file opened from Explorer while the card was up keeps the window open to show it)
+        self.close_window_pending = a.window && self.pending_opens.is_empty();
+        if a.window && !self.close_window_pending { self.restart_cancelled(cx); }
         self.focus_doc = true;
         cx.notify();
     }
 
-    pub(super) fn ask_save_answer(&mut self, answer: u8, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_key(&mut self, ev: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        use SaveChoice::{Cancel, Discard, Save};
+        let Some(card) = self.ask_save.as_mut() else { return };
+        let stops: &[_] = if self.t.saving { &[Cancel] } else { &[Discard, Cancel, Save] };
+        let key = if !self.t.saving && ev.keystroke.key == "n" && !ev.keystroke.modifiers.modified() && !ev.is_held {
+            Some(card::ButtonKey::Press(Discard))
+        } else {
+            card::button_key(ev, stops, card.key, Some(Save))
+        };
+        match key {
+            Some(card::ButtonKey::Focus(button)) => {
+                card.key = Some(button);
+                card.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            Some(card::ButtonKey::Press(answer)) => self.ask_save_answer(answer, w, cx),
+            None => return,
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn ask_save_answer(&mut self, answer: SaveChoice, window: &mut Window, cx: &mut Context<Self>) {
         match answer {
-            // save
-            0 => {
+            SaveChoice::Save => {
                 if let Some(a) = &mut self.ask_save {
                     a.error = None;
                 }
                 self.save(false, window, cx);
             }
-            // don't save
-            1 if self.t.saving => return,
-            1 => self.finish_close(cx),
-            // cancel
-            _ => {
+            SaveChoice::Discard if self.t.saving => return,
+            SaveChoice::Discard => self.finish_close(cx),
+            SaveChoice::Cancel => {
                 self.ask_save = None;
                 self.close_window_pending = false;
                 self.restart_cancelled(cx);
@@ -403,48 +469,39 @@ impl Reader {
             theme::Kind::Dark => 0.45,
             theme::Kind::Oled => 0.60,
         };
-        let (btn, btn_hover, btn_pressed) = (t.btn, t.btn_hover, t.btn_pressed);
         let saving = self.t.saving;
         let narrow = self.clean && self.win.0 < 338.0;
-        let on_save = cx.listener(|this, _: &ClickEvent, w, cx| this.ask_save_answer(0, w, cx));
-        let save_btn = div()
-            .id("ask-save")
-            .h(px(32.0))
-            .min_w(px(88.0))
-            .px(px(20.0))
-            .when(narrow, |b| b.min_w_0().px(px(4.0)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(linear_gradient(180., linear_color_stop(lighter(btn, 0.05), 0.), linear_color_stop(btn, 1.)))
-            .border_1()
-            .border_color(with_alpha(lighter(btn, -0.12), 0.9))
-            .text_color(t.btn_text)
-            .shadow(vec![BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(2.), spread_radius: px(0.) }])
-            .when(!saving, move |b| {
-                b.hover(move |s| s.bg(linear_gradient(180., linear_color_stop(lighter(btn_hover, 0.05), 0.), linear_color_stop(btn_hover, 1.))))
-                    .active(move |s| s.bg(btn_pressed))
-                    .on_click(on_save)
-            })
+        let button = |d, choice| super::key_ring(d, a.key == Some(choice) && (!saving || choice == SaveChoice::Cancel),
+                                                crate::theme::tokens::radius::CONTROL, t);
+        let on_save = cx.listener(|this, _: &ClickEvent, w, cx| this.ask_save_answer(SaveChoice::Save, w, cx));
+        let save_btn = super::primary_look(
+            div()
+                .id("ask-save")
+                .h(px(32.0))
+                .min_w(px(88.0))
+                .px(px(20.0))
+                .when(narrow, |b| b.min_w_0().px(px(4.0)))
+                .flex()
+                .items_center()
+                .justify_center(),
+            t,
+        )
+            .when(!saving, move |b| b.on_click(on_save))
             .when(saving, |b| b.opacity(0.6))
-            .tooltip(tip("Enter", t))
+            .when(a.key.is_none_or(|key| key == SaveChoice::Save), |b| b.tooltip(tip("Enter", t)))
             .child("Save");
         let card = div()
             .id("ask-card")
             .occlude()
             .track_focus(&self.save_focus)
             .key_context("SaveCard")
-            .on_action(cx.listener(|this, _: &AskSaveYes, w, cx| this.ask_save_answer(0, w, cx)))
-            .on_action(cx.listener(|this, _: &AskSaveNo, w, cx| this.ask_save_answer(1, w, cx)))
+            .on_key_down(cx.listener(Self::save_key))
             .w(px((self.win.0 - 32.0).min(400.0)))
             .p(px(24.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .rounded(px(8.0))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -454,7 +511,7 @@ impl Reader {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon("mark", 20.0, t.accent_fg))
+                    .child(super::logo(20.0))
                     .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Save your changes?")),
             )
             .child(
@@ -464,25 +521,25 @@ impl Reader {
                     .text_color(t.text2)
                     .child(format!("You filled in {name}. Without saving, what you entered is lost.")),
             )
-            .children(a.error.clone().map(|e| div().text_size(px(12.0)).text_color(t.err).child(e)))
+            .children(a.error.clone().map(|e| super::error_line(t, e, 12.0)))
             .child(
                 div()
                     .mt(px(12.0))
                     .flex()
                     .justify_between()
                     .when(narrow, |r| r.flex_col().gap(px(4.0)))
-                    .child(self.ghost("ask-discard", t, 96.0, 32.0, !saving, false, "N".into(),
+                    .child(button(self.ghost("ask-discard", t, 96.0, 32.0, !saving, false, "N".into(),
                         |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Don't save").into_any_element(), cx,
-                        |this, w, cx| this.ask_save_answer(1, w, cx)).when(narrow, |b| b.min_w_0()))
+                        |this, w, cx| this.ask_save_answer(SaveChoice::Discard, w, cx)).when(narrow, |b| b.min_w_0()), SaveChoice::Discard))
                     .child(
                         div()
                             .flex()
                             .gap(px(8.0))
                             .when(narrow, |r| r.flex_col().gap(px(4.0)))
-                            .child(self.ghost("ask-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
+                            .child(button(self.ghost("ask-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
-                                |this, w, cx| this.ask_save_answer(2, w, cx)).when(narrow, |b| b.min_w_0()))
-                            .child(save_btn),
+                                |this, w, cx| this.ask_save_answer(SaveChoice::Cancel, w, cx)).when(narrow, |b| b.min_w_0()), SaveChoice::Cancel))
+                            .child(button(save_btn, SaveChoice::Save)),
                     ),
             );
         Some(
@@ -498,7 +555,7 @@ impl Reader {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.fit_clean_card("save-scroll", self.win.0, card))
+                .child(self.scroll_card("save-scroll", self.win.0, 400.0, Some(&a.scroll), card))
                 .into_any_element(),
         )
     }

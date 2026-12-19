@@ -1,18 +1,9 @@
 //! Photo geometry uses device pixels. The preview and native-resolution crop share a
 //! single rectangle, including after a quarter turn or a change in display scaling.
 use super::*;
-use crate::photo::Region;
+use crate::photo::{DetailRequest, Region};
 
 const DETAIL_PIXELS: u64 = 32 * 1024 * 1024;
-
-#[derive(Default)]
-pub(super) struct PhotoView {
-    pub(super) failed_thumbs: HashSet<PathBuf>,
-    clean_zoom: Option<f32>,
-    detail_size: Option<(u32, u32)>,
-    /// The photo worker is reading the whole photo for the GPU (`PhotoTab::whole` follows).
-    pub(super) whole_coming: bool,
-}
 
 /// Every pixel of the photo, for the GPU. Until its texture is filled (a band of rows with each
 /// frame while nothing moves) `image` holds the pixels and the preview is still what is shown;
@@ -41,20 +32,6 @@ pub(super) enum Painted {
     Lost,
     /// The GPU has no room for it.
     Failed,
-}
-
-impl PhotoView {
-    pub(super) fn accepts_detail(&self, r: Region, image: &RenderImage) -> bool {
-        let Some((w, h)) = self.detail_size else {
-            return false;
-        };
-        let k = (f64::from(w) / f64::from(r.width))
-            .min(f64::from(h) / f64::from(r.height))
-            .min(1.0);
-        let pixels = image.size(0);
-        pixels.width.0 == (f64::from(r.width) * k).round().max(1.) as i32
-            && pixels.height.0 == (f64::from(r.height) * k).round().max(1.) as i32
-    }
 }
 
 /// About how long a zoom takes to come to rest at its new size (seconds), whatever the step.
@@ -417,7 +394,7 @@ impl Reader {
         let viewport = self.photo_viewport();
         let fit = fit_zoom(native, viewport);
         let tight = self.clean && self.paper_window.is_some() && !self.background;
-        let manual = self.t.photo.as_ref().and_then(|p| p.view.clean_zoom);
+        let manual = self.t.photo.as_ref().and_then(|p| p.clean_zoom);
         let zoom = if tight && self.clean_anim.is_some() {
             self.clean_width(viewport.0) as f32 / native.0
         } else if tight {
@@ -436,7 +413,7 @@ impl Reader {
             fit
         };
         if !tight && let Some(p) = self.t.photo.as_mut() {
-            p.view.clean_zoom = None;
+            p.clean_zoom = None;
         }
         self.t.zoom = zoom;
         let (key, page, total) = self.photo_layout(native, viewport, zoom, tight);
@@ -477,7 +454,7 @@ impl Reader {
         // Sharp parts are read from the file only for a photo the GPU cannot take whole: any
         // other is sharp from its texture (or will be in a moment), and one no larger than
         // the window came whole as its preview.
-        let parts = p.whole.is_none() && !p.view.whole_coming && preview_zoom < 0.999;
+        let parts = p.whole.is_none() && !p.whole_coming && preview_zoom < 0.999;
         let refine = zoom > preview_zoom * 1.02;
         let minify = zoom < preview_zoom * 0.8;
         let detail = if parts && (refine || minify) && self.clean_anim.is_none() {
@@ -485,21 +462,16 @@ impl Reader {
         } else {
             None
         };
-        let output = detail.map(|r| detail_size(r, zoom));
-        if detail != p.detail_wanted || output != p.view.detail_size {
-            trace::zoom(|| format!("part asked {detail:?} {output:?}"));
-            p.detail_wanted = detail;
-            p.view.detail_size = output;
-            if detail.is_none() {
+        let request = detail.map(|region| DetailRequest { region, max_size: detail_size(region, zoom) });
+        if request != p.detail_wanted {
+            trace::zoom(|| format!("part asked {request:?}"));
+            p.detail_wanted = request;
+            p.detail_retried = false;
+            if request.is_none() {
                 self.to_drop.extend(p.detail.take().map(|(_, image)| image));
             }
             if let Some(worker) = &self.photo_worker {
-                match (detail, output) {
-                    (Some(r), Some(size)) if size != (r.width, r.height) => {
-                        worker.detail_scaled(self.t.doc_id, p.path.clone(), r, size)
-                    }
-                    _ => worker.detail(self.t.doc_id, p.path.clone(), detail),
-                }
+                worker.detail(self.t.doc_id, request);
             }
         }
     }
@@ -534,7 +506,6 @@ impl Reader {
                 whole.ready = true;
                 whole.image = Arc::new(whole.image.stand_in());
                 p.detail_wanted = None;
-                p.view.detail_size = None;
                 self.to_drop.extend(p.detail.take().map(|(_, image)| image));
             }
             (Painted::Lost | Painted::Failed, Some(_)) => {
@@ -564,19 +535,26 @@ impl Reader {
         if let (Some(p), Some(worker)) = (self.t.photo.as_mut(), &self.photo_worker)
             && let Some(preview) = p.image.as_ref().map(|im| im.size(0))
             && p.whole.is_none()
-            && !p.view.whole_coming
+            && !p.whole_coming
+            && crate::photo::whole_fits(p.size)
             && (preview.width.0 as u32, preview.height.0 as u32) != p.size
         {
-            p.view.whole_coming = true;
+            p.whole_coming = true;
             worker.whole(self.t.doc_id);
         }
     }
 
     /// Gives the GPU's copy of the whole photo back (its tab is no longer the one in front).
-    pub(super) fn release_whole(&mut self) {
+    pub(super) fn release_whole(&mut self, still_visible: bool) {
         if let Some(p) = self.t.photo.as_mut() {
-            p.view.whole_coming = false;
+            p.whole_coming = false;
             self.to_drop.extend(p.whole.take().map(|whole| whole.image));
+            if !still_visible {
+                if let Some(worker) = &self.photo_worker { worker.park(self.t.opening_id); }
+                self.to_drop.extend(p.detail.take().map(|(_, image)| image));
+                p.detail_wanted = None;
+                p.thumbs.clear(&mut self.to_drop);
+            }
         }
     }
 
@@ -709,12 +687,12 @@ impl Reader {
         self.t.target = None;
         self.t.anchor = None;
         if g.fit {
-            p.view.clean_zoom = None;
+            p.clean_zoom = None;
             self.t.fit = Fit::Page;
             self.t.scroll = (0., 0.);
         } else {
             if self.clean {
-                p.view.clean_zoom = Some(g.goal);
+                p.clean_zoom = Some(g.goal);
             }
             self.t.fit = Fit::Free;
             self.t.scroll = g.scroll;
@@ -785,7 +763,7 @@ impl Reader {
         self.t.target = None;
         self.t.anchor = None;
         if self.clean && let Some(p) = self.t.photo.as_mut() {
-            p.view.clean_zoom = Some(zoom);
+            p.clean_zoom = Some(zoom);
         }
     }
 
@@ -818,8 +796,8 @@ impl Reader {
         // the screen; past that the window stays at its largest and the photo zooms inside it
         if self.clean && !self.clean_zone {
             if let Some(fits) = self.photo_fits_window(zoom) {
-                if self.zoom_paper(Some(zoom)) && fits {
-                    self.t.photo.as_mut().unwrap().view.clean_zoom = None;
+                if self.zoom_paper(Some(zoom), cx) && fits {
+                    self.t.photo.as_mut().unwrap().clean_zoom = None;
                     self.t.fit = Fit::Free;
                     self.t.zoom = zoom;
                     self.t.target = None;
@@ -829,7 +807,7 @@ impl Reader {
             }
         }
         if self.clean {
-            self.t.photo.as_mut().unwrap().view.clean_zoom = Some(zoom);
+            self.t.photo.as_mut().unwrap().clean_zoom = Some(zoom);
         }
         self.t.fit = Fit::Free;
         self.t.zoom = zoom;
@@ -892,18 +870,19 @@ impl Reader {
 
     fn photo_fit_now(&mut self, cx: &mut Context<Self>) {
         self.zoom_glide = None;
-        self.t.photo.as_mut().unwrap().view.clean_zoom = None;
+        self.t.photo.as_mut().unwrap().clean_zoom = None;
         self.t.fit = Fit::Page;
         self.t.scroll = (0., 0.);
         self.t.target = None;
         self.t.anchor = None;
         if self.clean && !self.clean_zone {
-            self.zoom_paper(None);
+            self.zoom_paper(None, cx);
         }
         cx.notify();
     }
 
     pub(super) fn photo_rotate(&mut self, by: i8, cx: &mut Context<Self>) {
+        if !self.photo_ready() { return; }
         // (a glide lands first: the turn is about the middle of where it was going)
         let view = self.zoom_glide.as_ref().map(|g| g.to).or_else(|| self.photo_view_now());
         self.finish_glide();
@@ -914,6 +893,7 @@ impl Reader {
             self.t.anchor = Some(Anchor { page: 0, fx: f64::from(pos.0), fy: f64::from(pos.1), view_x: vw / 2., view_y: vh / 2. });
         }
         self.t.rot = (self.t.rot as i8 + by).rem_euclid(4) as u8;
+        self.show_rotation_action(cx);
         self.clean_shape = None;
         cx.notify();
     }
@@ -1007,22 +987,29 @@ impl Reader {
                 } else {
                     ("right", "photo-right")
                 };
+                let arrow_tile = t.hover_tile(false, true);
                 let button = div()
                     .id(edge)
                     .occlude()
+                    .relative()
                     .size(px(36.))
                     .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(with_alpha(t.pill, 0.94))
+                    .bg(t.pill)
                     .border_1()
                     .border_color(t.stroke2)
                     .opacity(0.)
                     .group_hover(edge, |s| s.opacity(1.))
                     .hover(|s| s.opacity(1.))
                     .cursor(CursorStyle::PointingHand)
-                    .child(icon(name, 19., t.text))
+                    // (the glowing tile inside the round button, its arrow in the tile's ink: D21)
+                    .child(
+                        div().absolute().inset_0().rounded_full().group(crate::theme::TILE_GROUP).flex().items_center().justify_center()
+                            .hover(move |s| arrow_tile.on(s))
+                            .child(icon(name, 19., t.text)),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.photo_step(dir, cx)));
                 Some(
@@ -1046,7 +1033,7 @@ impl Reader {
             .collect()
     }
 
-    pub(super) fn photo_error(&self, t: &Theme) -> Option<AnyElement> {
+    pub(super) fn photo_error(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.t.photo.as_ref()?.error.clone()?;
         Some(
             div()
@@ -1057,11 +1044,16 @@ impl Reader {
                 .items_center()
                 .justify_center()
                 .px(px(22.))
+                // (D23: the failure in red with the warning sign, the reason below it)
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
                         .font_family(DISPLAY_FONT)
-                        .text_size(px(19.))
-                        .text_color(t.text)
+                        .text_size(px(20.))
+                        .text_color(t.err)
+                        .child(icon("warn", 20., t.err))
                         .child("Couldn’t open this image"),
                 )
                 .child(
@@ -1073,12 +1065,17 @@ impl Reader {
                         .text_color(t.text2)
                         .child(message),
                 )
+                // what to do next (section 14): another copy, or another file
+                .child(div().mt(px(4.)).max_w(px(430.)).text_center().text_size(px(13.)).text_color(t.text2)
+                    .child("Try another copy of it, or open a different file."))
+                .child(div().mt(px(16.)).child(self.primary_button("photo-open-other", "Open a file", t, cx)))
                 .into_any_element(),
         )
     }
 
     pub(super) fn photo_sheet_list(
         &mut self,
+        flown: bool,
         t: &Theme,
         scale: f32,
         width: f32,
@@ -1095,38 +1092,30 @@ impl Reader {
                 .scroll_to_item(p.index, ScrollStrategy::Center);
         }
         let theme = t.clone();
-        let requests = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let collected = requests.clone();
+        let rows = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let collected = rows.clone();
         let id = self.t.doc_id;
+        let edge = (width * scale).ceil().clamp(48., 256.) as u32;
         let reader = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = reader.update(cx, |r, _| {
-                if r.t.doc_id != id || !r.settings.thumbnails || r.t.side.t == 0.0 {
+                if r.t.doc_id != id || !r.settings.thumbnails || r.t.side.t == 0.0
+                    || (r.flown_out() || r.sidebar_docked()) != flown {
                     return;
                 }
-                let Some(photo) = &mut r.t.photo else { return };
-                let mut paths = std::mem::take(&mut *collected.borrow_mut());
-                paths.sort();
-                paths.dedup();
-                if paths.len() != photo.thumb_pending.len()
-                    || paths.iter().any(|path| !photo.thumb_pending.contains(path))
-                {
-                    photo.thumb_pending = paths.iter().cloned().collect();
-                    if let Some(worker) = &r.photo_worker {
-                        worker.thumbnails(
-                            id,
-                            paths,
-                            (width * scale).ceil().clamp(48., 256.) as u32,
-                        );
-                    }
+                let (Some(photo), Some(worker)) = (&mut r.t.photo, &r.photo_worker) else { return };
+                let visible = std::mem::take(&mut *collected.borrow_mut());
+                if let Some(paths) = photo.thumbs.requests(&photo.folder, visible, edge, &mut r.to_drop) {
+                    worker.thumbnails(id, paths, edge);
                 }
             });
         });
         uniform_list(
             "folder-sheets",
             p.folder.len(),
-            cx.processor(move |r, range, _, cx| {
-                r.photo_sheet_rows(range, width, &theme, &mut requests.borrow_mut(), cx)
+            cx.processor(move |r, range: std::ops::Range<usize>, _, cx| {
+                rows.borrow_mut().extend(range.clone());
+                r.photo_sheet_rows(range, width, &theme, cx)
             }),
         )
         .track_scroll(self.t.side.pages.clone())
@@ -1139,36 +1128,22 @@ impl Reader {
         range: std::ops::Range<usize>,
         width: f32,
         t: &Theme,
-        missing: &mut Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let Some(p) = &mut self.t.photo else {
             return vec![];
         };
         let range = range.start.min(p.folder.len())..range.end.min(p.folder.len());
-        let row_h = width.min(93.) + 7.;
+        // (9 px between photos: room for the plate, 4 beyond the photo, DESIGN-NOTES)
+        let row_h = width.min(93.) + 9.;
         let mut rows = Vec::with_capacity(range.len());
-        if range.len() > 1 && p.thumbs.len() > 48 {
-            let nearby =
-                &p.folder[range.start.saturating_sub(8)..(range.end + 8).min(p.folder.len())];
-            p.thumbs.retain(|path, image| {
-                let keep = nearby.contains(path);
-                if !keep {
-                    self.to_drop.push(image.clone());
-                }
-                keep
-            });
-        }
         for i in range {
             let path = &p.folder[i];
-            let image = p.thumbs.get(path).cloned();
-            if image.is_none() && !p.view.failed_thumbs.contains(path) {
-                missing.push(path.clone());
-            }
+            let image = p.thumbs.get(path);
             let (w, h) = image.as_ref().map_or((width * 0.75, row_h * 0.68), |im| {
                 let s = im.size(0);
                 let scale =
-                    (width / s.width.0.max(1) as f32).min((row_h - 7.) / s.height.0.max(1) as f32);
+                    (width / s.width.0.max(1) as f32).min((row_h - 9.) / s.height.0.max(1) as f32);
                 (
                     (s.width.0 as f32 * scale).round().max(1.),
                     (s.height.0 as f32 * scale).round().max(1.),
@@ -1191,19 +1166,18 @@ impl Reader {
                     spread_radius: px(0.),
                 }])
                 .when_some(image, |d, im| d.child(img(im).size_full().rounded(radius)))
-                .when(current, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(radius)
-                            .border_1()
-                            .border_color(t.accent_fg),
-                    )
-                })
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.go_photo(i, cx)));
+            // the photo shown on the quiet in-use plate, the one under the pointer on the hover
+            // tile (as the pages' sheets; narrower here, where rows are 9 px apart)
+            let lit = t.hover_tile(false, true);
+            let plate = div()
+                .p(px(4.))
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
+                .when(current, |d| t.in_use_tile().on(d))
+                .when(!current, |d| d.hover(move |s| lit.on(s)))
+                .child(tile);
             rows.push(
                 div()
                     .w_full()
@@ -1211,7 +1185,7 @@ impl Reader {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(tile)
+                    .child(plate)
                     .into_any_element(),
             );
         }

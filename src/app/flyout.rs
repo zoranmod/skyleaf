@@ -1,4 +1,4 @@
-//! The clean reader's owned, nonactivating thumbnail window.
+//! The reader's owned, nonactivating thumbnail window.
 
 use std::cell::Cell;
 use std::num::NonZeroIsize;
@@ -21,16 +21,23 @@ use super::*;
 
 const GAP: f32 = 4.0;
 
-/// Put the whole panel inside the chosen work area, including when the reader is partly off-screen.
+/// Prefer the same monitor. Never squeeze or partially cover a sheet to make it fit.
 fn beside(paper: RECT, work: RECT, width: i32, gap: i32) -> Option<RECT> {
-    let right = (paper.left - gap).min(work.right);
-    let left = right - width;
     let height = (paper.bottom - paper.top).min(work.bottom - work.top);
-    if left < work.left || width < 1 || height < 1 {
+    if width < 1 || height < 1 || work.right - work.left < width {
         return None;
     }
+    let left_edge = (paper.left - gap).min(work.right);
+    let right_edge = (paper.right + gap).max(work.left);
+    let left = if left_edge - width >= work.left {
+        left_edge - width
+    } else if right_edge + width <= work.right {
+        right_edge
+    } else {
+        return None;
+    };
     let top = paper.top.clamp(work.top, work.bottom - height);
-    Some(RECT { left, top, right, bottom: top + height })
+    Some(RECT { left, top, right: left + width, bottom: top + height })
 }
 
 fn work_rect(monitor: HMONITOR) -> Option<RECT> {
@@ -38,14 +45,19 @@ fn work_rect(monitor: HMONITOR) -> Option<RECT> {
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info.rcWork)
 }
 
-fn popup_bounds(owner: HWND, scale: f32) -> Option<(RECT, f32)> {
+struct Placement {
+    rect: RECT,
+    scale: f32,
+    right: bool,
+}
+
+fn popup_bounds(owner: HWND, window: &Window) -> Option<Placement> {
+    if window.is_fullscreen() || window.is_maximized() {
+        return None;
+    }
+    let scale = window.scale_factor();
     unsafe {
         if IsIconic(owner).as_bool() || !IsWindowVisible(owner).as_bool() {
-            return None;
-        }
-        // GPUI's non-composition swap chain ignores pixel alpha. Draw directly over the paper
-        // in that configuration, where the empty space can still be genuinely transparent.
-        if GetWindowLongPtrW(owner, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP.0 as isize == 0 {
             return None;
         }
         let mut client = RECT::default();
@@ -55,26 +67,36 @@ fn popup_bounds(owner: HWND, scale: f32) -> Option<(RECT, f32)> {
         let paper = RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom };
         let main_monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
         let main_work = work_rect(main_monitor)?;
-        let width = (thumbnail_strip::WIDTH * scale).round() as i32;
         let gap = (GAP * scale).round() as i32;
-        if let Some(rect) = beside(paper, main_work, width, gap) {
-            return Some((rect, scale));
+        let place = |work, scale: f32| {
+            let width = (thumbnail_strip::WIDTH * scale).round() as i32;
+            let rect = beside(paper, work, width, gap)?;
+            Some(Placement { rect, scale, right: rect.left >= paper.right })
+        };
+        if let Some(bounds) = place(main_work, scale) {
+            return Some(bounds);
         }
-        // The window may have reached the left of its monitor but still have a screen beside it.
-        let probe = POINT { x: paper.left - gap - width, y: origin.y + client.bottom / 2 };
-        let other = MonitorFromPoint(probe, MONITOR_DEFAULTTONULL);
-        if other.is_invalid() || other == main_monitor {
-            return None;
+        // A snapped window can have another monitor on either side. Measure the
+        // strip at that monitor's DPI and keep the whole strip on one display.
+        for x in [paper.left.min(main_work.left) - 1, paper.right.max(main_work.right)] {
+            let other = MonitorFromPoint(POINT { x, y: origin.y + client.bottom / 2 }, MONITOR_DEFAULTTONULL);
+            if other.is_invalid() || other == main_monitor { continue; }
+            let (mut dpi_x, mut dpi_y) = (96, 96);
+            if let Some(work) = work_rect(other)
+                && GetDpiForMonitor(other, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && let Some(bounds) = place(work, dpi_x as f32 / 96.0)
+            {
+                return Some(bounds);
+            }
         }
-        let (mut dpi_x, mut dpi_y) = (96, 96);
-        GetDpiForMonitor(other, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
-        let scale = dpi_x as f32 / 96.0;
-        beside(paper, work_rect(other)?, (thumbnail_strip::WIDTH * scale).round() as i32, gap).map(|rect| (rect, scale))
+        None
     }
 }
 
 pub(super) struct FlyoutSession {
     bounds: Cell<RECT>,
+    right: Cell<bool>,
+    opaque: bool,
     placed: Cell<RECT>,
     moving: Cell<bool>,
     hwnd: Cell<Option<HWND>>,
@@ -166,9 +188,7 @@ impl Flyout {
         let _ = self.reader.update(cx, |r, cx| {
             if r.flyout.as_ref().is_some_and(|s| Rc::ptr_eq(s, &state)) {
                 r.flyout = None;
-                r.t.side.hovered = false;
-                r.t.side.t = 0.0;
-                r.t.side.target = 0.0;
+                r.hide_side();
                 cx.notify();
             }
         });
@@ -192,7 +212,13 @@ impl Render for Flyout {
                     r.side_hover(hovered, cx);
                 }
                 let theme = r.theme();
-                Some(r.clean_thumbnail_strip(&theme, scale, (viewport.width.into(), viewport.height.into()), true, cx))
+                theme.use_for_icons();
+                let strip = r.clean_thumbnail_strip(&theme, scale, (viewport.width.into(), viewport.height.into()), true, cx);
+                Some(if session.opaque {
+                    div().relative().size_full().bg(theme.bg).child(strip).into_any_element()
+                } else {
+                    strip
+                })
             })
         });
         div().id("flyout").relative().size_full().font_family(UI_FONT).text_size(px(13.0)).children(panel)
@@ -208,12 +234,29 @@ impl Reader {
         self.flyout.as_ref().is_some_and(|s| !s.failed.get())
     }
 
+    pub(super) fn flyout_right(&self) -> bool {
+        self.flyout.as_ref().is_some_and(|s| !s.failed.get() && s.right.get())
+    }
+
+    // Keep the usual left edge trigger. When the strip belongs on the right,
+    // the adjacent edge also opens it so there is no race across the document.
+    pub(super) fn right_edge_opens_strip(&self, window: &Window) -> bool {
+        if self.flyout.is_some() { return self.flyout_right(); }
+        popup_bounds(HWND(self.hwnd as *mut _), window).is_some_and(|p| p.right)
+    }
+
     pub(super) fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = HWND(self.hwnd as *mut _);
-        let want = self.settings.thumbnails && self.clean && (self.t.doc.is_some() || self.t.photo.is_some()) && self.t.side.t > 0.0 && !self.clean_controls_blocked();
-        let Some((mut rect, scale)) = want.then(|| popup_bounds(owner, window.scale_factor())).flatten() else {
+        let want = self.settings.thumbnails && !self.sidebar_docked() && self.t.side.t > 0.0
+            && (self.t.doc.is_some() || self.t.photo.is_some()) && !self.clean_controls_blocked();
+        let Some(Placement { mut rect, scale, right }) = want.then(|| popup_bounds(owner, window)).flatten() else {
             if let Some(state) = self.flyout.take() {
-                self.t.side.hovered = false;
+                if self.t.side.hovered {
+                    self.t.side.hovered = false;
+                    if want && !self.t.side.held && self.t.side.target > 0.0 {
+                        self.poke_side(cx);
+                    }
+                }
                 if let Some(handle) = state.window.get() {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
@@ -230,6 +273,7 @@ impl Reader {
         let page = self.t.photo.as_ref().map_or_else(|| self.current_page(), |p| p.index);
         let progress = (self.t.side.t * 255.0).round() as u8;
         if let Some(state) = &self.flyout {
+            state.right.set(right);
             state.follow(owner, rect, cx);
             // GPUI tracks Reader notifications for thumbnail arrivals, theme and tab changes.
             // Animation frames on the main window do not notify the auxiliary window.
@@ -245,6 +289,10 @@ impl Reader {
         }
         let state = Rc::new(FlyoutSession {
             bounds: Cell::new(rect),
+            right: Cell::new(right),
+            // Without DirectComposition the swap chain ignores alpha. Use a
+            // solid themed panel outside the document rather than a black box.
+            opaque: unsafe { GetWindowLongPtrW(owner, GWL_EXSTYLE) } & WS_EX_NOREDIRECTIONBITMAP.0 as isize == 0,
             placed: Cell::new(rect),
             moving: Cell::new(false),
             hwnd: Cell::new(None),
@@ -258,7 +306,7 @@ impl Reader {
         let parent = WindowHandle::<Reader>::new(window.window_handle().window_id());
         cx.defer(move |cx| {
             let (Some(state), Ok(reader)) = (pending.upgrade(), parent.entity(cx)) else { return };
-            if !reader.read(cx).settings.thumbnails || !reader.read(cx).clean { return; }
+            if !reader.read(cx).settings.thumbnails || reader.read(cx).sidebar_docked() { return; }
             let Some(native_owner) = NonZeroIsize::new(owner.0 as isize) else { return };
             let r = state.bounds.get();
             let bounds = Bounds::new(
@@ -274,7 +322,11 @@ impl Reader {
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                window_background: if state.opaque {
+                    gpui::WindowBackgroundAppearance::Opaque
+                } else {
+                    gpui::WindowBackgroundAppearance::Transparent
+                },
                 ..Default::default()
             };
             let result = cx.open_window(options, |w, cx| cx.new(|cx| Flyout::new(&reader, &state, w, cx)));
@@ -298,11 +350,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exact_fit_includes_the_gap_and_left_wins_ties() {
+        let work = RECT { left: -1000, top: 24, right: 0, bottom: 900 };
+        let paper = RECT { left: -872, top: 24, right: -128, bottom: 800 };
+        assert_eq!(beside(paper, work, 124, 4).unwrap().left, -1000);
+        let shifted = RECT { left: -873, ..paper };
+        assert_eq!(beside(shifted, work, 124, 4).unwrap().left, -124);
+        assert!(beside(RECT { right: -127, ..shifted }, work, 124, 4).is_none());
+        assert!(beside(work, work, 124, 4).is_none());
+        assert!(beside(paper, work, 186, 6).is_none());
+    }
+
+    #[test]
     fn panel_uses_monitor_work_area_and_never_overlaps_the_paper() {
         let paper = RECT { left: 30, top: -80, right: 630, bottom: 740 };
         let right = RECT { left: 0, top: 0, right: 1600, bottom: 850 };
         let left = RECT { left: -1920, top: 0, right: 0, bottom: 700 };
-        assert_eq!(beside(paper, right, 210, 10), None);
+        assert_eq!(beside(paper, right, 210, 10), Some(RECT { left: 640, top: 0, right: 850, bottom: 820 }));
         assert_eq!(beside(paper, left, 168, 10), Some(RECT { left: -168, top: 0, right: 0, bottom: 700 }));
         let moved = RECT { left: 400, top: 570, right: 1000, bottom: 1000 };
         assert_eq!(beside(moved, right, 210, 10), Some(RECT { left: 180, top: 420, right: 390, bottom: 850 }));

@@ -212,43 +212,56 @@ impl Layer {
 /// PDFium's characters as Rust chars, one per PDFium character (so positions stay PDFium's).
 /// On Windows PDFium gives UTF-16 units: a surrogate pair (an emoji, a maths letter) becomes the
 /// character followed by U+FFFF, a filler that `clean` drops; a lone surrogate becomes a space.
-pub fn decode_units(units: &[u32]) -> Vec<char> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut i = 0;
-    while i < units.len() {
-        let u = units[i];
-        if (0xD800..0xDC00).contains(&u) && units.get(i + 1).is_some_and(|v| (0xDC00..0xE000).contains(v)) {
-            let c = 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00);
-            out.push(char::from_u32(c).unwrap_or(' '));
-            out.push('\u{FFFF}');
-            i += 2;
-            continue;
+pub fn decode_units(n: usize, mut unit: impl FnMut(usize) -> u32) -> impl ExactSizeIterator<Item = char> {
+    let mut filler = false;
+    (0..n).map(move |i| {
+        if std::mem::take(&mut filler) { return '\u{FFFF}'; }
+        let u = unit(i);
+        if (0xD800..0xDC00).contains(&u) && i + 1 < n {
+            let low = unit(i + 1);
+            if (0xDC00..0xE000).contains(&low) {
+                filler = true;
+                let scalar = 0x10000 + ((u - 0xD800) << 10) + low - 0xDC00;
+                return char::from_u32(scalar).unwrap_or(' ');
+            }
         }
-        out.push(char::from_u32(u).unwrap_or(' '));
-        i += 1;
-    }
-    out
+        char::from_u32(u).unwrap_or(' ')
+    })
 }
 
-/// Text as it goes to the clipboard: Windows line breaks, PDFium's hyphen markers as '-', other
-/// control characters dropped, trailing spaces of each line trimmed.
+/// Emit CRLF between lines, trim trailing space and drop PDFium filler.
+/// Track where to trim so that no second copy or list of lines is needed.
 pub fn clean(chars: impl IntoIterator<Item = char>) -> String {
-    let mut s = String::new();
-    let mut prev = '\0';
-    for c in chars {
-        match c {
-            '\r' => s.push_str("\r\n"),
-            '\n' if prev == '\r' => {}
-            '\n' => s.push_str("\r\n"),
-            '\u{2}' | '\u{FFFE}' => s.push('-'),
-            '\u{FFFF}' => {}
-            '\t' => s.push('\t'),
-            c if c.is_control() => {}
-            c => s.push(c),
-        }
-        prev = c;
+    let chars = chars.into_iter();
+    let mut s = String::with_capacity(chars.size_hint().0);
+    let mut end = 0;
+    let mut after_break = false;
+    let mut cr = false;
+    for raw in chars {
+        let paired = cr && raw == '\n';
+        cr = raw == '\r';
+        let c = match raw {
+            '\n' if paired => continue,
+            '\r' | '\n' => {
+                s.truncate(end);
+                s.push_str("\r\n");
+                end = s.len();
+                after_break = true;
+                continue;
+            }
+            '\u{2}' | '\u{FFFE}' => '-',
+            '\u{FFFF}' => continue,
+            '\t' => '\t',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        s.push(c);
+        if !c.is_whitespace() { end = s.len(); }
+        after_break = false;
     }
-    s.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\r\n")
+    // Like str::lines, ignore one final line terminator.
+    s.truncate(if after_break { end - 2 } else { end });
+    s
 }
 
 /// Only these schemes are opened from a PDF (no files, scripts or programs).
@@ -330,9 +343,25 @@ mod tests {
     fn utf16_units_stay_one_per_character() {
         // "a😀b" as UTF-16: a, high, low, b — four PDFium characters, four chars, copied whole
         let units = [0x61, 0xD83D, 0xDE00, 0x62, 0xD800];
-        let chars = decode_units(&units);
+        let chars: Vec<_> = decode_units(units.len(), |i| units[i]).collect();
         assert_eq!(chars, vec!['a', '😀', '\u{FFFF}', 'b', ' ']);
         assert_eq!(clean(chars), "a😀b");
+    }
+
+    #[test]
+    fn streaming_text_keeps_line_positions_and_trims_one_final_terminator() {
+        for (raw, expected) in [
+            ("", ""), ("\r\n", ""), ("\r\n\r\n", "\r\n"),
+            ("a \t\r\n   ", "a\r\n"), ("a\n\u{FFFF}", "a"),
+            ("č\u{2003}\t\n😀\r\n", "č\r\n😀"), ("\r\u{7}\n", "\r\n"),
+            ("word\u{FFFE}\nnext", "word-\r\nnext"),
+        ] {
+            assert_eq!(clean(raw.chars()), expected);
+        }
+        let raw = [0xdc00, 0xd83d, 0xd83d, 0xde00, 0x1f600, 0x110000];
+        let chars = decode_units(raw.len(), |i| raw[i]);
+        assert_eq!(chars.len(), raw.len());
+        assert_eq!(chars.collect::<String>(), "  😀\u{FFFF}😀 ");
     }
 
     #[test]

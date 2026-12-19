@@ -92,7 +92,17 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
+        // Skyleaf: DirectWrite's shared factory and system font collection are
+        // independent of D3D. Overlap enumeration with driver startup, keeping
+        // the device, UI, OLE and all context operations on the main thread.
+        let fonts = std::thread::Builder::new()
+            .name("DirectWrite fonts".into())
+            .spawn(DirectWriteTextSystem::system_fonts);
         let directx_devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let fonts = match fonts {
+            Ok(task) => task.join().map_err(|_| anyhow!("DirectWrite initialization failed"))?,
+            Err(_) => DirectWriteTextSystem::system_fonts(),
+        }.context("Loading system fonts")?;
         let (main_sender, main_receiver) = flume::unbounded::<Runnable>();
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -101,7 +111,7 @@ impl WindowsPlatform {
         };
         let raw_window_handles = Arc::new(RwLock::new(SmallVec::new()));
         let text_system = Arc::new(
-            DirectWriteTextSystem::new(&directx_devices)
+            DirectWriteTextSystem::new(&directx_devices, fonts)
                 .context("Error creating DirectWriteTextSystem")?,
         );
         register_platform_window_class();
@@ -128,8 +138,8 @@ impl WindowsPlatform {
                 Some(&context as *const _ as *const _),
             )
         };
-        let inner = context.inner.take().unwrap()?;
-        let handle = result?;
+        let handle = result.context("Creating the platform message window")?;
+        let inner = context.inner.take().context("Initializing the platform message window")??;
         let dispatcher = Arc::new(WindowsDispatcher::new(
             main_sender,
             handle,

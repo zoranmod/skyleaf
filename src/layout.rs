@@ -44,14 +44,20 @@ fn dev(v: f32, scale: f32) -> i32 {
 }
 
 /// Pages one under another, each centred; `view_w` is the viewport's width in device pixels.
+#[cfg(test)]
 pub fn layout(pts: &[(f32, f32)], zoom: f32, scale: f32, view_w: i32) -> Layout {
+    column(pts, false, pts.iter().map(|p| p.0).fold(0., f32::max), zoom, scale, view_w)
+}
+
+/// Use the dimensions recorded at open time. Only the final page boxes need storage.
+pub fn column(pts: &[(f32, f32)], rotated: bool, widest_pt: f32, zoom: f32, scale: f32, view_w: i32) -> Layout {
     let (gap, side, top, bottom) = (dev(GAP, scale), dev(SIDE, scale), dev(TOP, scale), dev(BOTTOM, scale));
-    let sizes: Vec<(i32, i32)> = pts.iter().map(|&p| page_px(p, zoom, scale)).collect();
-    let widest = sizes.iter().map(|s| s.0).max().unwrap_or(0);
+    let widest = if pts.is_empty() { 0 } else { page_px((widest_pt, 0.), zoom, scale).0 };
     let width = (widest + 2 * side).max(view_w);
     let mut y = top;
-    let mut pages = Vec::with_capacity(sizes.len());
-    for (w, h) in sizes {
+    let mut pages = Vec::with_capacity(pts.len());
+    for &(pw, ph) in pts {
+        let (w, h) = page_px(if rotated { (ph, pw) } else { (pw, ph) }, zoom, scale);
         pages.push(PageBox { x: (width - w) / 2, y, w, h });
         y = y.saturating_add(h).saturating_add(gap);
     }
@@ -250,6 +256,17 @@ mod tests {
         assert_eq!(page_px(A4, 1.0, 1.0), (793, 1123));
         assert_eq!(page_px(A4, 1.0, 1.5), (1190, 1684));
         assert_eq!(page_px(A4, 0.0001, 1.0), (1, 1));
+    }
+
+    #[test]
+    fn rotated_column_matches_pre_rotated_points() {
+        let pts = [A4, (842., 595.), (300., 900.)];
+        let swapped = pts.map(|(w, h)| (h, w));
+        for scale in [1., 1.25, 1.5, 2.] {
+            for zoom in [MIN_ZOOM, 0.93, 1.0, MAX_ZOOM] {
+                assert_eq!(column(&pts, true, 900., zoom, scale, 973), layout(&swapped, zoom, scale, 973));
+            }
+        }
     }
 
     #[test]

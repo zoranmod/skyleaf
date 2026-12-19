@@ -1,7 +1,8 @@
 //! A sheet plan shared by the Explorer print dialog, its preview, and the printer.
 //! Coordinates are device pixels relative to the hardware-printable rectangle.
 use super::{Api, Document};
-use crate::photo::{self, Region};
+use crate::forms::FileStamp;
+use crate::photo::{self, PrintImage, Region};
 use crate::printers::{Paper, Setup};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,7 +46,7 @@ impl Layout {
 
 #[derive(Clone)]
 pub enum Kind {
-    Pdf(Vec<(f32, f32)>),
+    Pdf(crate::pdf::PageSizes),
     Photo { size: (u32, u32), turns: u8 },
 }
 pub struct Source {
@@ -70,59 +71,48 @@ impl Source {
         matches!(self.kind, Kind::Pdf(_))
     }
 }
-struct Loaded<'a> {
-    api: &'a Api,
-    doc: Option<Document>,
-}
-impl<'a> Loaded<'a> {
-    fn open(api: Option<&'a Api>, path: &Path) -> Result<Self, String> {
-        let api = api.ok_or_else(|| "The PDF engine couldn't be loaded.".to_owned())?;
-        let doc = Document::open(api, path, None).map_err(|e| {
-            format!(
-                "{}: {}",
-                path.display(),
-                if e == crate::pdf::OpenError::Password {
-                    "Open this PDF in Skyleaf and enter its password before printing.".into()
-                } else {
-                    e.detail()
-                }
-            )
-        })?;
-        let loaded = Self {
-            api,
-            doc: Some(doc),
-        };
-        if !loaded.doc.as_ref().unwrap().can_print {
-            return Err(format!("{} does not allow printing.", path.display()));
-        }
-        Ok(loaded)
+fn open_pdf<'a>(api: Option<&'a Api>, path: &Path, expected: FileStamp) -> Result<Document<'a>, String> {
+    let api = api.ok_or_else(|| "The PDF engine couldn't be loaded.".to_owned())?;
+    let doc = Document::open(api, path, None).map_err(|e| {
+        format!(
+            "{}: {}",
+            path.display(),
+            if e == crate::pdf::OpenError::Password {
+                "Open this PDF in Skyleaf and enter its password before printing.".into()
+            } else {
+                e.detail()
+            }
+        )
+    })?;
+    if doc.stamp != Some(expected) {
+        return Err("The PDF changed. Reopen it before printing.".into());
     }
-}
-impl Drop for Loaded<'_> {
-    fn drop(&mut self) {
-        if let Some(d) = self.doc.take() {
-            d.close(self.api)
-        }
+    if !doc.can_print {
+        return Err(format!("{} does not allow printing.", path.display()));
     }
+    Ok(doc)
 }
 
 pub fn inspect(
     api: Option<&Api>,
     paths: Vec<PathBuf>,
     turns: u8,
+    displayed: Option<FileStamp>,
 ) -> Result<Arc<Vec<Source>>, String> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let before = stamp(&path)?;
+        if displayed.is_some_and(|expected| before != expected) {
+            return Err("The photo on disk changed. Reopen it before printing.".into());
+        }
         let kind = if photo::is_photo(&path) {
             Kind::Photo {
-                size: photo::print_dimensions(&path)
+                size: PrintImage::open(&path, before).map(|image| image.size())
                     .map_err(|e| format!("{}: {e}", path.display()))?,
                 turns,
             }
         } else {
-            let mut loaded = Loaded::open(api, &path)?;
-            Kind::Pdf(std::mem::take(&mut loaded.doc.as_mut().unwrap().pages))
+            Kind::Pdf(open_pdf(api, &path, before)?.pages.clone())
         };
         let file = Source {
             path,
@@ -347,12 +337,15 @@ impl Plan {
                     turned = frames(self.layout, paper).ok()?;
                     &turned
                 };
-                let mut out = Vec::with_capacity(slots.len());
+                // Respect the preview's page breaks if ResetDC reports new
+                // margins. Extra slots would duplicate the next sheet, fewer
+                // could silently drop pictures in the middle of the job.
+                let first = local * self.slots.len();
+                let count = (run.count * self.copies as usize - first).min(self.slots.len());
+                let slots = slots.get(..count)?;
+                let mut out = Vec::with_capacity(count);
                 for (j, &slot) in slots.iter().enumerate() {
-                    let index = (local * self.slots.len() + j) / self.copies as usize;
-                    if index >= run.count {
-                        break;
-                    }
+                    let index = (first + j) / self.copies as usize;
                     let file = run.file + index;
                     let Kind::Photo { size, turns } = self.files[file].kind else {
                         return None;
@@ -441,8 +434,22 @@ fn picture(
     }
 }
 
+/// Copies of a photo occupy consecutive slots on the same sheet.
+fn with_photos(items: Vec<Picture>, files: &[Source], mut draw: impl FnMut(&PrintImage<'_>, Picture) -> Result<(), String>) -> Result<(), String> {
+    let mut items = items.into_iter().peekable();
+    while let Some(p) = items.next() {
+        let f = &files[p.file];
+        let image = PrintImage::open(&f.path, f.stamp)?;
+        draw(&image, p)?;
+        while let Some(copy) = items.next_if(|next| next.file == p.file) {
+            draw(&image, copy)?;
+        }
+    }
+    Ok(())
+}
+
 fn raster(
-    path: &Path,
+    image: &PrintImage<'_>,
     r: Region,
     turns: u8,
     target: (i32, i32),
@@ -456,7 +463,7 @@ fn raster(
         (f64::from(r.width) * k).ceil().max(1.) as u32,
         (f64::from(r.height) * k).ceil().max(1.) as u32,
     );
-    let (w, h, mut bytes) = photo::decode_print_region(path, turns, Some(r), Some(bound))?;
+    let (w, h, mut bytes) = image.region(turns, r, bound)?;
     super::white_pixels(&mut bytes, gray);
     Ok((w, h, bytes))
 }
@@ -497,15 +504,11 @@ pub fn preview(
         Sheet::Pdf(f, page, r, turn) => {
             let file = &plan.files[f];
             file.check()?;
-            let mut loaded = Loaded::open(api, &file.path)?;
-            let api = loaded.api;
+            let mut doc = open_pdf(api, &file.path, file.stamp)?;
             let (_, _, dw, dh) = rect(r);
-            let bytes = loaded
-                .doc
-                .as_mut()
-                .unwrap()
-                .printable(api)
-                .and_then(|d| d.render_page(api, page as u32, dw as i32, dh as i32, turn, gray))
+            let bytes = doc
+                .printable()
+                .and_then(|d| d.render_page(page as u32, dw as i32, dh as i32, turn, gray))
                 .ok_or("Couldn't preview this PDF page.")?;
             paste(
                 r,
@@ -513,17 +516,16 @@ pub fn preview(
             );
         }
         Sheet::Photos(items) => {
-            for p in items {
-                let f = &plan.files[p.file];
-                f.check()?;
+            with_photos(items, &plan.files, |image, p| {
                 let (_, _, dw, dh) = rect(p.dest);
                 let (iw, ih, bytes) =
-                    raster(&f.path, p.region, p.turns, (dw as i32, dh as i32), gray)?;
+                    raster(image, p.region, p.turns, (dw as i32, dh as i32), gray)?;
                 paste(
                     p.dest,
                     image::RgbaImage::from_raw(iw, ih, bytes).ok_or("Invalid photo preview.")?,
                 );
-            }
+                Ok(())
+            })?;
         }
     }
     Ok(canvas.into_raw())
@@ -543,7 +545,7 @@ impl Drop for Spool {
         }
     }
 }
-fn draw_photo(dc: HDC, path: &Path, p: Picture, gray: bool) -> Result<(), String> {
+fn draw_photo(dc: HDC, image: &PrintImage<'_>, p: Picture, gray: bool, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     let r = p.region;
     let dest = p.dest;
     let k = (f64::from(dest.w) / f64::from(r.width))
@@ -555,6 +557,9 @@ fn draw_photo(dc: HDC, path: &Path, p: Picture, gray: bool) -> Result<(), String
         .clamp(1., f64::from(r.height)) as u32;
     let edge = |v: u32| (f64::from(v) * f64::from(dest.h) / f64::from(r.height)).round() as i32;
     for start in (0..r.height).step_by(rows as usize) {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Printing was cancelled.".into());
+        }
         let end = start.saturating_add(rows).min(r.height);
         let top = edge(start);
         let dh = edge(end) - top;
@@ -566,7 +571,7 @@ fn draw_photo(dc: HDC, path: &Path, p: Picture, gray: bool) -> Result<(), String
             height: end - start,
             ..r
         };
-        let (w, h, bytes) = raster(path, band, p.turns, (dest.w, dh), gray)?;
+        let (w, h, bytes) = raster(image, band, p.turns, (dest.w, dh), gray)?;
         let bitmap = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -620,20 +625,8 @@ pub fn spool(
         dc: HDC(dc as *mut _),
         active: false,
     };
-    let actual =
-        Paper::from_dc(spool.dc).ok_or("The printer returned an invalid printable area.")?;
-    let adjusted = if actual != plan.paper {
-        Some(Plan::new(
-            plan.files.clone(),
-            actual,
-            plan.layout,
-            plan.crop,
-            plan.copies,
-        )?)
-    } else {
-        None
-    };
-    let plan = adjusted.as_ref().unwrap_or(plan);
+    // The real printable rectangle is measured on every sheet below.
+    // Replanning here would also discard an explicit orientation choice.
     let title = if plan.files.len() == 1 {
         plan.files[0]
             .path
@@ -661,7 +654,7 @@ pub fn spool(
         return Err("The print job was cancelled or the printer didn't accept it.".into());
     }
     spool.active = true;
-    let mut pdf: Option<(usize, Loaded<'_>)> = None;
+    let mut pdf: Option<(usize, Document<'_>)> = None;
     for number in 0..plan.sheets {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Printing was cancelled.".into());
@@ -672,7 +665,8 @@ pub fn spool(
         if on.landscape() != want && setup.reset_dc(spool.dc.0 as isize, color, want) {
             on = Paper::from_dc(spool.dc).ok_or("The printer returned an invalid printable area.")?;
         }
-        let sheet = plan.sheet_on(number, on).ok_or("This sheet is unavailable.")?;
+        let sheet = plan.sheet_on(number, on)
+            .ok_or("The printable area changed. Check the paper size and preview again.")?;
         if unsafe { StartPage(spool.dc) } <= 0 {
             return Err("The printer couldn't start a page.".into());
         }
@@ -682,18 +676,13 @@ pub fn spool(
                     drop(pdf.take());
                     let file = &plan.files[f];
                     file.check()?;
-                    pdf = Some((f, Loaded::open(api, &file.path)?));
+                    pdf = Some((f, open_pdf(api, &file.path, file.stamp)?));
                 }
-                let loaded = &mut pdf.as_mut().unwrap().1;
-                let api = loaded.api;
-                if !loaded
-                    .doc
-                    .as_mut()
-                    .unwrap()
-                    .printable(api)
+                let doc = &mut pdf.as_mut().unwrap().1;
+                if !doc
+                    .printable()
                     .is_some_and(|d| {
                         d.render_to_dc(
-                            api,
                             page as u32,
                             spool.dc.0,
                             r.x,
@@ -714,11 +703,7 @@ pub fn spool(
             }
             Sheet::Photos(items) => {
                 pdf = None;
-                for p in items {
-                    let f = &plan.files[p.file];
-                    f.check()?;
-                    draw_photo(spool.dc, &f.path, p, !color)?;
-                }
+                with_photos(items, &plan.files, |image, p| draw_photo(spool.dc, image, p, !color, cancel))?;
             }
         }
         if unsafe { EndPage(spool.dc) } <= 0 {
@@ -819,6 +804,31 @@ mod tests {
     }
 
     #[test]
+    fn driver_margin_changes_never_duplicate_or_skip_photos() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let stamp = stamp(&path).unwrap();
+        let files = Arc::new((0..5).map(|_| Source {
+            path: path.clone(),
+            kind: Kind::Photo { size: (600, 400), turns: 0 },
+            stamp,
+        }).collect());
+        let mut plan = Plan::new(files, paper(), Layout::Small, false, 1).unwrap();
+        assert_eq!(plan.sheets, 3);
+        plan.orient = Some(true);
+        let wider = Paper { size: (3300, 3400), printable: (20, 30, 3200, 3300), ..paper() };
+        let smaller = Paper { size: (1600, 1200), printable: (0, 0, 1600, 1200), ..paper() };
+        let mut seen = Vec::new();
+        for i in 0..plan.sheets {
+            assert!(plan.landscape_for(i));
+            let Some(Sheet::Photos(items)) = plan.sheet_on(i, wider) else { panic!() };
+            seen.extend(items.iter().map(|p| p.file));
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+        assert!(plan.sheet_on(0, smaller).is_none());
+        assert!(plan.sheet_on(2, smaller).is_some());
+    }
+
+    #[test]
     fn documents_break_photo_runs_and_preserve_page_and_copy_order() {
         let known = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let make = |kind| Source {
@@ -832,7 +842,7 @@ mod tests {
                 turns: 0,
             })
         };
-        let pdf = |pages| make(Kind::Pdf(vec![(72., 144.); pages]));
+        let pdf = |pages| make(Kind::Pdf(Arc::new(vec![(72., 144.); pages])));
         let files = Arc::new(vec![photo(), photo(), pdf(2), photo(), pdf(1)]);
         let plan = Plan::new(files, paper(), Layout::Four, false, 2).unwrap();
         assert_eq!(plan.sheets, 8);
@@ -866,7 +876,7 @@ mod tests {
         let api = Api::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let setup = Setup::load("Microsoft Print to PDF").unwrap();
         let paper = setup.paper().unwrap().oriented(false);
-        let files = inspect(Some(&api), vec![input], 0).unwrap();
+        let files = inspect(Some(&api), vec![input], 0, None).unwrap();
         let plan = Plan::new(files, paper, Layout::Full, false, 1).unwrap();
         assert!(plan.landscape_for(0) && !plan.landscape_for(1));
         assert!(plan.paper_for(0).landscape() && !plan.paper_for(1).landscape());
@@ -917,7 +927,7 @@ mod tests {
             );
             plan.sheets
         };
-        let files = inspect(Some(&api), names.iter().map(|n| input.join(n)).collect(), 0).unwrap();
+        let files = inspect(Some(&api), names.iter().map(|n| input.join(n)).collect(), 0, None).unwrap();
         assert_eq!(run("mixed", files, Layout::Four, false, 2, false), 8);
         let images = inspect(
             None,
@@ -926,6 +936,7 @@ mod tests {
                 .map(|n| input.join(n))
                 .collect(),
             0,
+            None,
         )
         .unwrap();
         for (name, layout, crop, gray) in [

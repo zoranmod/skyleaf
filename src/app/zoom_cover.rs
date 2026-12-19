@@ -7,19 +7,19 @@
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{
-    AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, ReleaseDC, SRCCOPY, SelectObject,
-};
+use windows::Win32::Graphics::Gdi::{AC_SRC_OVER, BLENDFUNCTION, GdiFlush};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, ULW_OPAQUE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetWindow, PW_RENDERFULLCONTENT,
+    RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, ULW_OPAQUE,
     UpdateLayeredWindow, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 use super::paper_window::{client_rect, height, width};
+use crate::dib::Dib;
 
 unsafe extern "system" fn cover_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
@@ -32,58 +32,9 @@ const DRAWN: Duration = Duration::from_millis(50);
 /// The cover goes after this long whatever happens.
 const MOST: Duration = Duration::from_millis(1500);
 
-/// A 32-bit top-down bitmap Windows can draw with, and its pixels.
-struct Dib {
-    dc: HDC,
-    bitmap: HBITMAP,
-    bits: *mut u32,
-    size: (i32, i32),
-}
-
-impl Dib {
-    fn new(w: i32, h: i32) -> Option<Self> {
-        unsafe {
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            if bits.is_null() {
-                let _ = DeleteObject(bitmap.into());
-                return None;
-            }
-            let dc = CreateCompatibleDC(None);
-            SelectObject(dc, bitmap.into());
-            Some(Self { dc, bitmap, bits: bits.cast(), size: (w, h) })
-        }
-    }
-
-    fn pixels(&mut self) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.size.0 * self.size.1) as usize) }
-    }
-}
-
-impl Drop for Dib {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(self.bitmap.into());
-        }
-    }
-}
-
 /// Stretches `src` (sw x sh) into `dst` (dw x dh), bilinear, on all the processor's cores: a
 /// few milliseconds for a screenful, where GDI's HALFTONE took twenty on the window's thread.
-fn stretch(src: &[u32], (sw, sh): (i32, i32), dst: &mut [u32], (dw, dh): (i32, i32)) {
+fn stretch(pool: Option<&gpui::BackgroundExecutor>, src: &[u32], (sw, sh): (i32, i32), dst: &mut [u32], (dw, dh): (i32, i32)) {
     // (for each column: the two source columns and the weight of the second, of 256)
     let axis = |from: i32, to: i32| -> Vec<(u32, u32, u32)> {
         let k = from as f32 / to as f32;
@@ -103,31 +54,39 @@ fn stretch(src: &[u32], (sw, sh): (i32, i32), dst: &mut [u32], (dw, dh): (i32, i
         let g = ((((a >> 8) & 0xff00ff) * (256 - f) + ((b >> 8) & 0xff00ff) * f) >> 8) & 0xff00ff;
         rb | (g << 8)
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
-    let band = (dh as usize).div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (n, chunk) in dst.chunks_mut(band * dw as usize).enumerate() {
-            let (cols, rows) = (&cols, &rows);
-            s.spawn(move || {
-                for (r, line) in chunk.chunks_mut(dw as usize).enumerate() {
-                    let (y0, y1, fy) = rows[n * band + r];
-                    let (top, bottom) = (&src[(y0 * sw as u32) as usize..], &src[(y1 * sw as u32) as usize..]);
-                    for (px, &(x0, x1, fx)) in line.iter_mut().zip(cols) {
-                        let t = lerp(top[x0 as usize], top[x1 as usize], fx);
-                        let b = lerp(bottom[x0 as usize], bottom[x1 as usize], fx);
-                        *px = lerp(t, b, fy);
-                    }
-                }
-            });
+    let paint = |first: usize, chunk: &mut [u32]| {
+        for (r, line) in chunk.chunks_exact_mut(dw as usize).enumerate() {
+            let (y0, y1, fy) = rows[first + r];
+            let (top, bottom) = (&src[y0 as usize * sw as usize..], &src[y1 as usize * sw as usize..]);
+            for (px, &(x0, x1, fx)) in line.iter_mut().zip(&cols) {
+                let t = lerp(top[x0 as usize], top[x1 as usize], fx);
+                let b = lerp(bottom[x0 as usize], bottom[x1 as usize], fx);
+                *px = lerp(t, b, fy);
+            }
         }
-    });
+    };
+    // GPUI already owns a Windows worker pool. Avoid creating and joining
+    // up to 16 OS threads on every wheel notch, especially for small photos.
+    let workers = pool.map_or(1, |p| p.num_cpus().clamp(1, 16)).min(dst.len().div_ceil(128 * 1024));
+    if let Some(pool) = pool.filter(|_| workers > 1) {
+        let band = (dh as usize).div_ceil(workers);
+        pool.block(pool.scoped(|scope| {
+            for (n, chunk) in dst.chunks_mut(band * dw as usize).enumerate() {
+                scope.spawn(async move { paint(n * band, chunk) });
+            }
+        }));
+    } else {
+        paint(0, dst);
+    }
 }
 
 pub(in crate::app) struct ZoomCover {
     cover: HWND,
+    owner: HWND,
+    document: u64,
+    rotation: u8,
     /// What the window showed when the zoom began.
-    snap: Vec<u32>,
-    snap_size: (i32, i32),
+    snap: Dib,
     /// Where the window is going, and when it was last told to.
     pub(super) target: RECT,
     last: Instant,
@@ -137,18 +96,17 @@ pub(in crate::app) struct ZoomCover {
 
 impl ZoomCover {
     /// Takes what the window's client area `client` shows now. None if Windows will not.
-    pub(super) fn start(owner: HWND, client: RECT) -> Option<Self> {
+    pub(super) fn start(owner: HWND, client: RECT, document: u64, rotation: u8) -> Option<Self> {
         let (w, h) = (width(client), height(client));
         if w <= 0 || h <= 0 {
             return None;
         }
-        let mut shot = Dib::new(w, h)?;
+        let shot = Dib::new(w, h)?;
         unsafe {
-            let screen = GetDC(None);
-            // (CAPTUREBLT: the window itself is layered while it is pinned)
-            let took = BitBlt(shot.dc, 0, 0, w, h, Some(screen), client.left, client.top, SRCCOPY | CAPTUREBLT).is_ok();
-            ReleaseDC(None, screen);
-            if !took {
+            // Only the reader's client. A desktop BitBlt also copies windows
+            // that happen to overlap the document, including other programs.
+            let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
+            if !PrintWindow(owner, shot.dc, flags).as_bool() || !GdiFlush().as_bool() {
                 return None;
             }
             let class = w!("SkyleafZoomCover");
@@ -172,24 +130,23 @@ impl ZoomCover {
                 None,
             )
             .ok()?;
-            let snap = shot.pixels().to_vec();
-            Some(Self { cover, snap, snap_size: (w, h), target: client, last: Instant::now(), there: None })
+            Some(Self { cover, owner, document, rotation, snap: shot, target: client, last: Instant::now(), there: None })
         }
     }
 
     /// Shows the picture stretched to `to` (screen pixels), at once. Call before the window is
     /// told to go there.
-    pub(super) fn show(&mut self, to: RECT) {
+    pub(super) fn show(&mut self, to: RECT, pool: &gpui::BackgroundExecutor) -> bool {
         let (w, h) = (width(to), height(to));
         let began = Instant::now();
-        let Some(mut frame) = (w > 0 && h > 0).then(|| Dib::new(w, h)).flatten() else { return };
-        stretch(&self.snap, self.snap_size, frame.pixels(), (w, h));
+        let Some(mut frame) = Dib::new(w, h) else { return false };
+        let source_size = self.snap.size;
+        stretch(Some(pool), self.snap.pixels(), source_size, frame.pixels(), (w, h));
         unsafe {
-            let screen = GetDC(None);
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 0 };
-            let _ = UpdateLayeredWindow(
+            if UpdateLayeredWindow(
                 self.cover,
-                Some(screen),
+                None,
                 Some(&POINT { x: to.left, y: to.top }),
                 Some(&SIZE { cx: w, cy: h }),
                 Some(frame.dc),
@@ -197,19 +154,26 @@ impl ZoomCover {
                 COLORREF(0),
                 Some(&blend),
                 ULW_OPAQUE,
-            );
+            ).is_err() {
+                return false;
+            }
             let _ = ShowWindow(self.cover, SW_SHOWNOACTIVATE);
-            ReleaseDC(None, screen);
         }
         crate::trace::zoom(|| format!("cover {w}x{h} in {:.2} ms", began.elapsed().as_secs_f64() * 1000.0));
         self.target = to;
         self.last = Instant::now();
         self.there = None;
+        true
     }
 
     /// Whether the cover can go now: the zoom has rested, and the window has been at its final
     /// size long enough to have been drawn there.
-    pub(super) fn done(&mut self, owner: HWND) -> bool {
+    pub(super) fn done(&mut self, document: u64, rotation: u8) -> bool {
+        // A quick Right Arrow or Rotate must not keep the previous frame
+        // on top while waiting for a size that no longer applies.
+        if self.document != document || self.rotation != rotation {
+            return true;
+        }
         let now = Instant::now();
         if now - self.last > MOST {
             return true;
@@ -217,7 +181,7 @@ impl ZoomCover {
         if now - self.last < REST {
             return false;
         }
-        if client_rect(owner) != Some(self.target) {
+        if client_rect(self.owner) != Some(self.target) {
             self.there = None;
             return false;
         }
@@ -233,7 +197,13 @@ impl ZoomCover {
 
 impl Drop for ZoomCover {
     fn drop(&mut self) {
-        let _ = unsafe { DestroyWindow(self.cover) };
+        // Owner teardown also destroys owned windows. The HWND can be
+        // invalid or reused before GPUI finally drops the view.
+        unsafe {
+            if GetWindow(self.cover, GW_OWNER).ok() == Some(self.owner) {
+                let _ = DestroyWindow(self.cover);
+            }
+        }
     }
 }
 
@@ -245,12 +215,12 @@ mod tests {
     fn stretch_keeps_flat_colour_and_corners() {
         let src = vec![0x00336699u32; 4 * 3];
         let mut dst = vec![0u32; 9 * 7];
-        stretch(&src, (4, 3), &mut dst, (9, 7));
+        stretch(None, &src, (4, 3), &mut dst, (9, 7));
         assert!(dst.iter().all(|&p| p == 0x00336699));
         // a two-pixel gradient: ends stay, the middle lies between
         let src = [0x00000000u32, 0x00fefefe];
         let mut dst = vec![0u32; 5];
-        stretch(&src, (2, 1), &mut dst, (5, 1));
+        stretch(None, &src, (2, 1), &mut dst, (5, 1));
         assert_eq!(dst[0], 0);
         assert_eq!(dst[4], 0x00fefefe);
         assert!(dst[2] > 0x00505050 && dst[2] < 0x00b0b0b0);

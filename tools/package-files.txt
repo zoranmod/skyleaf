@@ -1,0 +1,11 @@
+skyleaf.exe
+pdfium.dll
+skyleaf_thumbnail.dll
+skyleaf-thumbnail-worker.exe
+tools/register.ps1
+tools/thumbnail-registration.ps1
+README.txt
+LICENSE.txt
+licenses/gpui-LICENSE.txt
+licenses/rust-crates.txt
+licenses/pdfium/LICENSE.txt

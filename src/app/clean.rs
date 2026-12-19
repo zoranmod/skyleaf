@@ -22,13 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 
-/// How far a pinned window fades while the pointer is elsewhere (of 255).
-// (about nine tenths: the work beneath shows through a little, the page stays readable)
-const GHOST: u8 = 230;
 /// The grip shows while the pointer is this close to the top (logical px).
 const GRIP_ZONE: f32 = 56.0;
 /// The scroll line shows this long after a scroll, in clean view.
 const BAR_SHOWS: Duration = Duration::from_millis(1200);
+/// The scroll bar fades out over the last part of that (Preview's, about a second in all).
+pub(super) const BAR_FADE: Duration = Duration::from_millis(240);
 fn work_area(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -154,7 +153,7 @@ impl Reader {
     /// How tall the title bar is: none in clean view.
     pub(super) fn top_h(&self) -> f32 {
         if self.print_only { return 0.0 }
-        if self.clean && (self.paper_window.is_some() || self.paper_unavailable || (self.t.doc.is_none() && self.photo_native_size().is_none())) { 0.0 } else { TITLE_H }
+        if self.clean && (self.paper_window.is_some() || self.paper_unavailable || (self.t.doc.is_none() && self.photo_native_size().is_none())) { 0.0 } else { self.normal_title_h() }
     }
 
     /// The pages' margins in this view (none in clean view: the window is the paper).
@@ -213,18 +212,22 @@ impl Reader {
         }
         let Some(native) = self.paper_window.as_ref() else { return false };
         native.cancel();
-        let to = sheet.at(paper.0, paper.1, pb.w, work);
+        let to = if animate || docked {
+            sheet.at(paper.0, paper.1, pb.w, work)
+        } else {
+            sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32))
+        };
         self.clean_float_width = width(to) as f32 / self.scale;
         self.clean_undocking = false;
         self.clean_work_height = height(work);
         let paper_h = (width(to) as f64 * sheet.ratio).round().max(1.0) as i32;
         // If the new window reaches the work-area boundary before it reaches the paper,
         // extend the paper colour up/down to that boundary. Its ink stays exactly still.
-        let final_y = paper.1;
+        let final_y = if animate || docked { paper.1 } else { to.top };
         let last = self.photo_native_size().is_some() || self.t.doc.as_ref().is_some_and(|d| page + 1 == d.pages.len());
         self.clean_padding = (
-            if page == 0 { (paper.1 - to.top).clamp(0, height(to)) } else { 0 },
-            if last { (to.bottom.saturating_sub(paper.1.saturating_add(paper_h))).clamp(0, height(to)) } else { 0 },
+            if page == 0 { (final_y - to.top).clamp(0, height(to)) } else { 0 },
+            if last { (to.bottom.saturating_sub(final_y.saturating_add(paper_h))).clamp(0, height(to)) } else { 0 },
         );
         let entry_depth = if docked {
             ((reading_y - f64::from(pb.y)) / f64::from(pb.h)).clamp(0.0, 1.0)
@@ -300,12 +303,12 @@ impl Reader {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
         } else {
             // (the sidebar's column is back by the time the window is: the pages land beside it)
-            let column = if self.settings.sidebar && self.sidebar_fed() { (sidebar::COLUMN * before.scale).round() as i32 } else { 0 };
+            let column = if self.sidebar_open && self.sidebar_fed() { (sidebar::COLUMN * before.scale).round() as i32 } else { 0 };
             let room = width(to) - column;
             let left = column + self.split.filter(|s| !s.live_left).map_or(0, |s| (room as f32 * s.ratio).round() as i32);
             let pane_w = self.split.map_or(room, |s| (room as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);
             (to.left + left + (pane_w - last_width) / 2,
-             to.top + ((TITLE_H + layout::TOP) * before.scale).round() as i32 - (depth * target_h).round() as i32)
+             to.top + ((self.normal_title_h() + layout::TOP) * before.scale).round() as i32 - (depth * target_h).round() as i32)
         };
         native.paper(None);
         self.t.target = None;
@@ -317,13 +320,13 @@ impl Reader {
     }
 
     pub(super) fn toggle_clean(&mut self, cx: &mut Context<Self>) {
+        self.zoom_cover = None;
         // (a zoom's glide lands first: the window wraps round the page as it will be)
         self.finish_glide();
         self.finish_page_glide();
         self.paper_unavailable = false;
         self.reset_clean_controls();
-        self.more = false;
-        self.menu = None;
+        self.close_menus();
         self.hide_side();
         self.wanted.clear();
         if self.clean {
@@ -486,10 +489,12 @@ impl Reader {
             let pages = self.t.doc.as_ref().map_or(1, |d| d.pages.len());
             let page = self.t.restore.map(|(i, _)| i).filter(|i| *i < pages)
                 .or_else(|| self.t.layout.as_ref().map(|(_, l)| l.page_at(self.t.scroll.1.floor() as i32))).unwrap_or(0);
-            if let (Some((_, sheet)), Some(c), Some(work)) = (self.paper_geometry(page), client_rect(hwnd), work_area(hwnd)) {
+            if let (Some((_, sheet)), Some(work)) = (self.paper_geometry(page), work_area(hwnd)) {
                 self.clean_padding = (0, 0);
-                let width = self.photo_native_size().map_or(width(c), |(w, _)| width(c).min(w as i32));
-                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target: sheet.at(c.left, c.top, width, work),
+                let target = sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32));
+                self.clean_float_width = width(target) as f32 / self.scale;
+                native.paper(Some(sheet));
+                self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target,
                     requested: false, placement_started: None });
                 self.clean_work_height = height(work);
             }
@@ -564,13 +569,13 @@ impl Reader {
         (b.doc == self.t.doc_id).then(|| match b.fit { Fit::Width => Zoom::Width, Fit::Page => Zoom::Page, Fit::Free => Zoom::Fixed(b.zoom) })
     }
 
-    pub(super) fn zoom_paper(&self, new_zoom: Option<f32>) -> bool {
+    pub(super) fn zoom_paper(&mut self, new_zoom: Option<f32>, cx: &App) -> bool {
         let Some(native) = &self.paper_window else { return false };
         if !self.clean { return false }
         if self.clean_zone || native.shell_owns() || self.clean_moving() { return true }
         let hwnd = HWND(self.hwnd as *mut _);
         // (while a zoom's cover is up, the window is going where the cover is)
-        let base = self.zoom_cover.borrow().as_ref().map(|c| c.target).or_else(|| client_rect(hwnd));
+        let base = self.zoom_cover.as_ref().map(|c| c.target).or_else(|| client_rect(hwnd));
         if let (Some(c), Some(work), Some((unit,sheet))) = (base, work_area(hwnd), self.paper_geometry(self.current_page())) {
             let w = new_zoom.map_or_else(|| width(c).min((height(work) as f64 / sheet.ratio).round() as i32),
                 |z| (unit * z).round() as i32);
@@ -583,13 +588,14 @@ impl Reader {
             if to != c {
                 // A zoom step: the cover shows the new size at once, the window follows under it.
                 if new_zoom.is_some() {
-                    let mut cover = self.zoom_cover.borrow_mut();
-                    if cover.is_none() {
-                        *cover = ZoomCover::start(hwnd, c);
+                    if self.zoom_cover.is_none() {
+                        self.zoom_cover = ZoomCover::start(hwnd, c, self.t.doc_id, self.t.rot);
                     }
-                    if let Some(cover) = cover.as_mut() {
-                        cover.show(to);
+                    if self.zoom_cover.as_mut().is_some_and(|cover| !cover.show(to, cx.background_executor())) {
+                        self.zoom_cover = None;
                     }
+                } else {
+                    self.zoom_cover = None;
                 }
                 crate::trace::zoom(|| format!("window to {}x{}", width(to), height(to)));
                 native.post(Command::Client(to));
@@ -599,12 +605,12 @@ impl Reader {
     }
 
     /// Takes a zoom's cover away once the window under it has been drawn at its new size.
-    pub(super) fn step_zoom_cover(&self, window: &mut Window) {
-        let mut cover = self.zoom_cover.borrow_mut();
-        let Some(c) = cover.as_mut() else { return };
-        if c.done(HWND(self.hwnd as *mut _)) {
+    pub(super) fn step_zoom_cover(&mut self, window: &mut Window) {
+        if self.zoom_cover.is_none() { return; }
+        if !self.clean || self.clean_moving() || self.clean_controls_blocked() || self.clean_zone
+            || self.zoom_cover.as_mut().is_some_and(|c| c.done(self.t.doc_id, self.t.rot)) {
             crate::trace::zoom(|| "cover gone".into());
-            *cover = None;
+            self.zoom_cover = None;
         } else {
             window.request_animation_frame();
         }
@@ -619,34 +625,17 @@ impl Reader {
             return;
         }
         self.pinned = pinned;
-        if pinned && self.settings.ghost {
-            self.watch_pointer(cx);
-        } else {
-            self.release_alpha();
-        }
+        self.sync_pin_fade(cx);
         let text = if self.pinned { "Pinned on top" } else { "Unpinned" };
         self.show_toast(text.into(), cx);
     }
 
-    pub(super) fn toggle_ghost(&mut self, cx: &mut Context<Self>) {
-        self.settings.ghost = !self.settings.ghost;
+    pub(super) fn sync_pin_fade(&mut self, cx: &mut Context<Self>) {
         if self.pinned && self.settings.ghost {
             self.watch_pointer(cx);
         } else {
             self.release_alpha();
         }
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
-        let text = if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" };
-        self.show_toast(text.into(), cx);
-    }
-
-    pub(super) fn toggle_clean_start(&mut self, cx: &mut Context<Self>) {
-        self.settings.clean_start = !self.settings.clean_start;
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
-        let text = if self.settings.clean_start { "Opens in clean view" } else { "Opens with the title bar" };
-        self.show_toast(text.into(), cx);
     }
 
     /// Keep the layer through a fade cycle. The original window style returns on unpin.
@@ -734,7 +723,7 @@ impl Reader {
             self.clear_clean_hover(cx);
         }
         let locked = moving || self.drag.is_some() || self.clean_controls_blocked() || self.menu.is_some() || self.more;
-        let target = if self.pinned && self.settings.ghost && !locked && !over_main && !over_flyout { GHOST } else { 255 };
+        let target = if self.pinned && self.settings.ghost && !locked && !over_main && !over_flyout { ((u16::from(self.settings.pin_opacity) * 255 + 50) / 100) as u8 } else { 255 };
         if self.alpha != target {
             let speed = if target == 255 { 1650.0 } else { 950.0 };
             let step = (speed * dt).round().max(1.0) as u8;
@@ -745,7 +734,7 @@ impl Reader {
     }
 
     pub(super) fn clean_controls_blocked(&self) -> bool {
-        self.print.is_some() || self.ask_save.is_some() || self.recycle_prompt.is_some() || self.update.is_some() || self.t.password.is_some() || self.asking
+        self.modal_open() || self.t.password.is_some() || self.asking
     }
 
     pub(super) fn reset_clean_controls(&mut self) {
@@ -763,33 +752,55 @@ impl Reader {
         }
     }
 
+    pub(super) fn clean_home(&self) -> bool {
+        self.clean && self.t.doc.is_none() && self.t.photo.is_none() && self.t.opening.is_none()
+    }
+
+    pub(super) fn corner_controls(&self) -> bool {
+        self.clean && !self.settings.clean_toolbar && !self.clean_home()
+    }
+
+    pub(super) fn grip_button(&self) -> f32 {
+        (theme::tokens::size::ICON_BUTTON * self.ui_scale()).round()
+            .clamp(24.0, ((self.win.0 - 96.0) / 6.0).floor().max(32.0))
+    }
+
     /// A narrow sheet keeps a full draggable name row above the six controls.
     pub(super) fn grip_button_rows(&self) -> usize {
-        if self.win.0 >= 276.0 {
+        if self.win.0 >= 288.0 {
             return 0;
         }
-        // 12 px window inset, 8 px of border and padding, 22 px buttons, 2 px gaps.
-        let columns = ((self.win.0 - 18.0) / 24.0).floor().clamp(1.0, 6.0) as usize;
+        // 12 px window inset, 8 px of border and padding, 24 px buttons (the family's least to
+        // press), 2 px gaps.
+        let columns = ((self.win.0 - 18.0) / 26.0).floor().clamp(1.0, 6.0) as usize;
         6usize.div_ceil(columns)
     }
 
     pub(super) fn grip_bottom(&self) -> f32 {
         match self.grip_button_rows() {
-            0 => 42.0,
+            0 => self.grip_button() + 16.0,
             rows => 39.0 + 26.0 * rows as f32,
         }
     }
 
     /// The grip follows the top of the client; each pane has its own right edge.
+    /// (In normal view only the scroll bar's edge is followed: the bar shows near it.)
     pub(super) fn clean_pointer(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
-        if !self.clean || self.clean_controls_blocked() {
+        if self.clean_controls_blocked() {
             return;
         }
-        let inside = x >= 0.0 && x < self.win.0 && y >= 0.0 && y < self.win.1;
-        let grip = inside && y < GRIP_ZONE.max(self.grip_bottom() + 6.0);
+        let inside = x >= 0.0 && x < self.win.0 && y >= self.top_h() && y < self.win.1 + self.top_h();
+        let grip = self.clean && inside && if self.corner_controls() {
+            x >= self.win.0 - (3.0 * self.grip_button() + 28.0) && y < GRIP_ZONE.max(self.grip_button() + 22.0)
+        } else {
+            y < GRIP_ZONE.max(self.grip_bottom() + 6.0)
+        };
         let edge = self.panes.iter().position(|&(left, width)| {
             inside && x >= left && x >= left + width - 28.0 && x < left + width
         });
+        if edge.is_none() {
+            self.bar_hover = None;
+        }
         if grip != self.grip || edge != self.bar_near {
             self.grip = grip;
             self.bar_near = edge;
@@ -800,17 +811,23 @@ impl Reader {
     /// Keep one timer until the last scroll ends. Leaving clean view drops it immediately.
     pub(super) fn show_clean_scroll(&mut self, now: Instant, cx: &mut Context<Self>) {
         self.bar_until = Some((self.t.doc_id, now + BAR_SHOWS));
+        self.bar_gen = self.bar_gen.wrapping_add(1);
         if self.bar_timer.is_some() {
             return;
         }
         self.bar_timer = Some(cx.spawn(async move |this, cx| {
-            let mut wait = BAR_SHOWS;
+            let mut wait = BAR_SHOWS - BAR_FADE;
             loop {
                 cx.background_executor().timer(wait).await;
                 let remaining = this.update(cx, |r, cx| {
                     if let Some((_, until)) = r.bar_until {
                         let remaining = until.saturating_duration_since(Instant::now());
+                        if remaining > BAR_FADE {
+                            return Some(remaining - BAR_FADE);
+                        }
                         if !remaining.is_zero() {
+                            // (the fade starts: drawn once, it runs by itself)
+                            cx.notify();
                             return Some(remaining);
                         }
                     }
@@ -826,7 +843,7 @@ impl Reader {
     }
 
     pub(super) fn bar_shown(&self, side: usize, live: bool) -> bool {
-        !self.clean || self.bar_near == Some(side)
+        self.bar_near == Some(side)
             || self.bar_until.is_some_and(|(doc, _)| doc == self.t.doc_id || self.split.is_some_and(|s| s.sync))
             || (live && matches!(self.drag, Some(Drag::Thumb { .. })))
     }
@@ -855,33 +872,46 @@ impl Reader {
             .and_then(|d| d.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .or_else(|| self.t.photo.as_ref()?.path.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "Skyleaf".into());
-        let compact = self.grip_button_rows() != 0;
+        let corner = self.corner_controls();
+        let compact = !corner && self.grip_button_rows() != 0;
+        let b = if compact { 24.0 } else { self.grip_button() };
+        let glyph = (16.0 * self.ui_scale()).round().clamp(10.0, b - 6.0);
         let maximized = unsafe { IsZoomed(HWND(self.hwnd as *mut _)) }.as_bool();
-        let (hover, pressed) = (t.hover, t.pressed);
+        // (the same hover tile as the grip's other buttons: it is drawn by Skyleaf, not Windows)
+        let tile = t.hover_tile(false, true);
         // Returning HTMAXBUTTON lets Windows offer its own Snap Layouts over this grip.
         let max_button = div().id("grip-max").flex_none().flex().items_center().justify_center()
-            .w(px(if compact { 22.0 } else { 30.0 })).h(px(if compact { 24.0 } else { 26.0 }))
-            .rounded(px(6.0)).text_color(t.text2)
-            .hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
+            .size(px(b))
+            .rounded(px(crate::theme::tokens::radius::CONTROL)).text_color(t.text2)
+            .hover(move |s| tile.on(s).text_color(tile.ink))
             .window_control_area(WindowControlArea::Max)
-            .child(div().font_family(CAPTION_FONT).text_size(px(10.0))
-                .child(if maximized { "\u{E923}" } else { "\u{E922}" }));
+            .group(theme::TILE_GROUP)
+            .child(icon(if maximized { "restore" } else { "maximize" }, glyph, t.text2));
         let button = |id: &'static str, icon_name: &'static str, tip_text: &str, on: bool, cx: &mut Context<Self>, f: fn(&mut Reader, &mut Window, &mut Context<Reader>)| {
-            let (w, h) = if compact { (22.0, 24.0) } else { (30.0, 26.0) };
-            self.ghost(id, t, w, h, true, on, tip_text.into(), |c| icon(icon_name, 15.0, c).into_any_element(), cx, f)
+            let (w, h) = (b, b);
+            if id == "grip-close" {
+                // (closing: the red tile, D21)
+                self.ghost_close(id, t, w, h, tip_text.into(), cx, f)
+            } else {
+                self.ghost(id, t, w, h, true, on, tip_text.into(), |c| icon(icon_name, glyph, c).into_any_element(), cx, f)
+            }
         };
         let controls = div().flex().flex_none().items_center().justify_center().gap(px(2.0))
             .when(compact, |d| d.w_full().flex_wrap())
-            .child(button("grip-pin", "pin", if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }, self.pinned, cx, |r, _, cx| r.toggle_pin(cx)))
-            .child(button("grip-fade", "fade", if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| r.toggle_ghost(cx)))
-            .child(button("grip-more", "more", "More", self.more, cx, |r, _, cx| {
+            .when(!corner, |d| d
+                .child(button("grip-pin", "pin", if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }, self.pinned, cx, |r, _, cx| r.toggle_pin(cx)))
+                .child(button("grip-fade", "fade", if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| r.toggle_setting(super::settings_ui::Key::Ghost, cx))))
+            .child(button("grip-more", "more", "More (F10)", self.more, cx, |r, w, cx| {
                 let just_closed = r.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
                 r.more = !r.more && !just_closed;
                 r.menu = None;
+                if r.more {
+                    r.focus_menu(false, w);
+                }
                 cx.notify();
             }))
             .child(button("grip-exit", "clean", "Leave clean view (Ctrl+Shift+F, Esc)", false, cx, |r, _, cx| r.toggle_clean(cx)))
-            .child(max_button)
+            .when(!corner, |d| d.child(max_button))
             .child(button("grip-close", "close", "Close", false, cx, |r, w, cx| {
                 if r.request_close_window(w, cx) {
                     w.remove_window();
@@ -890,16 +920,15 @@ impl Reader {
         div()
             .absolute()
             .top(px(8.0))
-            .left_0()
-            .right_0()
+            .right(px(if corner { 8.0 } else { 0.0 }))
             .flex()
-            .justify_center()
+            .when(!corner, |d| d.left_0().justify_center())
             .child(
                 div()
                     .id("clean-grip")
                     .occlude()
                     .max_w(px((self.win.0 - 16.0).max(1.0)))
-                    .h(px(34.0))
+                    .h(px(b + 8.0))
                     .px(px(4.0))
                     .flex()
                     .when(compact, |d| {
@@ -908,8 +937,9 @@ impl Reader {
                     })
                     .items_center()
                     .gap(px(2.0))
-                    .rounded(px(10.0))
-                    .bg(with_alpha(t.pill, if t.dark() { 0.86 } else { 0.90 }))
+                    .rounded(px(crate::theme::tokens::radius::WINDOW))
+                    // (solid: a name over a moving page stays readable, DESIGN-NOTES)
+                    .bg(t.pill)
                     .border_1()
                     .border_color(t.stroke2)
                     .shadow(vec![
@@ -917,7 +947,7 @@ impl Reader {
                         BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
                     ])
                     // the name: holding it moves the window (double-click maximizes)
-                    .child(
+                    .when(!corner, |d| d.child(
                         div()
                             .h_full()
                             .min_w_0()
@@ -929,10 +959,10 @@ impl Reader {
                             .pl(px(8.0))
                             .pr(px(10.0))
                             .window_control_area(WindowControlArea::Drag)
-                            .child(icon("mark", 14.0, t.accent_fg))
+                            .child(super::logo(14.0))
                             .child(div().min_w_0().truncate().text_size(px(12.0)).text_color(t.text2).child(name)),
-                    )
-                    .when(!compact, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2)))
+                    ))
+                    .when(!compact && !corner, |d| d.child(div().w(px(1.0)).h(px(16.0)).bg(t.stroke2)))
                     .child(controls),
             )
             .with_animation(

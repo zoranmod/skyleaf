@@ -3,7 +3,7 @@
 //! first, opens documents and prints, and sends the results back over a channel.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -11,11 +11,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
-use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-use windows::core::{HSTRING, PCSTR};
 
-use crate::forms::{FormInfo, MemWriter, SaveError, Writer};
+mod api;
+pub use api::Api;
+
+use crate::forms::{FormInfo, MemWriter, SaveError, SaveTarget, Writer};
+use crate::search::{HitRects, PageHits};
 use crate::trace;
 
 type FDoc = *mut c_void;
@@ -56,205 +57,7 @@ const FPDF_PRINTING: i32 = 0x800;
 const FPDF_GRAYSCALE: i32 = 0x08;
 const BITMAP_BGRA: i32 = 4;
 
-/// The PDFium functions Skyleaf uses.
-pub struct Api {
-    module: HMODULE,
-    destroy: unsafe extern "system" fn(),
-    load_custom: unsafe extern "system" fn(*mut FileAccess, *const c_char) -> FDoc,
-    last_error: unsafe extern "system" fn() -> u32,
-    permissions: unsafe extern "system" fn(FDoc) -> u32,
-    page_count: unsafe extern "system" fn(FDoc) -> i32,
-    page_size: unsafe extern "system" fn(FDoc, i32, *mut SizeF) -> i32,
-    load_page: unsafe extern "system" fn(FDoc, i32) -> FPage,
-    close_page: unsafe extern "system" fn(FPage),
-    close_doc: unsafe extern "system" fn(FDoc),
-    bitmap_create: unsafe extern "system" fn(i32, i32, i32, *mut c_void, i32) -> FBitmap,
-    bitmap_fill: unsafe extern "system" fn(FBitmap, i32, i32, i32, i32, u32) -> i32,
-    bitmap_destroy: unsafe extern "system" fn(FBitmap),
-    render_bitmap: unsafe extern "system" fn(FBitmap, FPage, i32, i32, i32, i32, i32, i32),
-    render_dc: unsafe extern "system" fn(*mut c_void, FPage, i32, i32, i32, i32, i32, i32) -> i32,
-    meta_text: unsafe extern "system" fn(FDoc, *const c_char, *mut c_void, u32) -> u32,
-    text_load: unsafe extern "system" fn(FPage) -> FText,
-    text_close: unsafe extern "system" fn(FText),
-    text_count: unsafe extern "system" fn(FText) -> i32,
-    text_unicode: unsafe extern "system" fn(FText, i32) -> u32,
-    text_count_rects: unsafe extern "system" fn(FText, i32, i32) -> i32,
-    text_rect: unsafe extern "system" fn(FText, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
-    page_to_device: unsafe extern "system" fn(FPage, i32, i32, i32, i32, i32, f64, f64, *mut i32, *mut i32) -> i32,
-    text_loose_box: unsafe extern "system" fn(FText, i32, *mut RectF) -> i32,
-    link_enumerate: unsafe extern "system" fn(FPage, *mut i32, *mut FLink) -> i32,
-    link_rect: unsafe extern "system" fn(FLink, *mut RectF) -> i32,
-    link_dest: unsafe extern "system" fn(FDoc, FLink) -> FDest,
-    link_action: unsafe extern "system" fn(FLink) -> FAction,
-    action_type: unsafe extern "system" fn(FAction) -> u32,
-    action_dest: unsafe extern "system" fn(FDoc, FAction) -> FDest,
-    action_uri: unsafe extern "system" fn(FDoc, FAction, *mut c_void, u32) -> u32,
-    dest_page: unsafe extern "system" fn(FDoc, FDest) -> i32,
-    dest_location: unsafe extern "system" fn(FDest, *mut i32, *mut i32, *mut i32, *mut f32, *mut f32, *mut f32) -> i32,
-    web_load: unsafe extern "system" fn(FText) -> FWebLinks,
-    web_count: unsafe extern "system" fn(FWebLinks) -> i32,
-    web_url: unsafe extern "system" fn(FWebLinks, i32, *mut u16, i32) -> i32,
-    web_count_rects: unsafe extern "system" fn(FWebLinks, i32) -> i32,
-    web_rect: unsafe extern "system" fn(FWebLinks, i32, i32, *mut f64, *mut f64, *mut f64, *mut f64) -> i32,
-    web_close: unsafe extern "system" fn(FWebLinks),
-    bm_first: unsafe extern "system" fn(FDoc, FBookmark) -> FBookmark,
-    bm_next: unsafe extern "system" fn(FDoc, FBookmark) -> FBookmark,
-    bm_title: unsafe extern "system" fn(FBookmark, *mut c_void, u32) -> u32,
-    bm_dest: unsafe extern "system" fn(FDoc, FBookmark) -> FDest,
-    bm_action: unsafe extern "system" fn(FBookmark) -> FAction,
-    // forms
-    form_type: unsafe extern "system" fn(FDoc) -> i32,
-    form_init: unsafe extern "system" fn(FDoc, *mut FormInfo) -> FForm,
-    form_exit: unsafe extern "system" fn(FForm),
-    form_after_load: unsafe extern "system" fn(FPage, FForm),
-    form_before_close: unsafe extern "system" fn(FPage, FForm),
-    ffl_draw: unsafe extern "system" fn(FForm, FBitmap, FPage, i32, i32, i32, i32, i32, i32),
-    form_hl_color: unsafe extern "system" fn(FForm, i32, u32),
-    form_hl_alpha: unsafe extern "system" fn(FForm, u8),
-    form_mouse_move: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
-    form_mouse_down: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
-    form_mouse_up: unsafe extern "system" fn(FForm, FPage, i32, f64, f64) -> i32,
-    form_key_down: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
-    form_key_up: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
-    form_char: unsafe extern "system" fn(FForm, FPage, i32, i32) -> i32,
-    form_kill_focus: unsafe extern "system" fn(FForm) -> i32,
-    form_focused: unsafe extern "system" fn(FForm, *mut i32, *mut FAnnot) -> i32,
-    form_selected_text: unsafe extern "system" fn(FForm, FPage, *mut c_void, u32) -> u32,
-    form_focused_text: unsafe extern "system" fn(FForm, FPage, *mut c_void, u32) -> u32,
-    form_replace: unsafe extern "system" fn(FForm, FPage, *const u16),
-    form_select_all: unsafe extern "system" fn(FForm, FPage) -> i32,
-    form_undo: unsafe extern "system" fn(FForm, FPage) -> i32,
-    form_redo: unsafe extern "system" fn(FForm, FPage) -> i32,
-    annot_field_type: unsafe extern "system" fn(FForm, FAnnot) -> i32,
-    annot_field_flags: unsafe extern "system" fn(FForm, FAnnot) -> i32,
-    annot_count: unsafe extern "system" fn(FPage) -> i32,
-    annot_get: unsafe extern "system" fn(FPage, i32) -> FAnnot,
-    annot_close: unsafe extern "system" fn(FAnnot),
-    annot_subtype: unsafe extern "system" fn(FAnnot) -> i32,
-    annot_rect: unsafe extern "system" fn(FAnnot, *mut RectF) -> i32,
-    device_to_page: unsafe extern "system" fn(FPage, i32, i32, i32, i32, i32, i32, i32, *mut f64, *mut f64) -> i32,
-    save_copy: unsafe extern "system" fn(FDoc, *mut c_void, u32) -> i32,
-    load_mem: unsafe extern "system" fn(*const c_void, usize, *const c_char) -> FDoc,
-    flatten: unsafe extern "system" fn(FPage, i32) -> i32,
-}
-
 type FForm = *mut c_void;
-type FAnnot = *mut c_void;
-
-impl Api {
-    /// Loads `pdfium.dll` from `dir` (a full path: never whatever DLL of that name Windows finds).
-    pub fn load(dir: &Path) -> Result<Api, String> {
-        let path = dir.join("pdfium.dll");
-        if !path.is_absolute() {
-            return Err("Skyleaf couldn't find its own folder to load pdfium.dll from".into());
-        }
-        let module = unsafe { LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
-            .map_err(|e| format!("pdfium.dll could not be loaded from {} ({e})", dir.display()))?;
-        macro_rules! sym {
-            ($name:literal) => {{
-                let f = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) };
-                match f {
-                    Some(f) => unsafe { std::mem::transmute(f) },
-                    None => {
-                        unsafe { let _ = FreeLibrary(module); }
-                        return Err(format!("pdfium.dll has no {}", $name));
-                    }
-                }
-            }};
-        }
-        let init: unsafe extern "system" fn() = sym!("FPDF_InitLibrary");
-        let api = Api {
-            module,
-            destroy: sym!("FPDF_DestroyLibrary"),
-            load_custom: sym!("FPDF_LoadCustomDocument"),
-            last_error: sym!("FPDF_GetLastError"),
-            page_count: sym!("FPDF_GetPageCount"),
-            page_size: sym!("FPDF_GetPageSizeByIndexF"),
-            load_page: sym!("FPDF_LoadPage"),
-            close_page: sym!("FPDF_ClosePage"),
-            close_doc: sym!("FPDF_CloseDocument"),
-            bitmap_create: sym!("FPDFBitmap_CreateEx"),
-            bitmap_fill: sym!("FPDFBitmap_FillRect"),
-            bitmap_destroy: sym!("FPDFBitmap_Destroy"),
-            render_bitmap: sym!("FPDF_RenderPageBitmap"),
-            render_dc: sym!("FPDF_RenderPage"),
-            meta_text: sym!("FPDF_GetMetaText"),
-            permissions: sym!("FPDF_GetDocPermissions"),
-            text_load: sym!("FPDFText_LoadPage"),
-            text_close: sym!("FPDFText_ClosePage"),
-            text_count: sym!("FPDFText_CountChars"),
-            text_unicode: sym!("FPDFText_GetUnicode"),
-            text_count_rects: sym!("FPDFText_CountRects"),
-            text_rect: sym!("FPDFText_GetRect"),
-            page_to_device: sym!("FPDF_PageToDevice"),
-            text_loose_box: sym!("FPDFText_GetLooseCharBox"),
-            form_type: sym!("FPDF_GetFormType"),
-            form_init: sym!("FPDFDOC_InitFormFillEnvironment"),
-            form_exit: sym!("FPDFDOC_ExitFormFillEnvironment"),
-            form_after_load: sym!("FORM_OnAfterLoadPage"),
-            form_before_close: sym!("FORM_OnBeforeClosePage"),
-            ffl_draw: sym!("FPDF_FFLDraw"),
-            form_hl_color: sym!("FPDF_SetFormFieldHighlightColor"),
-            form_hl_alpha: sym!("FPDF_SetFormFieldHighlightAlpha"),
-            form_mouse_move: sym!("FORM_OnMouseMove"),
-            form_mouse_down: sym!("FORM_OnLButtonDown"),
-            form_mouse_up: sym!("FORM_OnLButtonUp"),
-            form_key_down: sym!("FORM_OnKeyDown"),
-            form_key_up: sym!("FORM_OnKeyUp"),
-            form_char: sym!("FORM_OnChar"),
-            form_kill_focus: sym!("FORM_ForceToKillFocus"),
-            form_focused: sym!("FORM_GetFocusedAnnot"),
-            form_selected_text: sym!("FORM_GetSelectedText"),
-            form_focused_text: sym!("FORM_GetFocusedText"),
-            form_replace: sym!("FORM_ReplaceSelection"),
-            form_select_all: sym!("FORM_SelectAllText"),
-            form_undo: sym!("FORM_Undo"),
-            form_redo: sym!("FORM_Redo"),
-            annot_field_type: sym!("FPDFAnnot_GetFormFieldType"),
-            annot_field_flags: sym!("FPDFAnnot_GetFormFieldFlags"),
-            annot_count: sym!("FPDFPage_GetAnnotCount"),
-            annot_get: sym!("FPDFPage_GetAnnot"),
-            annot_close: sym!("FPDFPage_CloseAnnot"),
-            annot_subtype: sym!("FPDFAnnot_GetSubtype"),
-            annot_rect: sym!("FPDFAnnot_GetRect"),
-            device_to_page: sym!("FPDF_DeviceToPage"),
-            save_copy: sym!("FPDF_SaveAsCopy"),
-            load_mem: sym!("FPDF_LoadMemDocument64"),
-            flatten: sym!("FPDFPage_Flatten"),
-            link_enumerate: sym!("FPDFLink_Enumerate"),
-            link_rect: sym!("FPDFLink_GetAnnotRect"),
-            link_dest: sym!("FPDFLink_GetDest"),
-            link_action: sym!("FPDFLink_GetAction"),
-            action_type: sym!("FPDFAction_GetType"),
-            action_dest: sym!("FPDFAction_GetDest"),
-            action_uri: sym!("FPDFAction_GetURIPath"),
-            dest_page: sym!("FPDFDest_GetDestPageIndex"),
-            dest_location: sym!("FPDFDest_GetLocationInPage"),
-            web_load: sym!("FPDFLink_LoadWebLinks"),
-            web_count: sym!("FPDFLink_CountWebLinks"),
-            web_url: sym!("FPDFLink_GetURL"),
-            web_count_rects: sym!("FPDFLink_CountRects"),
-            web_rect: sym!("FPDFLink_GetRect"),
-            web_close: sym!("FPDFLink_CloseWebLinks"),
-            bm_first: sym!("FPDFBookmark_GetFirstChild"),
-            bm_next: sym!("FPDFBookmark_GetNextSibling"),
-            bm_title: sym!("FPDFBookmark_GetTitle"),
-            bm_dest: sym!("FPDFBookmark_GetDest"),
-            bm_action: sym!("FPDFBookmark_GetAction"),
-        };
-        unsafe { init() };
-        Ok(api)
-    }
-}
-
-impl Drop for Api {
-    fn drop(&mut self) {
-        unsafe {
-            (self.destroy)();
-            let _ = FreeLibrary(self.module);
-        }
-    }
-}
 
 /// Why a file did not open, in words for the person.
 #[derive(Clone, Debug, PartialEq)]
@@ -290,12 +93,14 @@ impl OpenError {
 
 struct Reader {
     file: File,
+    len: u32,
 }
 
 unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size: u32) -> i32 {
     if size == 0 { return 1; }
     if param.is_null() || buf.is_null() { return 0; }
     let reader = unsafe { &*(param as *const Reader) };
+    if size > reader.len.saturating_sub(pos) { return 0; }
     let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
     let mut done = 0usize;
     while done < out.len() {
@@ -309,18 +114,42 @@ unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size:
     1
 }
 
+/// PDFium keeps the input pointers until FPDF_CloseDocument. Own them from
+/// before the load attempt, including paths that return an error immediately.
+enum Input {
+    File { reader: *mut Reader, access: *mut FileAccess },
+    Snapshot { _bytes: Vec<u8> },
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        if let Self::File { reader, access } = self {
+            unsafe {
+                drop(Box::from_raw(*access));
+                drop(Box::from_raw(*reader));
+            }
+        }
+    }
+}
+
+/// Page dimensions never change when filling forms. The window, PDF worker,
+/// selection code and print snapshot can all share this allocation.
+pub type PageSizes = Arc<Vec<(f32, f32)>>;
+
 /// An open document. PDFium reads the file lazily through `get_block`: opening a 500 MB PDF reads
 /// only its cross-reference table and the pages that are shown.
-pub struct Document {
+pub struct Document<'api> {
+    // The engine and its DLL must outlive the last page and form callback.
+    api: &'api Api,
     raw: FDoc,
-    // (raw from Box::into_raw: PDFium holds pointers to both until the document is closed)
-    reader: *mut Reader,
-    access: *mut FileAccess,
-    pub pages: Vec<(f32, f32)>,
+    input: Input,
+    pub pages: PageSizes,
     open_pages: HashMap<i32, FPage>,
     recent_pages: VecDeque<i32>,
     /// Each page's text as search compares it (see search.rs), read the first time it's searched.
-    texts: Vec<Option<Box<[char]>>>,
+    texts: HashMap<u32, crate::search::PageText>,
+    text_bytes: usize,
+    scratch: crate::search::PageText,
     pub can_print: bool,
     can_fill: bool,
     pub can_copy: bool,
@@ -336,48 +165,71 @@ pub struct Document {
     /// The file (and its size and time when opened or last saved: a save checks nobody else
     /// changed it meanwhile), and the password it opened with (a copy to print is opened with it).
     path: PathBuf,
-    stamp: Option<crate::forms::FileStamp>,
+    pub(crate) stamp: Option<crate::forms::FileStamp>,
     password: Option<std::ffi::CString>,
     /// A document with a form prints from a copy of itself in memory, its fields flattened into
-    /// the pages as a printer gets them (fields marked not to print stay off paper). `mem` holds
-    /// that copy's bytes; `flattened`, its pages done.
-    print_copy: Option<Box<Document>>,
+    /// the pages as a printer gets them (fields marked not to print stay off paper).
+    print_copy: Option<Box<Document<'api>>>,
     copy_stale: bool,
-    mem: Option<Vec<u8>>,
+    /// A print job is under way from `print_copy`: edits made meanwhile wait for the next job
+    /// (every page and copy of one job comes from the same filled-in form).
+    print_frozen: bool,
     flattened: std::collections::HashSet<u32>,
 }
 
 const OPEN_PAGES: usize = 12;
 /// Characters read from one page at most (a page with more is cut there).
 const MAX_CHARS: i32 = 200_000;
+/// Beyond this much indexed text, search one page at a time without evicting
+/// the entire index on the next forward scan.
+const TEXT_BUDGET: usize = 32 << 20;
 /// Longest web address or title taken from a file (bytes).
 const MAX_TEXT_BYTES: u64 = 16 * 1024;
 
-impl Document {
-    pub fn open(api: &Api, path: &Path, password: Option<&str>) -> Result<Document, OpenError> {
+/// PDFium draws into this owned, opaque white BGRA buffer. Both the stride
+/// and the byte count must fit before handing it to native code.
+fn white_bitmap(w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 { return None; }
+    let bytes = w.checked_mul(4)?.checked_mul(h)? as usize;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(bytes).ok()?;
+    pixels.resize(bytes, 255);
+    Some(pixels)
+}
+
+impl<'api> Document<'api> {
+    pub fn open(api: &'api Api, path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
         let file = File::open(path).map_err(|e| OpenError::File(e.to_string()))?;
         let len = file.metadata().map_err(|e| OpenError::File(e.to_string()))?.len();
         if len > u32::MAX as u64 {
             return Err(OpenError::TooLarge);
         }
         let stamp = crate::forms::file_stamp(&file);
-        let reader = Box::into_raw(Box::new(Reader { file }));
+        let reader = Box::into_raw(Box::new(Reader { file, len: len as u32 }));
         let access = Box::into_raw(Box::new(FileAccess { len: len as u32, get_block, param: reader as *mut c_void }));
+        let input = Input::File { reader, access };
         let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
         let raw = unsafe { (api.load_custom)(access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
         if raw.is_null() {
-            unsafe {
-                drop(Box::from_raw(access));
-                drop(Box::from_raw(reader));
-            }
-            return Err(match unsafe { (api.last_error)() } {
+            let error = unsafe { (api.last_error)() };
+            return Err(match error {
                 2 => OpenError::File("the file could not be read".into()),
                 4 => OpenError::Password,
                 5 => OpenError::Security,
                 _ => OpenError::NotPdf,
             });
         }
-        let mut doc = Document::from_raw(api, raw, reader, access, None);
+        let mut doc = Self::from_raw(api, raw, input, Arc::default());
+        let count = unsafe { (api.page_count)(raw) };
+        if count <= 0 { return Err(OpenError::NotPdf); }
+        let pages = Arc::make_mut(&mut doc.pages);
+        pages.try_reserve_exact(count as usize)
+            .map_err(|_| OpenError::File("Not enough memory for the page list.".into()))?;
+        for i in 0..count {
+            let mut s = SizeF::default();
+            let ok = unsafe { (api.page_size)(raw, i, &mut s) } != 0;
+            pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w.min(14400.0), s.h.min(14400.0)) } else { (612.0, 792.0) });
+        }
         doc.path = path.to_path_buf();
         doc.stamp = stamp;
         doc.password = pw;
@@ -396,32 +248,22 @@ impl Document {
             2 => doc.forms = 2,
             _ => {}
         }
-        if doc.pages.is_empty() {
-            doc.close(api);
-            return Err(OpenError::NotPdf);
-        }
         Ok(doc)
     }
 
     /// A loaded document around PDFium's handle (no form engine yet).
-    fn from_raw(api: &Api, raw: FDoc, reader: *mut Reader, access: *mut FileAccess, mem: Option<Vec<u8>>) -> Document {
-        let count = unsafe { (api.page_count)(raw) }.max(0);
-        let mut pages = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let mut s = SizeF::default();
-            let ok = unsafe { (api.page_size)(raw, i, &mut s) } != 0;
-            pages.push(if ok && s.w > 0.0 && s.h > 0.0 { (s.w.min(14400.0), s.h.min(14400.0)) } else { (612.0, 792.0) });
-        }
-        let texts = vec![None; pages.len()];
+    fn from_raw(api: &'api Api, raw: FDoc, input: Input, pages: PageSizes) -> Self {
         let permissions = unsafe { (api.permissions)(raw) };
-        Document {
+        Self {
+            api,
             raw,
-            reader,
-            access,
+            input,
             pages,
             open_pages: HashMap::new(),
             recent_pages: VecDeque::new(),
-            texts,
+            texts: HashMap::new(),
+            text_bytes: 0,
+            scratch: Default::default(),
             can_print: permissions & (1 << 2) != 0,
             can_copy: permissions & (1 << 4) != 0,
             can_fill: permissions & ((1 << 5) | (1 << 8)) != 0,
@@ -434,21 +276,20 @@ impl Document {
             password: None,
             print_copy: None,
             copy_stale: false,
-            mem,
+            print_frozen: false,
             flattened: Default::default(),
         }
     }
 
     /// The document to print (and preview) from: itself, or for a document with a form a copy
     /// with the fields as filled in, made again after any change.
-    pub fn printable(&mut self, api: &Api) -> Option<&mut Document> {
+    pub fn printable(&mut self) -> Option<&mut Self> {
+        let api = self.api;
         if self.form.is_null() {
             return Some(self);
         }
-        if self.print_copy.is_none() || self.copy_stale {
-            if let Some(old) = self.print_copy.take() {
-                old.close(api);
-            }
+        if self.print_copy.is_none() || (self.copy_stale && !self.print_frozen) {
+            self.print_copy = None;
             self.copy_stale = false;
             unsafe { (api.form_kill_focus)(self.form) };
             self.focus_page = None;
@@ -459,7 +300,10 @@ impl Document {
                 let pw = self.password.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
                 let raw = unsafe { (api.load_mem)(data.as_ptr() as *const c_void, data.len(), pw) };
                 if !raw.is_null() {
-                    self.print_copy = Some(Box::new(Document::from_raw(api, raw, std::ptr::null_mut(), std::ptr::null_mut(), Some(data))));
+                    let copy = Self::from_raw(api, raw, Input::Snapshot { _bytes: data }, self.pages.clone());
+                    if unsafe { (api.page_count)(raw) } == self.pages.len() as i32 {
+                        self.print_copy = Some(Box::new(copy));
+                    }
                 }
             }
         }
@@ -467,15 +311,30 @@ impl Document {
     }
 
     /// Done printing: the copy goes.
-    pub fn drop_print_copy(&mut self, api: &Api) {
-        if let Some(c) = self.print_copy.take() {
-            c.close(api);
+    pub fn drop_print_copy(&mut self) {
+        self.print_frozen = false;
+        self.print_copy = None;
+    }
+
+    /// A print job starts: its copy is made now (with the form as filled in) and kept as it is
+    /// until the job ends, whatever is typed meanwhile.
+    pub fn freeze_print_copy(&mut self) -> bool {
+        self.print_frozen = false;
+        self.print_frozen = self.printable().is_some();
+        self.print_frozen
+    }
+
+    /// The print dialog closed without printing: its copy goes (not one a job is printing from).
+    pub fn release_preview_copy(&mut self) {
+        if !self.print_frozen {
+            self.drop_print_copy();
         }
     }
 
     /// In a copy to print from: page `index` with its fields flattened into it, as printed.
-    fn flatten_for_print(&mut self, api: &Api, index: u32) -> bool {
-        if self.mem.is_none() || self.flattened.contains(&index) {
+    fn flatten_for_print(&mut self, index: u32) -> bool {
+        let api = self.api;
+        if !matches!(self.input, Input::Snapshot { .. }) || self.flattened.contains(&index) {
             return true;
         }
         if let Some(p) = self.open_pages.remove(&(index as i32)) {
@@ -493,13 +352,14 @@ impl Document {
         true
     }
 
-    pub fn title(&self, api: &Api) -> Option<String> {
+    pub fn title(&self) -> Option<String> {
+        let api = self.api;
         let tag = c"Title".as_ptr();
         let need = unsafe { (api.meta_text)(self.raw, tag, std::ptr::null_mut(), 0) };
         if need <= 2 || need as u64 > MAX_TEXT_BYTES {
             return None;
         }
-        let mut buf = vec![0u16; need as usize / 2];
+        let mut buf = vec![0u16; (need as usize).div_ceil(2)];
         unsafe { (api.meta_text)(self.raw, tag, buf.as_mut_ptr() as *mut c_void, need) };
         while buf.last() == Some(&0) {
             buf.pop();
@@ -508,7 +368,8 @@ impl Document {
         (!s.is_empty()).then_some(s)
     }
 
-    fn page(&mut self, api: &Api, index: i32) -> Option<FPage> {
+    fn page(&mut self, index: i32) -> Option<FPage> {
+        let api = self.api;
         if let Some(&p) = self.open_pages.get(&index) {
             self.recent_pages.retain(|&i| i != index);
             self.recent_pages.push_back(index);
@@ -524,15 +385,15 @@ impl Document {
             if let Some(pos) = self.recent_pages.iter().position(|&i| Some(i) != focus) {
                 let old = self.recent_pages.remove(pos).unwrap_or(-1);
                 if let Some(op) = self.open_pages.remove(&old) {
-                    self.forget_page(api, old, op);
+                    self.forget_page(old, op);
                     unsafe { (api.close_page)(op) };
                 }
             }
         }
         if let Some(info) = self.form_info {
             unsafe {
-                (api.form_after_load)(p, self.form);
                 (*info).state.pages.insert(index, p);
+                (api.form_after_load)(p, self.form);
             }
         }
         self.open_pages.insert(index, p);
@@ -541,26 +402,32 @@ impl Document {
     }
 
     /// Tells the form engine a page is about to close.
-    fn forget_page(&mut self, api: &Api, index: i32, p: FPage) {
+    fn forget_page(&mut self, index: i32, p: FPage) {
+        let api = self.api;
         if let Some(info) = self.form_info {
-            if unsafe { (*info).state.pages.remove(&index).is_some() } {
-                unsafe { (api.form_before_close)(p, self.form) };
+            if unsafe { (*info).state.pages.get(&index) == Some(&p) } {
+                unsafe {
+                    (api.form_before_close)(p, self.form);
+                    (*info).state.pages.remove(&index);
+                    // A later page may be allocated at this same address.
+                    (*info).state.invalid.retain(|(handle, _)| *handle != p);
+                }
             }
         }
     }
 
-    /// One tile of a page drawn `page_w` Ãƒâ€” `page_h` device pixels: the rectangle x, y, w, h of it,
+    /// One tile of a page drawn `page_w` × `page_h` device pixels: the rectangle x, y, w, h of it,
     /// as BGRA on white (GPUI's image format, so nothing is converted).
-    pub fn render_tile(&mut self, api: &Api, req: &TileReq) -> Option<Vec<u8>> {
-        let page = self.page(api, req.key.page as i32)?;
+    pub fn render_tile(&mut self, req: &TileReq) -> Option<Vec<u8>> {
+        let api = self.api;
+        let page = self.page(req.key.page as i32)?;
         let (w, h) = (req.w, req.h);
-        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut buf = white_bitmap(w, h)?;
         unsafe {
             let bmp = (api.bitmap_create)(w, h, BITMAP_BGRA, buf.as_mut_ptr() as *mut c_void, w * 4);
             if bmp.is_null() {
                 return None;
             }
-            (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
             let rotate = (req.key.look & 3) as i32;
             let (pw, ph) = (req.key.page_w as i32, req.key.page_h as i32);
             (api.render_bitmap)(bmp, page, -req.x, -req.y, pw, ph, rotate, FPDF_ANNOT);
@@ -579,16 +446,16 @@ impl Document {
 
     /// A whole page drawn `w` × `h` pixels, turned `rotate` quarters clockwise (1: a landscape page
     /// on portrait paper), in grey if asked (the print preview).
-    pub fn render_page(&mut self, api: &Api, index: u32, w: i32, h: i32, rotate: i32, gray: bool) -> Option<Vec<u8>> {
-        if !self.flatten_for_print(api, index) { return None; }
-        let page = self.page(api, index as i32)?;
-        let mut buf = vec![0u8; (w * h * 4) as usize];
+    pub fn render_page(&mut self, index: u32, w: i32, h: i32, rotate: i32, gray: bool) -> Option<Vec<u8>> {
+        let api = self.api;
+        if !self.flatten_for_print(index) { return None; }
+        let page = self.page(index as i32)?;
+        let mut buf = white_bitmap(w, h)?;
         unsafe {
             let bmp = (api.bitmap_create)(w, h, BITMAP_BGRA, buf.as_mut_ptr() as *mut c_void, w * 4);
             if bmp.is_null() {
                 return None;
             }
-            (api.bitmap_fill)(bmp, 0, 0, w, h, 0xFFFF_FFFF);
             let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
             (api.render_bitmap)(bmp, page, 0, 0, w, h, rotate, flags);
             // the form's fields as filled in (only the engine draws them), without the tint
@@ -603,7 +470,8 @@ impl Document {
 
     /// Runs `f` with page `index` loaded: the cached one if it is open, else loaded just for this
     /// (so reading every page's text doesn't push the pages on screen out of the cache).
-    fn with_page<R>(&mut self, api: &Api, index: u32, f: impl FnOnce(FPage) -> R) -> Option<R> {
+    fn with_page<R>(&mut self, index: u32, f: impl FnOnce(FPage) -> R) -> Option<R> {
+        let api = self.api;
         if let Some(&p) = self.open_pages.get(&(index as i32)) {
             return Some(f(p));
         }
@@ -617,75 +485,79 @@ impl Document {
     }
 
     /// Page `index`'s text as search compares it, one char per PDFium character.
-    pub fn text(&mut self, api: &Api, index: u32) -> &[char] {
-        if self.texts[index as usize].is_none() {
+    pub fn text(&mut self, index: u32) -> &crate::search::PageText {
+        let api = self.api;
+        if !self.texts.contains_key(&index) {
             let folded = self
-                .with_page(api, index, |p| unsafe {
+                .with_page(index, |p| unsafe {
                     let tp = (api.text_load)(p);
                     if tp.is_null() {
-                        return Box::default();
+                        return crate::search::PageText::default();
                     }
                     let n = (api.text_count)(tp).clamp(0, MAX_CHARS);
-                    let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
-                    let t = crate::search::fold_text(crate::select::decode_units(&units));
+                    let chars = crate::select::decode_units(n as usize, |i| (api.text_unicode)(tp, i as i32));
+                    let t = crate::search::fold_text(chars);
                     (api.text_close)(tp);
                     t
                 })
                 .unwrap_or_default();
-            self.texts[index as usize] = Some(folded);
+            let bytes = folded.bytes() + size_of::<(u32, crate::search::PageText)>();
+            if self.text_bytes + bytes > TEXT_BUDGET {
+                self.scratch = folded;
+                return &self.scratch;
+            }
+            self.text_bytes += bytes;
+            self.texts.insert(index, folded);
         }
-        self.texts[index as usize].as_deref().unwrap()
+        &self.texts[&index]
     }
 
     /// Where each hit (first char, char count) lies on page `index`: rectangles as fractions of
     /// the page as shown (0..1 from its top left), one or more per hit (a hit across lines).
-    pub fn hit_rects(&mut self, api: &Api, index: u32, hits: &[(u32, u32)]) -> Vec<Vec<[f32; 4]>> {
-        let (w, h) = self.pages[index as usize];
+    pub fn hit_rects(&mut self, index: u32, hits: &[(u32, u32)]) -> HitRects {
+        let api = self.api;
+        let Some(&(w, h)) = self.pages.get(index as usize) else { return Default::default() };
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
-        self.with_page(api, index, |p| unsafe {
+        self.with_page(index, |p| unsafe {
             let tp = (api.text_load)(p);
             if tp.is_null() {
-                return vec![vec![]; hits.len()];
+                return HitRects::default();
             }
             let to = |x: f64, y: f64| {
                 let (mut dx, mut dy) = (0, 0);
                 (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
                 (dx as f32 / sx as f32, dy as f32 / sy as f32)
             };
-            let out = hits
-                .iter()
-                .map(|&(start, len)| {
-                    let n = (api.text_count_rects)(tp, start as i32, len as i32).max(0);
-                    (0..n)
-                        .filter_map(|i| {
-                            let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
-                            if (api.text_rect)(tp, i, &mut l, &mut t, &mut r, &mut b) == 0 {
-                                return None;
-                            }
-                            let (x0, y0) = to(l, t);
-                            let (x1, y1) = to(r, b);
-                            Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
-                        })
-                        .collect()
-                })
-                .collect();
+            let mut out = HitRects::with_capacity(hits.len());
+            for &(start, len) in hits {
+                let n = (api.text_count_rects)(tp, start as i32, len as i32).max(0);
+                out.push((0..n).filter_map(|i| {
+                    let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
+                    if (api.text_rect)(tp, i, &mut l, &mut t, &mut r, &mut b) == 0 {
+                        return None;
+                    }
+                    let (x0, y0) = to(l, t);
+                    let (x1, y1) = to(r, b);
+                    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+                }));
+            }
             (api.text_close)(tp);
             out
         })
-        .unwrap_or_else(|| vec![vec![]; hits.len()])
+        .unwrap_or_default()
     }
 
     /// Page `index`'s text layer: every character with its box, and the page's links (link
     /// annotations, and web addresses written in the text), all as fractions of the page as shown.
-    pub fn layer(&mut self, api: &Api, index: u32) -> crate::select::Layer {
+    pub fn layer(&mut self, index: u32) -> crate::select::Layer {
+        let api = self.api;
         use crate::select::{Layer, Link, Target};
-        let (w, h) = self.pages[index as usize];
+        let Some(&(w, h)) = self.pages.get(index as usize) else { return Default::default() };
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let raw = self.raw;
         let form = self.form;
-        // (lent out for the closure below, put back after)
-        let sizes = std::mem::take(&mut self.pages);
-        let layer = self.with_page(api, index, |p| unsafe {
+        let sizes = self.pages.clone();
+        self.with_page(index, |p| unsafe {
             let to = |x: f64, y: f64| {
                 let (mut dx, mut dy) = (0, 0);
                 (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
@@ -760,10 +632,8 @@ impl Document {
                 return layer;
             }
             let n = (api.text_count)(tp).clamp(0, MAX_CHARS);
-            layer.chars.reserve(n as usize);
             layer.boxes.reserve(n as usize);
-            let units: Vec<u32> = (0..n).map(|i| (api.text_unicode)(tp, i)).collect();
-            layer.chars = crate::select::decode_units(&units);
+            layer.chars = crate::select::decode_units(n as usize, |i| (api.text_unicode)(tp, i as i32)).collect();
             for i in 0..n {
                 let mut r = RectF::default();
                 let ok = (api.text_loose_box)(tp, i, &mut r) != 0 && r.right > r.left && r.top != r.bottom;
@@ -798,14 +668,13 @@ impl Document {
             (api.text_close)(tp);
             layer
         })
-        .unwrap_or_default();
-        self.pages = sizes;
-        layer
+        .unwrap_or_default()
     }
 
     /// The document's outline (its bookmarks, "Contents"), flattened in reading order with each
     /// entry's depth. Bounded (depth 8, 5000 entries, each bookmark once) against odd files.
-    pub fn outline(&self, api: &Api) -> Vec<OutlineItem> {
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        let api = self.api;
         let mut out = vec![];
         let mut seen = std::collections::HashSet::new();
         // (bookmark, depth): a stack of next siblings to visit, deepest first
@@ -828,7 +697,7 @@ impl Document {
                 }
                 let n = (api.bm_title)(bm, std::ptr::null_mut(), 0);
                 let n = if n as u64 > MAX_TEXT_BYTES { 0 } else { n };
-                let mut buf = vec![0u16; n as usize / 2];
+                let mut buf = vec![0u16; (n as usize).div_ceil(2)];
                 if n >= 2 {
                     (api.bm_title)(bm, buf.as_mut_ptr() as *mut c_void, n);
                 }
@@ -854,15 +723,19 @@ impl Document {
 
     /// The text between two carets, as it goes to the clipboard (pages joined by line breaks).
     #[cfg(test)]
-    pub fn text_between(&mut self, api: &Api, from: crate::select::Caret, to: crate::select::Caret) -> String {
+    pub fn text_between(&mut self, from: crate::select::Caret, to: crate::select::Caret) -> String {
         let last = (self.pages.len() as u32).saturating_sub(1);
-        let parts: Vec<String> = (from.page.min(last)..=to.page.min(last)).map(|page| self.copy_part(api, page, from, to)).collect();
-        parts.join("\r\n")
+        let mut job = CopyJob::new(0, from, to);
+        while job.next <= to.page.min(last) {
+            job.append(&self.copy_part(job.next, from, to)).unwrap();
+        }
+        String::from_utf16(&job.finish()).unwrap()
     }
 
     /// Page `page`'s share of the text between two carets.
-    pub fn copy_part(&mut self, api: &Api, page: u32, from: crate::select::Caret, to: crate::select::Caret) -> String {
-        self.with_page(api, page, |p| unsafe {
+    pub fn copy_part(&mut self, page: u32, from: crate::select::Caret, to: crate::select::Caret) -> String {
+        let api = self.api;
+        self.with_page(page, |p| unsafe {
             let tp = (api.text_load)(p);
             if tp.is_null() {
                 return String::new();
@@ -870,8 +743,8 @@ impl Document {
             let n = (api.text_count)(tp).clamp(0, MAX_CHARS) as u32;
             let a = if page == from.page { from.pos.min(n) } else { 0 };
             let b = if page == to.page { to.pos.min(n) } else { n };
-            let units: Vec<u32> = (a..b.max(a)).map(|i| (api.text_unicode)(tp, i as i32)).collect();
-            let t = crate::select::clean(crate::select::decode_units(&units));
+            let chars = crate::select::decode_units(b.saturating_sub(a) as usize, |i| (api.text_unicode)(tp, a as i32 + i as i32));
+            let t = crate::select::clean(chars);
             (api.text_close)(tp);
             t
         })
@@ -879,7 +752,8 @@ impl Document {
     }
 
     /// A page point as fractions (0..1 from the top left, the page as stored) in PDF coordinates.
-    fn page_coords(&self, api: &Api, p: FPage, index: u32, fx: f32, fy: f32) -> (f64, f64) {
+    fn page_coords(&self, p: FPage, index: u32, fx: f32, fy: f32) -> (f64, f64) {
+        let api = self.api;
         let (w, h) = self.pages.get(index as usize).copied().unwrap_or((612.0, 792.0));
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let (mut x, mut y) = (0.0, 0.0);
@@ -888,7 +762,8 @@ impl Document {
     }
 
     /// PDF coordinates on page `index` as a rectangle of fractions of the page as stored.
-    fn page_rect(&self, api: &Api, p: FPage, index: u32, r: [f64; 4]) -> [f32; 4] {
+    fn page_rect(&self, p: FPage, index: u32, r: [f64; 4]) -> [f32; 4] {
+        let api = self.api;
         let (w, h) = self.pages.get(index as usize).copied().unwrap_or((612.0, 792.0));
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let to = |x: f64, y: f64| {
@@ -901,7 +776,8 @@ impl Document {
     }
 
     /// The field that has the keyboard: its page, kind and where it is.
-    fn focused_field(&mut self, api: &Api) -> Option<(u32, u8, [f32; 4])> {
+    fn focused_field(&mut self) -> Option<(u32, u8, [f32; 4])> {
+        let api = self.api;
         if self.form.is_null() {
             return None;
         }
@@ -913,13 +789,18 @@ impl Document {
         let mut r = RectF::default();
         let ok = unsafe { (api.annot_rect)(annot, &mut r) } != 0;
         unsafe { (api.annot_close)(annot) };
-        let p = self.page(api, page)?;
-        let rect = if ok { self.page_rect(api, p, page as u32, [r.left as f64, r.top as f64, r.right as f64, r.bottom as f64]) } else { [0.0; 4] };
+        let p = self.page(page)?;
+        let rect = if ok { self.page_rect(p, page as u32, [r.left as f64, r.top as f64, r.right as f64, r.bottom as f64]) } else { [0.0; 4] };
         Some((page as u32, kind, rect))
     }
 
     /// One event for the form; what came of it.
-    pub fn form_event(&mut self, api: &Api, ev: FormEvent) -> FormOut {
+    pub fn form_event(&mut self, ev: FormEvent) -> FormOut {
+        self.apply_form_event(ev, crate::clipboard::wide)
+    }
+
+    fn apply_form_event(&mut self, ev: FormEvent, copy: impl FnOnce(isize, &[u16]) -> bool) -> FormOut {
+        let api = self.api;
         let mut out = FormOut::default();
         if self.form.is_null() {
             return out;
@@ -933,7 +814,7 @@ impl Document {
             if !annot.is_null() {
                 unsafe { (api.annot_close)(annot) };
             }
-            d.page(api, page)
+            d.page(page)
         };
         // what the text field being typed in holds before the edit (to tell a real change from a
         // key that changed nothing, such as Backspace in an empty field)
@@ -947,12 +828,12 @@ impl Document {
             if !(4..=6).contains(&kind) {
                 return None;
             }
-            let p = d.page(api, page)?;
+            let p = d.page(page)?;
             let n = unsafe { (api.form_focused_text)(form, p, std::ptr::null_mut(), 0) };
             if n < 2 || n > 4 << 20 {
                 return Some(String::new());
             }
-            let mut buf = vec![0u16; n as usize / 2];
+            let mut buf = vec![0u16; (n as usize).div_ceil(2)];
             unsafe { (api.form_focused_text)(form, p, buf.as_mut_ptr() as *mut c_void, n) };
             while buf.last() == Some(&0) {
                 buf.pop();
@@ -962,7 +843,7 @@ impl Document {
         let mut report_focus = false;
         self.copy_stale = true;
         let ev_kind = match &ev {
-            FormEvent::Text(_) | FormEvent::Paste(_) | FormEvent::Cut | FormEvent::Undo | FormEvent::Redo => EvKind::Edit,
+            FormEvent::Text(_) | FormEvent::Paste(_) | FormEvent::Cut { .. } | FormEvent::Undo | FormEvent::Redo => EvKind::Edit,
             // (Backspace, Delete, Enter and Space change text; arrows and Tab only move)
             FormEvent::Key { vk, .. } if matches!(vk, 0x08 | 0x2E | 0x0D | 0x20) => EvKind::Edit,
             FormEvent::Key { vk, .. } if (0x21..=0x28).contains(vk) => EvKind::Nav,
@@ -972,8 +853,8 @@ impl Document {
         let before = if matches!(ev_kind, EvKind::Edit | EvKind::Click | EvKind::Nav) { text_now(self) } else { None };
         match ev {
             FormEvent::Mouse { page, fx, fy, kind, mods } => {
-                let Some(p) = self.page(api, page as i32) else { return out };
-                let (x, y) = self.page_coords(api, p, page, fx, fy);
+                let Some(p) = self.page(page as i32) else { return out };
+                let (x, y) = self.page_coords(p, page, fx, fy);
                 // (as a real mouse: over the field first, the button held while pressed and dragged)
                 use crate::forms::MOD_LBUTTON;
                 unsafe {
@@ -1014,20 +895,27 @@ impl Document {
                     }
                 }
             }
-            FormEvent::Copy | FormEvent::Cut => {
+            FormEvent::Copy | FormEvent::Cut { .. } => {
                 if let Some(p) = focused_page(self) {
                     let n = unsafe { (api.form_selected_text)(form, p, std::ptr::null_mut(), 0) };
-                    if n > 2 && n < 4 << 20 {
+                    if n > 2 && n < 4 << 20 && n.is_multiple_of(2) {
                         let mut buf = vec![0u16; n as usize / 2];
-                        unsafe { (api.form_selected_text)(form, p, buf.as_mut_ptr() as *mut c_void, n) };
-                        while buf.last() == Some(&0) {
-                            buf.pop();
+                        let read = unsafe { (api.form_selected_text)(form, p, buf.as_mut_ptr().cast(), n) };
+                        if read != n || buf.pop() != Some(0) || buf.contains(&0) {
+                            out.copy_failed = true;
+                        } else if let FormEvent::Cut { owner } = ev {
+                            // Keep this indivisible on the PDF thread. A later key
+                            // or click cannot change which selection is removed.
+                            if copy(owner, &buf) {
+                                unsafe { (api.form_replace)(form, p, [0u16].as_ptr()) };
+                            } else {
+                                out.copy_failed = true;
+                            }
+                        } else {
+                            out.copied = Some(String::from_utf16_lossy(&buf));
                         }
-                        out.copied = Some(String::from_utf16_lossy(&buf));
-                    }
-                    if matches!(ev, FormEvent::Cut) && out.copied.is_some() {
-                        let empty = [0u16];
-                        unsafe { (api.form_replace)(form, p, empty.as_ptr()) };
+                    } else if n > 2 {
+                        out.copy_failed = true;
                     }
                 }
             }
@@ -1055,11 +943,11 @@ impl Document {
             }
         }
         if report_focus {
-            let f = self.focused_field(api);
+            let f = self.focused_field();
             self.focus_page = f.map(|f| f.0 as i32);
             out.focus = Some(f);
         }
-        self.form_collect(api, &mut out);
+        self.form_collect(&mut out);
         let edit = match &ev_kind {
             // a text field: changed only if its text did
             EvKind::Edit => before.is_none() || before != text_now(self),
@@ -1078,32 +966,28 @@ impl Document {
     }
 
     /// What the engine asked to redraw, as fractions of pages; whether a value changed.
-    fn form_collect(&mut self, api: &Api, out: &mut FormOut) {
+    fn form_collect(&mut self, out: &mut FormOut) {
         let Some(info) = self.form_info else { return };
-        let (invalid, changed, by_handle) = unsafe {
+        let invalid = unsafe {
             let s = &mut (*info).state;
-            let by_handle: HashMap<usize, i32> = s.pages.iter().map(|(&i, &p)| (p as usize, i)).collect();
-            (std::mem::take(&mut s.invalid), std::mem::take(&mut s.changed), by_handle)
+            out.changed |= std::mem::take(&mut s.changed);
+            std::mem::take(&mut s.invalid)
         };
-        out.changed |= changed;
         for (p, r) in invalid {
-            if let Some(&i) = by_handle.get(&(p as usize)) {
-                let rect = self.page_rect(api, p, i as u32, r);
-                // (a little margin: the caret and borders reach just outside)
+            // Only the small set of open pages can be invalidated. No reverse
+            // lookup table is needed for each keystroke or blink of the caret.
+            if let Some((&i, _)) = self.open_pages.iter().find(|(_, handle)| **handle == p) {
+                let rect = self.page_rect(p, i as u32, r);
                 let pad = 0.004;
-                let r = [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad];
-                match out.dirty.iter_mut().find(|(q, _)| *q == i as u32) {
-                    Some((_, u)) => *u = [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])],
-                    None => out.dirty.push((i as u32, r)),
-                }
+                out.dirty.push((i as u32, [rect[0] - pad, rect[1] - pad, rect[2] + pad, rect[3] + pad]));
             }
         }
     }
 
     /// Runs the form's due timers (the caret's blink); when the next one is due.
-    pub fn form_timers(&mut self, api: &Api, out: &mut FormOut) -> Option<Instant> {
+    pub fn form_timers(&mut self, out: &mut FormOut) -> Option<Instant> {
         let next = unsafe { FormInfo::run_timers(self.form_info?) };
-        self.form_collect(api, out);
+        self.form_collect(out);
         next
     }
 
@@ -1113,49 +997,60 @@ impl Document {
 
     /// The document as it is now (the form as filled), written to `path`: into a temporary file
     /// beside it, synced, then put in its place.
-    pub fn save(&mut self, api: &Api, path: &Path) -> Result<(), SaveError> {
+    pub fn save(&mut self, target: &SaveTarget) -> Result<(), SaveError> {
+        let path = target.path(&self.path);
+        let api = self.api;
         if !self.form.is_null() {
             unsafe { (api.form_kill_focus)(self.form) };
             self.focus_page = None;
         }
         crate::forms::check_writable(path)?;
-        let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
         // (the document still reads its file as it was when opened: if another app has changed or
         // replaced it since, writing it back would undo that)
-        let overwriting_source = same(path, &self.path);
+        let overwriting_source = crate::forms::same_path(path, &self.path);
         let expected = crate::forms::destination_stamp(path)?;
+        // Check what the user confirmed before serializing. replace() checks
+        // again after PDFium finishes, just before committing the temporary file.
+        if let SaveTarget::Chosen { expected: confirmed, .. } = target
+            && expected != *confirmed {
+            return Err(SaveError::Changed);
+        }
         if overwriting_source && (self.stamp.is_none() || expected != self.stamp) {
             return Err(SaveError::Changed);
         }
         let (mut w, tmp) = Writer::create(path)?;
         let ok = unsafe { (api.save_copy)(self.raw, &mut w as *mut Writer as *mut c_void, 1) } != 0 && !w.failed && w.written > 0;
-        let done = if ok { w.finish() } else { Err(SaveError::Other("PDFium couldn't write the document".into())) };
+        let done = if ok { w.finish() } else {
+            drop(w);
+            Err(SaveError::Other("PDFium couldn't write the document".into()))
+        };
         if let Err(e) = done {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        crate::forms::replace(&tmp, path, expected)?;
+        let written = crate::forms::replace(&tmp, path, expected)?;
         self.path = path.to_path_buf();
-        self.stamp = crate::forms::stamp(path);
+        self.stamp = Some(written);
         Ok(())
     }
 
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
-    pub fn render_to_dc(&mut self, api: &Api, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
-        if !self.flatten_for_print(api, index) { return false; }
-        let Some(page) = self.page(api, index as i32) else { return false };
+    pub fn render_to_dc(&mut self, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
+        let api = self.api;
+        if !self.flatten_for_print(index) { return false; }
+        let Some(page) = self.page(index as i32) else { return false };
         let flags = FPDF_ANNOT | FPDF_PRINTING | if gray { FPDF_GRAYSCALE } else { 0 };
         unsafe { (api.render_dc)(dc, page, x, y, w, h, rotate, flags) != 0 }
     }
+}
 
-    pub fn close(mut self, api: &Api) {
-        if let Some(c) = self.print_copy.take() {
-            c.close(api);
-        }
-        let pages: Vec<(i32, FPage)> = self.open_pages.drain().collect();
-        for (i, p) in pages {
-            self.forget_page(api, i, p);
+impl Drop for Document<'_> {
+    fn drop(&mut self) {
+        let api = self.api;
+        self.print_copy = None;
+        for (i, p) in std::mem::take(&mut self.open_pages) {
+            self.forget_page(i, p);
             unsafe { (api.close_page)(p) };
         }
         if !self.form.is_null() {
@@ -1165,17 +1060,8 @@ impl Document {
         if let Some(info) = self.form_info.take() {
             drop(unsafe { Box::from_raw(info) });
         }
-        unsafe {
-            (api.close_doc)(self.raw);
-            // (a copy in memory has no file reader)
-            if !self.access.is_null() {
-                drop(Box::from_raw(self.access));
-            }
-            if !self.reader.is_null() {
-                drop(Box::from_raw(self.reader));
-            }
-        }
-        drop(self.mem.take());
+        // Rust drops input after the final call into PDFium.
+        unsafe { (api.close_doc)(self.raw) };
     }
 }
 
@@ -1293,7 +1179,7 @@ pub struct TileReq {
 
 pub struct DocInfo {
     pub path: PathBuf,
-    pub pages: Vec<(f32, f32)>,
+    pub pages: PageSizes,
     pub title: Option<String>,
     /// 0 no form, 1 a form that can be filled in here, 2 an XFA form (can't); and whether the
     /// file allows filling it.
@@ -1316,17 +1202,19 @@ pub enum Msg {
     Tile { key: TileKey, image: Arc<RenderImage>, bytes: usize },
     Printed { result: Result<usize, String> },
     /// Matches of search `id` on one page.
-    Found { id: u64, page: u32, hits: Vec<(u32, u32)> },
+    Found { id: u64, page: u32, hits: PageHits },
     /// How many pages search `id` has gone through (of `total`).
     Searched { id: u64, done: usize, total: usize },
     /// Where the hits of search `id` lie on `page` (see Document::hit_rects).
-    HitRects { id: u64, page: u32, rects: Vec<Vec<[f32; 4]>> },
+    HitRects { id: u64, page: u32, rects: HitRects },
     /// A page's text layer (characters, their boxes, links).
     Layer { doc: u64, page: u32, layer: Arc<crate::select::Layer> },
     /// Text for the clipboard.
-    Copied { doc: u64, text: String },
+    Copied { doc: u64, text: Vec<u16> },
+    CopyFailed { doc: u64 },
     /// A page drawn small (for the side panel), `w` × `h` device pixels, as `look` says.
     Thumb { doc: u64, page: u32, w: i32, h: i32, look: u8, image: Arc<RenderImage> },
+    ThumbFailed { doc: u64, page: u32, w: i32, h: i32, look: u8 },
     /// The document's outline.
     Outline { doc: u64, items: Arc<Vec<OutlineItem>> },
     /// A page as it will print (see Worker::preview).
@@ -1367,7 +1255,7 @@ pub enum MouseKind {
 
 enum FormOp {
     Event(FormEvent),
-    Save(PathBuf),
+    Save(SaveTarget),
 }
 
 /// Something for the form engine.
@@ -1379,7 +1267,7 @@ pub enum FormEvent {
     Key { vk: i32, ch: Option<u16>, mods: i32 },
     Text(String),
     Copy,
-    Cut,
+    Cut { owner: isize },
     Paste(String),
     SelectAll,
     Undo,
@@ -1395,6 +1283,7 @@ pub struct FormOut {
     pub changed: bool,
     pub focus: Option<Option<(u32, u8, [f32; 4])>>,
     pub copied: Option<String>,
+    copy_failed: bool,
 }
 
 /// A print preview: page `page` of `doc` drawn `w` × `h`, turned `rotate` quarters, grey or not.
@@ -1413,7 +1302,7 @@ pub struct PreviewReq {
 pub struct SearchJob {
     pub id: u64,
     pub doc: u64,
-    pub query: Vec<char>,
+    pub query: crate::search::Query,
     pub order: Vec<u32>,
     pub next: usize,
 }
@@ -1422,7 +1311,7 @@ pub struct RectsJob {
     pub id: u64,
     pub doc: u64,
     pub page: u32,
-    pub hits: Vec<(u32, u32)>,
+    pub hits: PageHits,
 }
 
 /// A print job: printed one page per step between the other work of the PDF thread. Dropping it
@@ -1457,7 +1346,31 @@ pub struct CopyJob {
     from: crate::select::Caret,
     to: crate::select::Caret,
     next: u32,
-    parts: Vec<String>,
+    text: Vec<u16>,
+    has_text: bool,
+}
+
+impl CopyJob {
+    fn new(doc: u64, from: crate::select::Caret, to: crate::select::Caret) -> Self {
+        Self { doc, from, to, next: from.page, text: Vec::new(), has_text: false }
+    }
+
+    // Encode on the PDF thread, one page at a time. The final UI handoff
+    // needs one contiguous copy into CF_UNICODETEXT, even for Select All.
+    fn append(&mut self, page: &str) -> Result<(), std::collections::TryReserveError> {
+        self.text.try_reserve(page.len().saturating_add(2))?;
+        if self.next != self.from.page {
+            self.text.extend([13, 10]);
+        }
+        self.has_text |= !page.trim_start().is_empty();
+        self.text.extend(page.encode_utf16());
+        self.next += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Vec<u16> {
+        if self.has_text { self.text } else { Vec::new() }
+    }
 }
 
 #[derive(Default)]
@@ -1465,19 +1378,23 @@ struct State {
     batch_print: VecDeque<Box<dyn FnOnce(Option<&Api>) + Send>>,
     /// Files to open, in the order asked (one per tab).
     open: VecDeque<(u64, PathBuf, Option<String>)>,
-    layers: Vec<(u64, u32)>,
+    layers: VecDeque<(u64, u32)>,
     copy: Option<CopyJob>,
-    wanted: Vec<TileReq>,
+    wanted: VecDeque<TileReq>,
     print: Option<PrintJob>,
-    search: Option<SearchJob>,
-    search_id: u64,
-    rects: Vec<RectsJob>,
+    searches: VecDeque<SearchJob>,
+    /// Latest query per document. A slice already running must not resurrect
+    /// itself when the user replaces that query or closes its tab.
+    search_ids: HashMap<u64, u64>,
+    rects: VecDeque<RectsJob>,
     /// Tiles the window dropped: rendered again when asked, even if just rendered.
     forget: Vec<TileKey>,
     /// Small pages wished for by the side panel (doc, page, w, h), most important first.
-    thumbs: Vec<(u64, u32, i32, i32, u8)>,
-    outline: Vec<u64>,
+    thumbs: VecDeque<(u64, u32, i32, i32, u8)>,
+    outline: VecDeque<u64>,
     close: Vec<u64>,
+    /// Documents whose print dialog closed: their print copy goes.
+    release: Vec<u64>,
     preview: Option<PreviewReq>,
     /// Form edits and saves, in the order asked (a save includes every edit before it).
     forms: VecDeque<(u64, FormOp)>,
@@ -1540,6 +1457,16 @@ impl Worker {
         rx
     }
 
+    /// The print dialog of `doc` closed without printing: the copy it previewed from goes.
+    pub fn release_preview(&self, doc: u64) {
+        self.with(|s| {
+            s.preview = s.preview.take().filter(|p| p.doc != doc);
+            if !s.release.contains(&doc) {
+                s.release.push(doc);
+            }
+        });
+    }
+
     /// Closes document `doc` (its tab closed, or another file opened in it).
     pub fn close(&self, doc: u64) {
         self.with(|s| {
@@ -1550,15 +1477,25 @@ impl Worker {
             s.layers.retain(|(d, _)| *d != doc);
             s.thumbs.retain(|t| t.0 != doc);
             s.outline.retain(|d| *d != doc);
-            // (a save asked for before the tab closed is still written; edits are dropped)
-            s.forms.retain(|(d, op)| *d != doc || matches!(op, FormOp::Save(_)));
+            // Never discard the keystrokes a pending save is supposed to include.
+            if !s.forms.iter().any(|(d, op)| *d == doc && matches!(op, FormOp::Save(_))) {
+                s.forms.retain(|(d, _)| *d != doc);
+            }
             s.rects.retain(|r| r.doc != doc);
             if s.copy.as_ref().is_some_and(|c| c.doc == doc) {
                 s.copy = None;
             }
-            if s.search.as_ref().is_some_and(|j| j.doc == doc) {
-                s.search = None;
-            }
+            s.searches.retain(|j| j.doc != doc);
+            s.search_ids.remove(&doc);
+            if s.preview.is_some_and(|r| r.doc == doc) { s.preview = None; }
+        });
+    }
+
+    /// Long scrollbar jumps should not leave old pages queued ahead of the destination.
+    pub fn retain_page_work(&self, doc: u64, nearby: std::ops::Range<usize>, current_hit: Option<u32>) {
+        self.with(|s| {
+            s.layers.retain(|&(d, p)| d != doc || nearby.contains(&(p as usize)));
+            s.rects.retain(|r| r.doc != doc || Some(r.page) == current_hit || nearby.contains(&(r.page as usize)));
         });
     }
 
@@ -1566,7 +1503,7 @@ impl Worker {
     pub fn layer(&self, doc: u64, page: u32) {
         self.with(|s| {
             if !s.layers.contains(&(doc, page)) {
-                s.layers.push((doc, page))
+                s.layers.push_back((doc, page))
             }
         });
     }
@@ -1574,33 +1511,31 @@ impl Worker {
     /// Asks for the text between two carets (for the clipboard).
     pub fn copy(&self, doc: u64, from: crate::select::Caret, to: crate::select::Caret) {
         let (from, to) = if (to.page, to.pos) < (from.page, from.pos) { (to, from) } else { (from, to) };
-        self.with(|s| s.copy = Some(CopyJob { doc, from, to, next: from.page, parts: vec![] }));
+        self.with(|s| s.copy = Some(CopyJob::new(doc, from, to)));
     }
 
-    /// The tiles the window wants now, most important first (replaces the earlier wishes).
-    pub fn want(&self, tiles: Vec<TileReq>) {
-        self.with(|s| s.wanted = tiles);
+    /// Replace the wish list and retire evicted tiles under a single lock.
+    /// The worker clears its duplicate filter before taking a newly wanted tile.
+    pub fn tiles(&self, tiles: Option<Vec<TileReq>>, forgotten: Vec<TileKey>) {
+        if tiles.is_none() && forgotten.is_empty() { return; }
+        self.with(|s| {
+            if let Some(tiles) = tiles { s.wanted = tiles.into(); }
+            s.forget.extend(forgotten);
+        });
     }
 
     /// The small pages the side panel wants now (replaces the earlier wishes).
     pub fn thumbs(&self, list: Vec<(u64, u32, i32, i32, u8)>) {
-        self.with(|s| s.thumbs = list);
+        self.with(|s| s.thumbs = list.into());
     }
 
     /// Asks for the document's outline.
     pub fn outline(&self, doc: u64) {
         self.with(|s| {
             if !s.outline.contains(&doc) {
-                s.outline.push(doc)
+                s.outline.push_back(doc)
             }
         });
-    }
-
-    /// Tells the thread the window dropped these tiles (so they are rendered again if asked).
-    pub fn forget(&self, keys: Vec<TileKey>) {
-        if !keys.is_empty() {
-            self.with(|s| s.forget.extend(keys));
-        }
     }
 
     /// Hands an event to document `doc`'s form engine.
@@ -1609,8 +1544,8 @@ impl Worker {
     }
 
     /// Writes document `doc` (as filled in) to `path`.
-    pub fn save(&self, doc: u64, path: PathBuf) {
-        self.with(|s| s.forms.push_back((doc, FormOp::Save(path))));
+    pub fn save(&self, doc: u64, target: SaveTarget) {
+        self.with(|s| s.forms.push_back((doc, FormOp::Save(target))));
     }
 
     /// Draws a page for the print dialog (replaces a preview not drawn yet).
@@ -1622,14 +1557,17 @@ impl Worker {
         self.with(|s| s.print = Some(job));
     }
 
-    /// Starts search `job` (replacing any other); `None` just stops searching.
-    pub fn search(&self, id: u64, job: Option<SearchJob>) {
+    /// Replace just this tab's query. The two panes can search concurrently.
+    pub fn search(&self, doc: u64, job: Option<SearchJob>) {
         self.with(|s| {
-            // (the other pane's search keeps its own requests)
-            let old = s.search_id;
-            s.rects.retain(|r| r.id != old);
-            s.search_id = id;
-            s.search = job;
+            s.rects.retain(|r| r.doc != doc);
+            s.searches.retain(|j| j.doc != doc);
+            s.search_ids.remove(&doc);
+            if let Some(job) = job {
+                debug_assert_eq!(doc, job.doc);
+                s.search_ids.insert(doc, job.id);
+                s.searches.push_front(job);
+            }
         });
     }
 
@@ -1637,7 +1575,7 @@ impl Worker {
     pub fn rects(&self, job: RectsJob) {
         self.with(|s| {
             if !s.rects.iter().any(|r| r.id == job.id && r.page == job.page) {
-                s.rects.push(job)
+                s.rects.push_back(job)
             }
         });
     }
@@ -1652,6 +1590,7 @@ impl Drop for Worker {
 enum Task {
     BatchPrint(Box<dyn FnOnce(Option<&Api>) + Send>),
     Close(u64),
+    Release(u64),
     Open(u64, PathBuf, Option<String>),
     Thumb(u64, u32, i32, i32, u8),
     Outline(u64),
@@ -1659,7 +1598,7 @@ enum Task {
     Copy(CopyJob),
     Preview(PreviewReq),
     Form(u64, FormEvent),
-    Save(u64, PathBuf),
+    Save(u64, SaveTarget),
     Timers,
     Tile(TileReq),
     Rects(RectsJob),
@@ -1678,6 +1617,9 @@ fn send_form(tx: &flume::Sender<Msg>, doc: u64, out: FormOut, recent: &mut VecDe
     }
     if let Some(focus) = out.focus {
         let _ = tx.send(Msg::FormFocus { doc, focus });
+    }
+    if out.copy_failed {
+        let _ = tx.send(Msg::CopyFailed { doc });
     }
     if let Some(text) = out.copied {
         let _ = tx.send(Msg::FormCopied { text });
@@ -1702,14 +1644,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 for k in std::mem::take(&mut s.forget) {
                     recent.retain(|(r, _)| *r != k);
                 }
-                if s.quit {
-                    if let Ok(api) = &api {
-                        for (_, d) in docs.drain() {
-                            d.close(api);
-                        }
-                    }
-                    return;
-                }
+                if s.quit { return; }
                 // edits and saves first, in order (a document closing keeps its last save)
                 if let Some((d, op)) = s.forms.pop_front() {
                     break match op {
@@ -1719,6 +1654,9 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
                 if let Some(id) = s.close.pop() {
                     break Task::Close(id);
+                }
+                if let Some(id) = s.release.pop() {
+                    break Task::Release(id);
                 }
                 if let Some((id, p, pw)) = s.open.pop_front() {
                     break Task::Open(id, p, pw);
@@ -1738,28 +1676,18 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some(req) = s.preview.take() {
                     break Task::Preview(req);
                 }
-                if !s.wanted.is_empty() {
-                    break Task::Tile(s.wanted.remove(0));
-                }
-                if !s.rects.is_empty() {
-                    break Task::Rects(s.rects.remove(0));
-                }
-                if !s.layers.is_empty() {
-                    let (d, p) = s.layers.remove(0);
-                    break Task::Layer(d, p);
-                }
-                if !s.outline.is_empty() {
-                    break Task::Outline(s.outline.remove(0));
-                }
-                if !s.thumbs.is_empty() {
-                    let (d, p, w, h, look) = s.thumbs.remove(0);
+                if let Some(tile) = s.wanted.pop_front() { break Task::Tile(tile); }
+                if let Some(job) = s.rects.pop_front() { break Task::Rects(job); }
+                if let Some((d, p)) = s.layers.pop_front() { break Task::Layer(d, p); }
+                if let Some(d) = s.outline.pop_front() { break Task::Outline(d); }
+                if let Some((d, p, w, h, look)) = s.thumbs.pop_front() {
                     break Task::Thumb(d, p, w, h, look);
                 }
                 if let Some(job) = s.print.take() {
                     break Task::Print(job);
                 }
                 if let Some(task) = s.batch_print.pop_front() { break Task::BatchPrint(task) }
-                if let Some(job) = s.search.take() {
+                if let Some(job) = s.searches.pop_front() {
                     break Task::Search(job);
                 }
                 s = match next_timer {
@@ -1771,10 +1699,13 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
         match task {
             Task::BatchPrint(task) => task(api.as_ref().ok()),
             Task::Close(id) => {
-                if let (Ok(api), Some(d)) = (&api, docs.remove(&id)) {
-                    d.close(api);
-                }
+                docs.remove(&id);
                 recent.retain(|(k, _)| k.doc != id);
+            }
+            Task::Release(id) => {
+                if let Some(d) = docs.get_mut(&id) {
+                    d.release_preview_copy();
+                }
             }
             Task::Open(id, path, password) => {
                 let api = match &api {
@@ -1788,14 +1719,19 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 match Document::open(api, &path, password.as_deref()) {
                     Ok(d) => {
                         trace::mark("document parsed");
+                        let (mut widest, mut tallest) = (1.0_f32, 1.0_f32);
+                        let (mut wide_sum, mut tall) = (0.0, 0.0);
+                        for &(w, h) in d.pages.iter() {
+                            widest = widest.max(w);
+                            tallest = tallest.max(h);
+                            wide_sum += w;
+                            tall += h;
+                        }
                         let info = DocInfo {
                             path,
                             pages: d.pages.clone(),
-                            widest: d.pages.iter().map(|p| p.0).fold(1.0, f32::max),
-                            tall: d.pages.iter().map(|p| p.1).sum(),
-                            tallest: d.pages.iter().map(|p| p.1).fold(1.0, f32::max),
-                            wide_sum: d.pages.iter().map(|p| p.0).sum(),
-                            title: d.title(api),
+                            widest, tall, tallest, wide_sum,
+                            title: d.title(),
                             can_print: d.can_print,
                             can_copy: d.can_copy,
                             forms: d.forms,
@@ -1811,7 +1747,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Tile(req) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&req.key.doc)) else { continue };
+                let Some(d) = docs.get_mut(&req.key.doc) else { continue };
                 let now = Instant::now();
                 while recent.front().is_some_and(|(_, t)| now - *t > Duration::from_secs(2)) {
                     recent.pop_front();
@@ -1819,7 +1755,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if recent.iter().any(|(k, _)| *k == req.key) {
                     continue;
                 }
-                if let Some(bytes) = d.render_tile(api, &req) {
+                if let Some(bytes) = d.render_tile(&req) {
                     let n = bytes.len();
                     let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("tile size");
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
@@ -1830,47 +1766,50 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Thumb(d_id, page, w, h, look) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
-                if page as usize >= d.pages.len() || w <= 0 || h <= 0 || w > 2048 || h > 2048 {
-                    continue;
-                }
+                let Some(d) = docs.get_mut(&d_id) else { continue };
                 let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0, look };
-                if let Some(bytes) = d.render_tile(api, &TileReq { key, x: 0, y: 0, w, h }) {
-                    let img = image::RgbaImage::from_raw(w as u32, h as u32, bytes).expect("thumb size");
+                let valid = (page as usize) < d.pages.len() && (1..=2048).contains(&w) && (1..=2048).contains(&h);
+                let image = valid.then(|| d.render_tile(&TileReq { key, x: 0, y: 0, w, h })).flatten()
+                    .and_then(|buf| image::RgbaImage::from_raw(w as u32, h as u32, buf));
+                let msg = if let Some(img) = image {
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
-                    let _ = tx.send(Msg::Thumb { doc: d_id, page, w, h, look, image });
-                }
+                    Msg::Thumb { doc: d_id, page, w, h, look, image }
+                } else {
+                    Msg::ThumbFailed { doc: d_id, page, w, h, look }
+                };
+                let _ = tx.send(msg);
             }
             Task::Form(d_id, ev) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
-                let out = d.form_event(api, ev);
+                let Some(d) = docs.get_mut(&d_id) else { continue };
+                let out = d.form_event(ev);
                 send_form(&tx, d_id, out, &mut recent);
                 let _ = tx.send(Msg::FormDone { doc: d_id });
             }
             Task::Timers => {
-                let Ok(api) = &api else { continue };
                 for (&d_id, d) in docs.iter_mut() {
                     let mut out = FormOut::default();
-                    d.form_timers(api, &mut out);
+                    d.form_timers(&mut out);
                     send_form(&tx, d_id, out, &mut recent);
                 }
             }
-            Task::Save(d_id, path) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
-                let result = d.save(api, &path);
+            Task::Save(d_id, target) => {
+                let Some(d) = docs.get_mut(&d_id) else { continue };
+                let path = target.path(&d.path).to_owned();
+                let result = d.save(&target);
                 // (committing the field being typed in may have redrawn it)
                 let mut out = FormOut::default();
-                d.form_collect(api, &mut out);
+                d.form_collect(&mut out);
                 out.focus = Some(None);
                 send_form(&tx, d_id, out, &mut recent);
                 let _ = tx.send(Msg::Saved { doc: d_id, path, result });
             }
             Task::Preview(req) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&req.doc)) else { continue };
+                let Some(d) = docs.get_mut(&req.doc) else { continue };
                 if req.page as usize >= d.pages.len() || req.w <= 0 || req.h <= 0 || req.w > 4096 || req.h > 4096 {
+                    let _ = tx.send(Msg::PreviewFailed { req });
                     continue;
                 }
-                if let Some(bytes) = d.printable(api).and_then(|doc| doc.render_page(api, req.page, req.w, req.h, req.rotate, req.gray)) {
+                if let Some(bytes) = d.printable().and_then(|doc| doc.render_page(req.page, req.w, req.h, req.rotate, req.gray)) {
                     let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("preview size");
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     let _ = tx.send(Msg::Preview { req, image });
@@ -1879,32 +1818,37 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Outline(d_id) => {
-                let (Ok(api), Some(d)) = (&api, docs.get(&d_id)) else { continue };
-                let items = Arc::new(d.outline(api));
+                let Some(d) = docs.get(&d_id) else { continue };
+                let items = Arc::new(d.outline());
                 let _ = tx.send(Msg::Outline { doc: d_id, items });
             }
             Task::Layer(d_id, page) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&d_id)) else { continue };
+                let Some(d) = docs.get_mut(&d_id) else { continue };
                 if page as usize >= d.pages.len() {
                     continue;
                 }
-                let layer = Arc::new(d.layer(api, page));
+                let layer = Arc::new(d.layer(page));
                 let _ = tx.send(Msg::Layer { doc: d_id, page, layer });
             }
             Task::Copy(mut job) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
+                let Some(d) = docs.get_mut(&job.doc) else { continue };
                 if !d.can_copy {
                     continue;
                 }
                 // pages for ~10 ms, then back in the queue behind the tiles
                 let last = job.to.page.min((d.pages.len() as u32).saturating_sub(1));
                 let started = Instant::now();
+                let mut failed = false;
                 while job.next <= last && started.elapsed() < Duration::from_millis(10) {
-                    job.parts.push(d.copy_part(api, job.next, job.from, job.to));
-                    job.next += 1;
+                    if job.append(&d.copy_part(job.next, job.from, job.to)).is_err() {
+                        failed = true;
+                        break;
+                    }
                 }
-                if job.next > last {
-                    let _ = tx.send(Msg::Copied { doc: job.doc, text: job.parts.join("\r\n") });
+                if failed {
+                    let _ = tx.send(Msg::CopyFailed { doc: job.doc });
+                } else if job.next > last {
+                    let _ = tx.send(Msg::Copied { doc: job.doc, text: job.finish() });
                 } else {
                     let (m, _) = &*shared;
                     let mut s = m.lock().unwrap();
@@ -1914,15 +1858,15 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 }
             }
             Task::Rects(job) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
+                let Some(d) = docs.get_mut(&job.doc) else { continue };
                 if job.page as usize >= d.pages.len() {
                     continue;
                 }
-                let rects = d.hit_rects(api, job.page, &job.hits);
+                let rects = d.hit_rects(job.page, &job.hits);
                 let _ = tx.send(Msg::HitRects { id: job.id, page: job.page, rects });
             }
             Task::Search(mut job) => {
-                let (Ok(api), Some(d)) = (&api, docs.get_mut(&job.doc)) else { continue };
+                let Some(d) = docs.get_mut(&job.doc) else { continue };
                 // a slice of pages at a time (~10 ms), so tiles and new wishes never wait long
                 let started = Instant::now();
                 while job.next < job.order.len() && started.elapsed() < Duration::from_millis(10) {
@@ -1931,24 +1875,24 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     if page as usize >= d.pages.len() {
                         continue;
                     }
-                    let hits = crate::search::find_all(d.text(api, page), &job.query);
+                    let hits = crate::search::find_all(d.text(page), &job.query);
                     if !hits.is_empty() {
-                        let _ = tx.send(Msg::Found { id: job.id, page, hits });
+                        let _ = tx.send(Msg::Found { id: job.id, page, hits: Arc::new(hits) });
                     }
                 }
                 let _ = tx.send(Msg::Searched { id: job.id, done: job.next, total: job.order.len() });
                 if job.next < job.order.len() {
                     let (m, _) = &*shared;
                     let mut s = m.lock().unwrap();
-                    if s.search_id == job.id && s.search.is_none() {
-                        s.search = Some(job);
+                    if s.search_ids.get(&job.doc) == Some(&job.id) {
+                        s.searches.push_back(job);
                     }
                 }
             }
             Task::Print(mut job) => {
-                let result = match (&api, docs.get_mut(&job.doc)) {
-                    (Ok(_), Some(d)) if !d.can_print => Some(Err("This PDF doesn't allow printing.".into())),
-                    (Ok(api), Some(d)) => crate::print::step(api, d, &mut job),
+                let result = match docs.get_mut(&job.doc) {
+                    Some(d) if !d.can_print => Some(Err("This PDF doesn't allow printing.".into())),
+                    Some(d) => crate::print::step(d, &mut job),
                     _ => Some(Err("The document was closed.".into())),
                 };
                 match result {
@@ -1990,7 +1934,7 @@ pub(crate) mod tests {
         assert!(path.exists(), "{} is missing and `python tools/make_test_pdf.py target/testpdf` didn't make it ({status:?})", path.display());
     }
 
-    /// A one-page PDF (200 Ãƒâ€” 100 pt) with a black square at (20, 20)Ã¢â‚¬â€œ(70, 70) in PDF coordinates.
+    /// A one-page PDF (200 × 100 pt) with a black square at (20, 20)–(70, 70) in PDF coordinates.
     pub(crate) fn tiny_pdf() -> Vec<u8> {
         let content = "0 0 0 rg 20 20 50 50 re f";
         let objs = [
@@ -2014,7 +1958,7 @@ pub(crate) mod tests {
         out
     }
 
-    /// A one-page PDF (200 Ãƒâ€” 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
+    /// A one-page PDF (200 × 100 pt) with "Hello Skyleaf, hello" set in Helvetica 12 at (20, 50).
     fn text_pdf() -> Vec<u8> {
         let content = "BT /F1 12 Tf 20 50 Td (Hello Skyleaf, hello) Tj ET";
         let objs = [
@@ -2046,20 +1990,141 @@ pub(crate) mod tests {
         let path = std::env::temp_dir().join(format!("skyleaf-text-test-{}.pdf", std::process::id()));
         std::fs::write(&path, text_pdf()).unwrap();
         let mut doc = Document::open(&api, &path, None).expect("open");
-        let hits = crate::search::find_all(doc.text(&api, 0), &crate::search::fold_query("HELLO"));
+        use crate::select::Caret;
+        assert_eq!(doc.text_between(Caret { page: 0, pos: 0 }, Caret { page: 0, pos: 5 }), "Hello");
+        let hits = crate::search::find_all(doc.text(0), &crate::search::fold_query("HELLO"));
         assert_eq!(hits.len(), 2);
-        let rects = doc.hit_rects(&api, 0, &hits);
-        let r = rects[0][0];
+        let rects = doc.hit_rects(0, &hits);
+        let r = rects.get(0).unwrap()[0];
         // the first "Hello" starts 20 pt from the left of a 200 pt page, its baseline 50 pt up
         assert!((r[0] - 0.10).abs() < 0.02, "{r:?}");
         assert!(r[1] > 0.30 && r[3] < 0.55 && r[3] > r[1], "{r:?}");
-        assert!(rects[1][0][0] > r[2], "the second hello is further right");
-        doc.close(&api);
+        assert!(rects.get(1).unwrap()[0][0] > r[2], "the second hello is further right");
+        doc.texts.clear();
+        doc.text_bytes = TEXT_BUDGET;
+        assert_eq!(crate::search::find_all(doc.text(0), &crate::search::fold_query("HELLO")), hits);
+        assert!(doc.texts.is_empty(), "can still search beyond the cache budget");
+        drop(doc);
         let _ = std::fs::remove_file(&path);
     }
 
     fn dll_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")
+    }
+
+    #[test]
+    fn scroll_jump_culls_only_the_old_pages_of_the_affected_pane() {
+        let worker = Worker { shared: Arc::new((Mutex::new(State::default()), Condvar::new())), rx: flume::unbounded().1 };
+        for doc in [1, 2] {
+            for page in 0..100 {
+                worker.layer(doc, page);
+                worker.rects(RectsJob { id: doc, doc, page, hits: Arc::new(vec![(1, 1)]) });
+            }
+        }
+        worker.retain_page_work(1, 55..75, Some(1));
+        worker.with(|s| {
+            assert_eq!(s.layers.len(), 120);
+            assert_eq!(s.rects.len(), 121);
+            assert!(s.rects.iter().any(|r| r.doc == 1 && r.page == 1));
+            assert_eq!(s.layers.iter().filter(|(d, _)| *d == 2).count(), 100);
+            assert_eq!(s.rects.iter().filter(|r| r.doc == 2).count(), 100);
+        });
+    }
+
+    #[test]
+    fn split_search_and_pending_form_saves_are_independent() {
+        let worker = Worker { shared: Arc::new((Mutex::new(State::default()), Condvar::new())), rx: flume::unbounded().1 };
+        for (doc, id) in [(10, 1), (20, 2)] {
+            worker.search(doc, Some(SearchJob { id, doc, query: crate::search::fold_query("a"), order: vec![1, 0], next: 0 }));
+            worker.rects(RectsJob { id, doc, page: 1, hits: Arc::new(vec![(1, 1)]) });
+        }
+        worker.search(10, None);
+        worker.with(|s| {
+            assert_eq!(s.searches.len(), 1);
+            assert_eq!(s.searches[0].doc, 20);
+            assert_eq!(s.rects.len(), 1);
+            assert_eq!(s.rects[0].id, 2);
+            assert_eq!(s.search_ids.get(&10), None);
+        });
+        worker.form(20, FormEvent::Text("last letter".into()));
+        worker.save(20, SaveTarget::Current);
+        worker.close(20);
+        worker.with(|s| {
+            assert!(s.searches.is_empty() && s.rects.is_empty() && s.search_ids.is_empty());
+            assert!(matches!(&s.forms[0].1, FormOp::Event(FormEvent::Text(_))));
+            assert!(matches!(&s.forms[1].1, FormOp::Save(_)));
+        });
+    }
+
+    #[test]
+    fn copy_streams_utf16_preserving_blank_pages_and_skips_empty_selections() {
+        use crate::select::Caret;
+        let new = || CopyJob::new(12, Caret { page: 5, pos: 0 }, Caret { page: 8, pos: 5 });
+        let mut job = new();
+        for s in ["", "Ž 😀", "", "last"] { job.append(s).unwrap(); }
+        assert_eq!(job.next, 9);
+        assert_eq!(String::from_utf16(&job.finish()).unwrap(), "\r\nŽ 😀\r\n\r\nlast");
+        let mut blank = new();
+        for s in ["", "  ", "\r\n", "\t"] { blank.append(s).unwrap(); }
+        assert!(blank.finish().is_empty());
+    }
+
+    #[test]
+    fn bitmap_bounds_are_checked_before_rendering() {
+        assert!(white_bitmap(-1, -1).is_none());
+        assert!(white_bitmap(0, 100).is_none());
+        assert!(white_bitmap(65536, 65536).is_none());
+        assert_eq!(white_bitmap(2, 1).unwrap(), [255; 8]);
+    }
+
+    #[test]
+    fn save_as_checks_what_was_confirmed_before_waiting_for_the_pdf_thread() {
+        let _one = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).unwrap();
+        let dir = std::env::temp_dir().join(format!("skyleaf-confirm-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let src = dir.join("source.pdf");
+        let dest = dir.join("out.pdf");
+        std::fs::write(&src, tiny_pdf()).unwrap();
+        let mut doc = Document::open(&api, &src, None).unwrap();
+        let chosen = || SaveTarget::Chosen { path: dest.clone(), expected: crate::forms::stamp(&dest) };
+        let new_file = chosen();
+        std::fs::write(&dest, b"created while queued").unwrap();
+        assert_eq!(doc.save(&new_file), Err(SaveError::Changed));
+        let existing = chosen();
+        std::fs::write(&dest, b"another app just saved its work").unwrap();
+        assert_eq!(doc.save(&existing), Err(SaveError::Changed));
+        assert_eq!(doc.path, src);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"another app just saved its work");
+
+        // A new confirmation authorizes precisely that version.
+        doc.save(&chosen()).unwrap();
+        assert_eq!(doc.path, dest);
+        assert!(std::fs::read(&dest).unwrap().starts_with(b"%PDF"));
+        drop(doc);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn early_return_releases_file_and_page_handles() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _one = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).unwrap();
+        let path = std::env::temp_dir().join(format!("skyleaf-release-{}.pdf", std::process::id()));
+        let exclusive = || File::options().read(true).share_mode(0).open(&path);
+        std::fs::write(&path, tiny_pdf()).unwrap();
+        let inspect = || -> Result<(), OpenError> {
+            let mut doc = Document::open(&api, &path, None)?;
+            assert!(doc.page(0).is_some());
+            assert!(exclusive().is_err());
+            Err(OpenError::Security)
+        };
+        assert_eq!(inspect(), Err(OpenError::Security));
+        drop(exclusive().expect("file released on early return"));
+        std::fs::write(&path, b"not a PDF").unwrap();
+        assert_eq!(inspect(), Err(OpenError::NotPdf));
+        drop(exclusive().expect("file released on failed load"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2072,20 +2137,22 @@ pub(crate) mod tests {
         std::fs::write(&path, tiny_pdf()).unwrap();
 
         let mut doc = Document::open(&api, &path, None).expect("open");
-        assert_eq!(doc.pages, vec![(200.0, 100.0)]);
-        // the page at 2 px per point is 400 Ãƒâ€” 200; take the tile 0..200 Ãƒâ€” 0..200 (the left half)
+        assert_eq!(doc.pages.as_slice(), &[(200.0, 100.0)]);
+        assert!(doc.layer(1).fields.is_empty());
+        assert_eq!(Arc::strong_count(&doc.pages), 1);
+        // the page at 2 px per point is 400 × 200; take the tile 0..200 × 0..200 (the left half)
         let key = TileKey { doc: 1, page: 0, page_w: 400, page_h: 200, tx: 0, ty: 0, look: 0 };
-        let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
+        let px = doc.render_tile(&TileReq { key, x: 0, y: 0, w: 200, h: 200 }).expect("render");
         let at = |x: usize, y: usize| &px[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4];
         // the square spans x 40..140 and (from the top) y 60..160 at this size
         assert_eq!(at(90, 110), &[0, 0, 0, 255]);
         assert_eq!(at(10, 10), &[255, 255, 255, 255]);
         assert_eq!(at(150, 110), &[255, 255, 255, 255]);
         // an offset tile sees the same page moved: x 100..300 holds the square's right part
-        let px2 = doc.render_tile(&api, &TileReq { key, x: 100, y: 0, w: 200, h: 200 }).unwrap();
+        let px2 = doc.render_tile(&TileReq { key, x: 100, y: 0, w: 200, h: 200 }).unwrap();
         assert_eq!(&px2[(110 * 200 + 20) * 4..(110 * 200 + 20) * 4 + 4], &[0, 0, 0, 255]);
         assert_eq!(&px2[(110 * 200 + 60) * 4..(110 * 200 + 60) * 4 + 4], &[255, 255, 255, 255]);
-        doc.close(&api);
+        drop(doc);
 
         std::fs::write(&path, b"not a pdf at all").unwrap();
         assert_eq!(Document::open(&api, &path, None).err(), Some(OpenError::NotPdf));
@@ -2108,14 +2175,14 @@ mod bench {
         let mut doc = Document::open(&api, std::path::Path::new(&path), None).unwrap();
         let n = doc.pages.len() as u32;
         let t = Instant::now();
-        let chars: usize = (0..n).map(|p| doc.text(&api, p).len()).sum();
+        let chars: usize = (0..n).map(|p| doc.text(p).len()).sum();
         let index = t.elapsed();
         let q = crate::search::fold_query("skyleaf page");
         let t = Instant::now();
-        let hits: usize = (0..n).map(|p| crate::search::find_all(doc.text(&api, p), &q).len()).sum();
+        let hits: usize = (0..n).map(|p| crate::search::find_all(doc.text(p), &q).len()).sum();
         let search = t.elapsed();
-        println!("{n} pages, {chars} chars: text read in {index:?}; a search over all of it in {search:?} ({hits} hits)");
-        doc.close(&api);
+        println!("{n} pages, {chars} chars: text read in {index:?}; a search over all of it in {search:?} ({hits} hits), {} bytes indexed", doc.text_bytes);
+        drop(doc);
     }
 }
 
@@ -2135,12 +2202,12 @@ mod password_tests {
         assert_eq!(Document::open(&api, &path, None).err(), Some(OpenError::Password));
         assert_eq!(Document::open(&api, &path, Some("wrong")).err(), Some(OpenError::Password));
         let mut doc = Document::open(&api, &path, Some("skyleaf")).expect("opens with the password");
-        let layer = doc.layer(&api, 0);
+        let layer = doc.layer(0);
         let text: String = layer.chars.iter().collect();
         assert!(text.contains("Unlocked: Skyleaf"), "{text:?}");
         // every visible character has a box on the page
         assert!(layer.boxes.iter().zip(&layer.chars).filter(|(_, c)| !c.is_whitespace()).all(|(b, _)| b[2] > b[0] && b[0] >= 0.0 && b[2] <= 1.0));
-        doc.close(&api);
+        drop(doc);
     }
 }
 
@@ -2159,7 +2226,7 @@ mod link_tests {
         let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
         let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let mut doc = Document::open(&api, &path, None).unwrap();
-        let layer = doc.layer(&api, 0);
+        let layer = doc.layer(0);
         println!("{:#?}", layer.links);
         let to_page = layer.links.iter().find(|l| matches!(l.target, Target::Page { .. })).expect("page link");
         assert!(matches!(to_page.target, Target::Page { page: 2, .. }), "{:?}", to_page.target);
@@ -2168,7 +2235,7 @@ mod link_tests {
         assert!((r[0] - 70.0 / 595.0).abs() < 0.01 && (r[1] - 108.0 / 842.0).abs() < 0.01, "{r:?}");
         let web = layer.links.iter().find(|l| matches!(&l.target, Target::Uri(u) if u.contains("example.com"))).expect("web link");
         assert!(web.rects[0][1] > r[3], "the web address is below the contents line");
-        doc.close(&api);
+        drop(doc);
     }
 }
 
@@ -2185,17 +2252,17 @@ mod outline_tests {
         let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
         let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let mut doc = Document::open(&api, &path, None).unwrap();
-        let o = doc.outline(&api);
+        let o = doc.outline();
         let titles: Vec<(&str, u8)> = o.iter().map(|i| (i.title.as_str(), i.depth)).collect();
         assert_eq!(titles, vec![("Contents", 0), ("Chapter three", 0), ("Section 3.1", 1)]);
         assert!(matches!(o[1].target, Some(Target::Page { page: 2, y: Some(y) }) if y.abs() < 0.001), "{:?}", o[1].target);
         assert!(matches!(o[2].target, Some(Target::Page { page: 2, y: Some(y) }) if (y - 0.5).abs() < 0.01));
         // a thumbnail is a whole page drawn small
         let key = TileKey { doc: 1, page: 0, page_w: 60, page_h: 85, tx: 0, ty: 0, look: 0 };
-        let px = doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 60, h: 85 }).unwrap();
+        let px = doc.render_tile(&TileReq { key, x: 0, y: 0, w: 60, h: 85 }).unwrap();
         assert_eq!(px.len(), 60 * 85 * 4);
         let _ = &mut doc;
-        doc.close(&api);
+        drop(doc);
     }
 }
 
@@ -2213,7 +2280,7 @@ mod form_tests {
         let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let mut doc = Document::open(&api, &path, None).unwrap();
         assert_eq!(doc.forms, 1);
-        let layer = doc.layer(&api, 0);
+        let layer = doc.layer(0);
         let kinds: Vec<u8> = layer.fields.iter().map(|f| f.kind).collect();
         use crate::forms::{FIELD_CHECKBOX, FIELD_COMBO, FIELD_TEXT};
         assert_eq!(kinds, vec![FIELD_TEXT, FIELD_TEXT, FIELD_CHECKBOX, FIELD_COMBO, FIELD_TEXT]);
@@ -2223,45 +2290,60 @@ mod form_tests {
         // a click in Name gives it the keyboard
         let (cx, cy) = ((name[0] + name[2]) / 2.0, (name[1] + name[3]) / 2.0);
         for kind in [MouseKind::Down, MouseKind::Up] {
-            let out = doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind, mods: 0 });
+            let out = doc.form_event(FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind, mods: 0 });
             if kind == MouseKind::Up {
                 let focus = out.focus.expect("focus asked").expect("a field has focus");
                 assert_eq!((focus.0, focus.1), (0, crate::forms::FIELD_TEXT));
             }
         }
-        let out = doc.form_event(&api, FormEvent::Text("Zoran Š".into()));
+        let out = doc.form_event(FormEvent::Text("Field Š".into()));
         assert!(out.changed, "typing changes the document");
         assert!(!out.dirty.is_empty(), "and redraws the field");
         // Backspace in an empty field changes nothing (Note is empty)
         let note = layer.fields[1].rect;
         let (nx, ny) = ((note[0] + note[2]) / 2.0, (note[1] + note[3]) / 2.0);
-        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Down, mods: 0 });
-        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Up, mods: 0 });
-        let out = doc.form_event(&api, FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
+        doc.form_event(FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Down, mods: 0 });
+        doc.form_event(FormEvent::Mouse { page: 0, fx: nx, fy: ny, kind: MouseKind::Up, mods: 0 });
+        let out = doc.form_event(FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
         assert!(!out.changed, "Backspace in an empty field is no change");
         // an emoji goes in whole
-        let out = doc.form_event(&api, FormEvent::Text("a😀b".into()));
+        let out = doc.form_event(FormEvent::Text("a😀b".into()));
         assert!(out.changed);
-        doc.form_event(&api, FormEvent::SelectAll);
-        assert_eq!(doc.form_event(&api, FormEvent::Copy).copied.as_deref(), Some("a😀b"));
+        doc.form_event(FormEvent::SelectAll);
+        assert_eq!(doc.form_event(FormEvent::Copy).copied.as_deref(), Some("a😀b"));
+        // No owner window. Refusal must leave both the text and its selection intact.
+        let failed = doc.form_event(FormEvent::Cut { owner: 0 });
+        assert!(failed.copy_failed && !failed.changed);
+        assert_eq!(doc.form_event(FormEvent::Copy).copied.as_deref(), Some("a😀b"));
+        let mut received = String::new();
+        let cut = doc.apply_form_event(FormEvent::Cut { owner: 42 }, |owner, units| {
+            assert_eq!(owner, 42);
+            received = String::from_utf16(units).unwrap();
+            true
+        });
+        assert_eq!(received, "a😀b");
+        assert!(cut.changed && !cut.copy_failed && cut.copied.is_none());
+        doc.form_event(FormEvent::SelectAll);
+        assert!(doc.form_event(FormEvent::Copy).copied.is_none());
+        doc.form_event(FormEvent::Text(received));
         // back to Name
-        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Down, mods: 0 });
-        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Up, mods: 0 });
-        doc.form_event(&api, FormEvent::Key { vk: 0x23, ch: None, mods: 0 });
+        doc.form_event(FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Down, mods: 0 });
+        doc.form_event(FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind: MouseKind::Up, mods: 0 });
+        doc.form_event(FormEvent::Key { vk: 0x23, ch: None, mods: 0 });
         // Backspace, then select all and copy
-        doc.form_event(&api, FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
-        doc.form_event(&api, FormEvent::SelectAll);
-        let copied = doc.form_event(&api, FormEvent::Copy).copied;
-        assert_eq!(copied.as_deref(), Some("Zoran "));
+        doc.form_event(FormEvent::Key { vk: 0x08, ch: Some(8), mods: 0 });
+        doc.form_event(FormEvent::SelectAll);
+        let copied = doc.form_event(FormEvent::Copy).copied;
+        assert_eq!(copied.as_deref(), Some("Field "));
         // the check box
         let agree = layer.fields[2].rect;
         let (ax, ay) = ((agree[0] + agree[2]) / 2.0, (agree[1] + agree[3]) / 2.0);
-        doc.form_event(&api, FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Down, mods: 0 });
-        let up = doc.form_event(&api, FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Up, mods: 0 });
+        doc.form_event(FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Down, mods: 0 });
+        let up = doc.form_event(FormEvent::Mouse { page: 0, fx: ax, fy: ay, kind: MouseKind::Up, mods: 0 });
         assert!(up.changed, "checking it changes the document");
         // drawn with its fields
         let key = TileKey { doc: 1, page: 0, page_w: 595, page_h: 842, tx: 0, ty: 0, look: 0 };
-        assert!(doc.render_tile(&api, &TileReq { key, x: 0, y: 0, w: 595, h: 842 }).is_some());
+        assert!(doc.render_tile(&TileReq { key, x: 0, y: 0, w: 595, h: 842 }).is_some());
 
         // printed (and previewed) from a copy with the fields flattened in: what was typed shows,
         // a field marked not to print doesn't
@@ -2270,23 +2352,28 @@ mod form_tests {
             (y0 + 3..y1 - 3).flat_map(|y| (x0 + 3..x1 - 3).map(move |x| (x, y))).filter(|&(x, y)| px[(y * 595 + x) * 4] < 100).count()
         };
         let screen = layer.fields[4].rect;
-        let px = doc.printable(&api).unwrap().render_page(&api, 0, 595, 842, 0, false).unwrap();
+        let original_sizes = doc.pages.clone();
+        assert!(Arc::ptr_eq(&doc.printable().unwrap().pages, &original_sizes));
+        let px = doc.printable().unwrap().render_page(0, 595, 842, 0, false).unwrap();
         assert!(dark_in(&px, name) > 20, "the typed name prints ({} dark pixels)", dark_in(&px, name));
         assert_eq!(dark_in(&px, screen), 0, "a field marked not to print stays off paper");
-        doc.drop_print_copy(&api);
+        doc.drop_print_copy();
 
         // saved, the values are in the file
         let out_path = std::env::temp_dir().join(format!("skyleaf-form-{}.pdf", std::process::id()));
-        doc.save(&api, &out_path).unwrap();
-        doc.close(&api);
+        doc.save(&SaveTarget::Chosen { path: out_path.clone(), expected: None }).unwrap();
+        assert_eq!(doc.stamp, crate::forms::stamp(&out_path));
+        doc.save(&SaveTarget::Current).unwrap();
+        assert_eq!(doc.stamp, crate::forms::stamp(&out_path));
+        drop(doc);
         let saved = std::fs::read(&out_path).unwrap();
         assert!(saved.len() > std::fs::metadata(&path).unwrap().len() as usize);
         let mut again = Document::open(&api, &out_path, None).unwrap();
         assert_eq!(again.forms, 1);
-        let _ = again.layer(&api, 0);
-        again.close(&api);
+        let _ = again.layer(0);
+        drop(again);
         let text = String::from_utf8_lossy(&saved);
-        assert!(text.contains("Zoran") || text.contains("005A006F"), "the typed name is saved");
+        assert!(text.contains("Field") || text.contains("00460069"), "the typed name is saved");
         assert!(text.contains("/V /Yes") || text.contains("/V/Yes"), "the check box is saved checked");
         let _ = std::fs::remove_file(&out_path);
 
@@ -2294,16 +2381,16 @@ mod form_tests {
         let path2 = std::env::temp_dir().join(format!("skyleaf-form2-{}.pdf", std::process::id()));
         std::fs::copy(&path, &path2).unwrap();
         let mut doc = Document::open(&api, &path2, None).unwrap();
-        doc.form_event(&api, FormEvent::Text("x".into()));
+        doc.form_event(FormEvent::Text("x".into()));
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut other = std::fs::read(&path2).unwrap();
         other.extend_from_slice(b"
 % changed elsewhere
 ");
         std::fs::write(&path2, &other).unwrap();
-        assert_eq!(doc.save(&api, &path2), Err(SaveError::Changed));
+        assert_eq!(doc.save(&SaveTarget::Current), Err(SaveError::Changed));
         assert_eq!(std::fs::read(&path2).unwrap(), other, "the other app's file is untouched");
-        doc.close(&api);
+        drop(doc);
         let _ = std::fs::remove_file(&path2);
     }
 }

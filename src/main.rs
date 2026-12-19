@@ -3,8 +3,11 @@
 
 mod app;
 mod backdrop;
+mod clipboard;
 mod dialog;
+mod dib;
 mod forms;
+mod glass;
 mod icons;
 mod input;
 mod ipc;
@@ -15,6 +18,7 @@ mod positions;
 mod print;
 mod print_verb;
 mod printers;
+mod profile;
 mod search;
 mod select;
 mod settings;
@@ -26,11 +30,37 @@ use std::path::PathBuf;
 
 use gpui::{App, Application};
 
+/// Where Skyleaf notes what went wrong: %APPDATA%\Skyleaf\skyleaf.log (About shows it).
+pub fn log_path() -> Option<PathBuf> {
+    profile::path("skyleaf.log")
+}
+
+/// A panic is written to the log (with where it happened) before Skyleaf closes, so that a crash
+/// leaves more than a vanished window. The log is kept short: it starts again past 256 KB.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = log_path() {
+            use std::io::Write;
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+            let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path) {
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let trace = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(f, "[{secs}] Skyleaf {} panicked: {info}\n{trace}\n", env!("CARGO_PKG_VERSION"));
+            }
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    log_panics();
     trace::mark("main");
     // started by an update: the old Skyleaf finishes closing first
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let verb = args.first().and_then(|a| a.to_str());
+    let force_window = verb == Some("--new-window");
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));
     if !print_only && let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
         update::wait_for(pid);
@@ -47,8 +77,11 @@ fn main() {
     let mut paths: Vec<PathBuf> = files.into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
-    // a Skyleaf already running takes the file, in a new tab
-    let inbox = if print_only { None } else { match ipc::start(&mut paths) {
+    // A selection given in one invocation stays together. Independent launches
+    // can have their own process, keeping PDFium on one thread per process.
+    let settings = settings::Settings::load();
+    let separate = force_window || paths.first().is_some_and(|p| settings.separate_window(p));
+    let inbox = if print_only { None } else { match ipc::start(&mut paths, separate) {
         ipc::Start::Forwarded => return,
         ipc::Start::First(rx) => Some(rx),
         ipc::Start::Alone => None,
@@ -63,7 +96,6 @@ fn main() {
     if let Some(p) = path.as_ref().filter(|_| !photo) {
         worker.open(1, p.clone(), None);
     }
-    let settings = settings::Settings::load();
     let first_photo = path.as_deref().filter(|_| photo).map(|p| app::Reader::first_photo(p, &settings));
 
     let application = Application::new().with_assets(icons::Assets);

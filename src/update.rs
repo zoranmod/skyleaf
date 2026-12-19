@@ -20,6 +20,14 @@ pub const REPO: &str = "zoranmod/skyleaf";
 /// The releases page (opened when Skyleaf can't install by itself).
 pub const PAGE: &str = "https://github.com/zoranmod/skyleaf/releases/latest";
 const STAGE: &str = ".skyleaf-maintenance";
+/// Fixed release assets shared with the packager. PDFium can add new notices.
+const PACKAGE: &str = include_str!("../tools/package-files.txt");
+
+fn managed(rel: &Path) -> bool {
+    PACKAGE.lines().any(|name| rel == Path::new(name))
+        || (rel.parent() == Some(Path::new("licenses/pdfium"))
+            && matches!(rel.extension().and_then(|s| s.to_str()), Some("txt" | "ijg" | "md")))
+}
 const OWNER: &[u8] = b"Skyleaf update workspace v1";
 /// The most a release zip may be (it is about 7 MB).
 const MAX_ZIP: usize = 64 << 20;
@@ -42,16 +50,18 @@ struct Feed {
     downloads: String,
 }
 
+fn test_origin(base: &str) -> Option<String> {
+    let port = base.trim_end_matches('/').strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+    (port != 0).then(|| format!("http://127.0.0.1:{port}"))
+}
+
 fn feed() -> Feed {
-    if let Ok(base) = std::env::var("SKYLEAF_UPDATE_FEED") {
-        if base.starts_with("http://127.0.0.1:") {
-            let base = base.trim_end_matches('/');
-            return Feed {
-                api: format!("{base}/api/latest"),
-                page: format!("{base}/latest"),
-                downloads: format!("{base}/download/"),
-            };
-        }
+    if let Some(base) = std::env::var("SKYLEAF_UPDATE_FEED").ok().and_then(|s| test_origin(&s)) {
+        return Feed {
+            api: format!("{base}/api/latest"),
+            page: format!("{base}/latest"),
+            downloads: format!("{base}/download/"),
+        };
     }
     Feed {
         api: format!("https://api.github.com/repos/{REPO}/releases/latest"),
@@ -65,17 +75,28 @@ pub fn current() -> &'static str {
 }
 
 pub fn parse_version(s: &str) -> Option<Vec<u32>> {
-    let s = s.trim();
     let s = s.strip_prefix('v').unwrap_or(s);
-    let parts: Option<Vec<u32>> = s.split('.').map(|p| if p.is_empty() || p.len() > 6 { None } else { p.parse().ok() }).collect();
+    let parts: Option<Vec<u32>> = s.split('.').take(5).map(|p| {
+        if p.is_empty() || p.len() > 6 || !p.bytes().all(|b| b.is_ascii_digit()) { None } else { p.parse().ok() }
+    }).collect();
     parts.filter(|p| (2..=4).contains(&p.len()))
 }
 
 pub fn is_newer(candidate: &str, than: &str) -> bool {
     match (parse_version(candidate), parse_version(than)) {
-        (Some(a), Some(b)) => a > b,
+        (Some(mut a), Some(mut b)) => {
+            a.resize(4, 0);
+            b.resize(4, 0);
+            a > b
+        }
         _ => false,
     }
+}
+
+fn release_version(tag: &str) -> Option<String> {
+    let version = tag.strip_prefix('v')?;
+    parse_version(tag)?;
+    Some(version.to_owned())
 }
 
 fn zip_name(version: &str) -> String {
@@ -101,10 +122,7 @@ fn from_api(f: &Feed, body: &[u8]) -> Result<Release, String> {
     let text = std::str::from_utf8(body).map_err(|_| "GitHub's answer wasn't readable")?;
     let v = json::parse(text).ok_or("GitHub's answer wasn't readable")?;
     let tag = v.get("tag_name").and_then(|t| t.str()).unwrap_or_default();
-    let version = tag.strip_prefix('v').unwrap_or_default().to_string();
-    if parse_version(&version).is_none() {
-        return Err("The latest release has no version number".into());
-    }
+    let version = release_version(tag).ok_or("The latest release has no version number")?;
     if v.get("draft").and_then(|d| d.bool()) == Some(true) || v.get("prerelease").and_then(|d| d.bool()) == Some(true) {
         return Err("The latest release isn't final".into());
     }
@@ -139,10 +157,7 @@ fn from_page(f: &Feed) -> Result<Release, String> {
         .as_deref()
         .and_then(|l| l.rsplit_once("/releases/tag/").map(|(_, t)| t.to_string()))
         .ok_or("GitHub is busy. Try again in a while.")?;
-    let version = tag.strip_prefix('v').unwrap_or_default().to_string();
-    if parse_version(&version).is_none() {
-        return Err("GitHub is busy. Try again in a while.".into());
-    }
+    let version = release_version(&tag).ok_or("GitHub is busy. Try again in a while.")?;
     let base = format!("{}{tag}/", f.downloads);
     let zip = zip_name(&version);
     Ok(Release {
@@ -296,9 +311,7 @@ pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) ->
     unzip(&file, &stage)?;
     let _ = std::fs::remove_file(&file);
     let new = stage.join("Skyleaf");
-    if !new.join("skyleaf.exe").is_file() || !new.join("pdfium.dll").is_file() {
-        return Err("The update is missing its files".into());
-    }
+    validate_package(&new)?;
     Ok(download)
 }
 
@@ -323,6 +336,9 @@ fn unzip(zip: &Path, into: &Path) -> Result<(), String> {
 
 /// Every file under `dir`, as paths relative to it.
 fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if is_redirect(&std::fs::symlink_metadata(dir)?) {
+        return Err(std::io::Error::other("redirected package directory"));
+    }
     let mut out = vec![];
     let mut todo = vec![PathBuf::new()];
     while let Some(rel) = todo.pop() {
@@ -341,6 +357,20 @@ fn files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn validate_package(new: &Path) -> Result<(), String> {
+    let list = files(new).map_err(|e| format!("Couldn't read the update ({e})"))?;
+    if list.iter().any(|p| !managed(p)) {
+        return Err("The update contains unexpected files. Open the release page to review the package.".into());
+    }
+    for name in PACKAGE.lines() {
+        let path = Path::new(name);
+        if !list.iter().any(|p| p == path) || !std::fs::metadata(new.join(path)).is_ok_and(|m| m.len() > 0) {
+            return Err(format!("The update is missing {name}."));
+        }
+    }
+    Ok(())
+}
+
 pub fn install(mut download: Download, dir: &Path) -> Result<(), String> {
     let backup = download.root.join("previous");
     download.preserve = true;
@@ -355,6 +385,9 @@ fn swap(new: &Path, dir: &Path, backup: &Path) -> Result<(), String> {
     let list = files(new).map_err(|e| format!("Couldn't install the update ({e})"))?;
     // A portable installation can contain junctions into an unrelated folder.
     for rel in &list {
+        if !managed(rel) {
+            return Err(format!("Unexpected file in update: {}", rel.display()));
+        }
         for component in rel.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             match std::fs::symlink_metadata(dir.join(component)) {
                 Ok(m) if is_redirect(&m) => return Err(format!("Update path is redirected: {}", component.display())),
@@ -425,26 +458,38 @@ pub fn clean_up() {
 /// Skyleaf's own folders: a user's file that merely has that ending in its name stays.
 fn legacy_cleanup(dir: &Path) {
     for sub in ["", "licenses", "licenses/pdfium", "tools"] {
+        if Path::new(sub).ancestors().any(|part| {
+            !std::fs::symlink_metadata(dir.join(part)).is_ok_and(|m| m.is_dir() && !is_redirect(&m))
+        }) { continue; }
         let folder = dir.join(sub);
         let Ok(list) = std::fs::read_dir(&folder) else { continue };
         for entry in list.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(i) = name.rfind(".skyleaf-old") else { continue };
             let tail = &name[i + ".skyleaf-old".len()..];
-            if !(tail.is_empty() || (tail.len() == 1 && tail.as_bytes()[0].is_ascii_digit())) {
+            if !(tail.is_empty() || matches!(tail.as_bytes(), [b'2'..=b'9'])) {
                 continue;
             }
             let path = entry.path();
             let plain = folder.join(&name[..i]);
-            if i > 0 && plain.is_file() && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let regular = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !is_redirect(&m));
+            if managed(&Path::new(sub).join(&name[..i])) && regular(&plain) && regular(&path) {
                 let _ = std::fs::remove_file(path);
             }
         }
     }
-    // (a stopped download of those versions)
-    let old_stage = dir.join(".skyleaf-update");
-    if std::fs::symlink_metadata(&old_stage).is_ok_and(|m| m.is_dir() && !is_redirect(&m)) && old_stage.join("Skyleaf").is_dir() {
-        let _ = std::fs::remove_dir_all(old_stage);
+    // Older stages have no ownership receipt. Only reclaim a complete old
+    // package with a recognizable inventory, never a folder by name alone.
+    let old = dir.join(".skyleaf-update");
+    if let Ok(list) = files(&old)
+        && list.iter().any(|p| p == Path::new("Skyleaf/skyleaf.exe"))
+        && list.iter().any(|p| p == Path::new("Skyleaf/pdfium.dll"))
+        && list.iter().all(|p| p.strip_prefix("Skyleaf").is_ok_and(managed))
+    {
+        for file in list { let _ = std::fs::remove_file(old.join(file)); }
+        for sub in ["Skyleaf/licenses/pdfium", "Skyleaf/licenses", "Skyleaf/tools", "Skyleaf", ""] {
+            let _ = std::fs::remove_dir(old.join(sub));
+        }
     }
 }
 
@@ -787,14 +832,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("licenses")).unwrap();
         for f in ["skyleaf.exe", "skyleaf.exe.skyleaf-old", "pdfium.dll", "pdfium.dll.skyleaf-old2",
-                  "licenses/a.txt", "licenses/a.txt.skyleaf-old", "lonely.skyleaf-old", "x.pdf", "x.pdf.skyleaf-old copy"] {
+                  "licenses/gpui-LICENSE.txt", "licenses/gpui-LICENSE.txt.skyleaf-old", "lonely.skyleaf-old", "x.pdf", "x.pdf.skyleaf-old", "x.pdf.skyleaf-old copy"] {
             std::fs::write(root.join(f), b"1").unwrap();
         }
         legacy_cleanup(&root);
-        for gone in ["skyleaf.exe.skyleaf-old", "pdfium.dll.skyleaf-old2", "licenses/a.txt.skyleaf-old"] {
+        for gone in ["skyleaf.exe.skyleaf-old", "pdfium.dll.skyleaf-old2", "licenses/gpui-LICENSE.txt.skyleaf-old"] {
             assert!(!root.join(gone).exists(), "{gone}");
         }
-        for kept in ["skyleaf.exe", "pdfium.dll", "licenses/a.txt", "lonely.skyleaf-old", "x.pdf.skyleaf-old copy"] {
+        for kept in ["skyleaf.exe", "pdfium.dll", "licenses/gpui-LICENSE.txt", "lonely.skyleaf-old", "x.pdf.skyleaf-old copy"] {
             assert!(root.join(kept).exists(), "{kept}");
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -802,7 +847,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_feed_is_confined_to_loopback() {
+        assert_eq!(test_origin("http://127.0.0.1:5000/").as_deref(), Some("http://127.0.0.1:5000"));
+        for bad in ["http://localhost:5000", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                    "http://127.0.0.1:5000/path", "http://127.0.0.1:5000@other.invalid"] {
+            assert!(test_origin(bad).is_none());
+        }
+    }
+
+    #[test]
     fn versions_compare() {
+        assert!(!is_newer("0.7.0.0", "0.7"));
+        assert!(is_newer("0.7.0.1", "0.7"));
+        assert!(parse_version("1.+1").is_none());
+        for bad in ["1.2", "vv1.2", "v 1.2", "v1.2 ", "v1.2.3.4.5"] {
+            assert!(release_version(bad).is_none());
+        }
         assert!(is_newer("0.7.1", "0.7.0"));
         assert!(is_newer("v0.10.0", "0.9.9"));
         assert!(!is_newer("0.7.0", "0.7.0"));
@@ -842,6 +902,31 @@ mod tests {
     }
 
     #[test]
+    fn only_known_complete_packages_can_be_installed_or_cleaned() {
+        let root = std::env::temp_dir().join(format!("skyleaf-inventory-{}", std::process::id()));
+        let stage = root.join(".skyleaf-update/Skyleaf");
+        std::fs::create_dir_all(&stage).unwrap();
+        for name in PACKAGE.lines() {
+            let p = stage.join(name);
+            assert!(managed(Path::new(name)));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"test").unwrap();
+        }
+        validate_package(&stage).unwrap();
+        let stray = stage.join("notes.pdf");
+        std::fs::write(&stray, b"owner").unwrap();
+        assert!(validate_package(&stage).is_err());
+        legacy_cleanup(&root);
+        assert_eq!(std::fs::read(&stray).unwrap(), b"owner");
+        std::fs::remove_file(&stray).unwrap();
+        std::fs::remove_file(stage.join("tools/register.ps1")).unwrap();
+        assert!(validate_package(&stage).is_err());
+        legacy_cleanup(&root);
+        assert!(!stage.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn cleanup_only_reclaims_completed_updates_while_idle() {
         let root = std::env::temp_dir().join(format!("skyleaf-clean-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -872,23 +957,23 @@ mod tests {
         std::fs::create_dir_all(app.join("licenses")).unwrap();
         std::fs::create_dir_all(new.join("licenses")).unwrap();
         std::fs::write(app.join("skyleaf.exe"), "old exe").unwrap();
-        std::fs::write(app.join("licenses").join("a.txt"), "old a").unwrap();
+        std::fs::write(app.join("licenses").join("gpui-LICENSE.txt"), "old a").unwrap();
         std::fs::write(new.join("skyleaf.exe"), "new exe").unwrap();
-        std::fs::write(new.join("licenses").join("a.txt"), "new a").unwrap();
-        std::fs::write(new.join("licenses").join("b.txt"), "new b").unwrap();
+        std::fs::write(new.join("licenses").join("gpui-LICENSE.txt"), "new a").unwrap();
+        std::fs::write(new.join("licenses").join("rust-crates.txt"), "new b").unwrap();
         swap(&new, &app, &root.join("backup")).unwrap();
         assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
-        assert_eq!(std::fs::read_to_string(app.join("licenses").join("b.txt")).unwrap(), "new b");
+        assert_eq!(std::fs::read_to_string(app.join("licenses").join("rust-crates.txt")).unwrap(), "new b");
         assert_eq!(std::fs::read_to_string(root.join("backup/skyleaf.exe")).unwrap(), "old exe");
         // a swap that fails half way puts everything back
-        std::fs::create_dir_all(new.join("sub")).unwrap();
+        std::fs::create_dir_all(new.join("tools")).unwrap();
         std::fs::write(new.join("skyleaf.exe"), "newer exe").unwrap();
-        std::fs::write(new.join("sub").join("x.txt"), "x").unwrap();
-        std::fs::write(app.join("sub"), "a file where a folder goes").unwrap();
-        std::fs::write(new.join("licenses").join("a.txt"), "newer a").unwrap();
+        std::fs::write(new.join("tools").join("register.ps1"), "x").unwrap();
+        std::fs::write(app.join("tools"), "a file where a folder goes").unwrap();
+        std::fs::write(new.join("licenses").join("gpui-LICENSE.txt"), "newer a").unwrap();
         assert!(swap(&new, &app, &root.join("backup2")).is_err());
         assert_eq!(std::fs::read_to_string(app.join("skyleaf.exe")).unwrap(), "new exe");
-        assert_eq!(std::fs::read_to_string(app.join("licenses").join("a.txt")).unwrap(), "new a");
+        assert_eq!(std::fs::read_to_string(app.join("licenses").join("gpui-LICENSE.txt")).unwrap(), "new a");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

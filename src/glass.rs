@@ -1,0 +1,202 @@
+//! The Sky family's drawn glass (DESIGN.md section 7, Skyshot's `src/glass.rs`) for Skyleaf's
+//! floating panels: the screen under a panel, taken as it opens, at a quarter size, blurred,
+//! calmed when large and tinted with the theme's glass colour, denser over a bright page. GPUI
+//! draws it, scaled up, as the panel's background (the blur is smooth, so the GPU's scaling of
+//! the quarter-size picture is all the detail it needs).
+
+use std::sync::Arc;
+
+use gpui::RenderImage;
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CAPTUREBLT, ClientToScreen, GetDC, ReleaseDC, SRCCOPY,
+};
+
+use crate::dib::Dib;
+use crate::theme::{Kind, tokens, tokens::glass::drawn as recipe};
+
+/// A panel's backdrop: the picture (a quarter of the panel's size, already tinted) and the size
+/// in logical pixels of the rectangle it was taken of.
+#[derive(Clone)]
+pub struct Backdrop {
+    pub image: Arc<RenderImage>,
+    pub size: (f32, f32),
+    /// Where it was taken (logical px in the window's client area), to tell a moved panel.
+    pub at: (f32, f32),
+    /// The theme it was tinted for (a theme change takes it again).
+    pub kind: Kind,
+}
+
+/// Takes the backdrop of the rectangle (x, y, w, h) of `hwnd`'s client area, in logical pixels
+/// at `scale`, for a panel of the theme `kind`. None where Windows gives no picture: the panel
+/// is then solid (`surface`), as DESIGN.md asks.
+pub fn take(hwnd: HWND, (x, y, w, h): (f32, f32, f32, f32), scale: f32, kind: Kind) -> Option<Backdrop> {
+    let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let mut origin = POINT { x: (x * scale).round() as i32, y: (y * scale).round() as i32 };
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return None;
+    }
+    let mut b = take_screen((origin.x, origin.y, dw, dh), scale, kind)?;
+    b.at = (x, y);
+    Some(b)
+}
+
+/// The backdrop of the screen rectangle (x, y, w, h) in device pixels, for a window or panel of
+/// that size at `scale` (its `at` is the rectangle's origin in logical pixels).
+pub fn take_screen((x, y, dw, dh): (i32, i32, i32, i32), scale: f32, kind: Kind) -> Option<Backdrop> {
+    if !scale.is_finite() || scale <= 0.0 { return None; }
+    let mut shot = grab(x, y, dw, dh)?;
+    let (w, h) = (dw as f32 / scale, dh as f32 / scale);
+    // Read the selected bitmap directly instead of duplicating every screen pixel.
+    let (bw, bh, data) = glass(shot.bytes()?, dw as usize, dh as usize, w.min(h), kind);
+    let picture = image::RgbaImage::from_raw(bw as u32, bh as u32, data)?;
+    Some(Backdrop { image: Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(picture)])), size: (w, h), at: (x as f32 / scale, y as f32 / scale), kind })
+}
+
+/// The backdrop behind a window that is on the screen (its client area), taken without the
+/// window in it: it is left out of screen pictures for the moment the picture takes.
+pub fn take_behind(hwnd: HWND, scale: f32, kind: Kind) -> Option<Backdrop> {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WINDOW_DISPLAY_AFFINITY,
+    };
+    struct Restore(HWND, WINDOW_DISPLAY_AFFINITY);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = unsafe { SetWindowDisplayAffinity(self.0, self.1) };
+        }
+    }
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut r).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+        let mut previous = 0;
+        GetWindowDisplayAffinity(hwnd, &mut previous).ok()?;
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).ok()?;
+        let _restore = Restore(hwnd, WINDOW_DISPLAY_AFFINITY(previous));
+        DwmFlush().ok()?;
+        take_screen((origin.x, origin.y, r.right, r.bottom), scale, kind)
+    }
+}
+
+/// The screen's pixels in (x, y, w, h) (device pixels), BGRA.
+fn grab(x: i32, y: i32, dw: i32, dh: i32) -> Option<Dib> {
+    if dw < 4 || dh < 4 {
+        return None;
+    }
+    let shot = Dib::new(dw, dh)?;
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        // CAPTUREBLT includes a pinned, layered window in the material.
+        let took = BitBlt(shot.dc, 0, 0, dw, dh, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(None, screen);
+        took.ok()?;
+    }
+    Some(shot)
+}
+
+/// The glass of a BGRA picture `w` by `h`: a quarter-size picture, BGRA, ready to show. `short`
+/// is the panel's shorter side in units (a large one is calmed).
+fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usize, Vec<u8>) {
+    let down = recipe::DOWNSCALE as usize;
+    let (bw, bh) = (w.div_ceil(down), h.div_ceil(down));
+    // eight samples in each 4 x 4 block
+    let mut a = vec![[0f32; 3]; bw * bh];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut acc = [0u32; 3];
+            for (oy, ox) in [(0usize, 0usize), (0, 2), (2, 0), (2, 2), (1, 1), (3, 3), (1, 3), (3, 1)] {
+                let px = (bx * down + ox).min(w - 1);
+                let py = (by * down + oy).min(h - 1);
+                let i = (py * w + px) * 4;
+                acc = [acc[0] + src[i] as u32, acc[1] + src[i + 1] as u32, acc[2] + src[i + 2] as u32];
+            }
+            a[by * bw + bx] = [acc[0] as f32 / 8.0, acc[1] as f32 / 8.0, acc[2] as f32 / 8.0];
+        }
+    }
+    // three box passes each way (close to a Gaussian), wider for a larger surface
+    let r = (bw.min(bh) as i32 / 7).clamp(5, 22);
+    let n = (2 * r + 1) as f32;
+    let mut line = vec![[0f32; 3]; bw.max(bh)];
+    for _ in 0..recipe::BLUR_PASSES as usize {
+        for (len, stride, starts) in [(bw, 1usize, bh), (bh, bw, bw)] {
+            for k in 0..starts {
+                let base = if stride == 1 { k * bw } else { k };
+                let at = |i: i32| a[base + (i.clamp(0, len as i32 - 1) as usize) * stride];
+                let mut acc = [0f32; 3];
+                for d in -r..=r {
+                    let p = at(d);
+                    acc = [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]];
+                }
+                for i in 0..len as i32 {
+                    line[i as usize] = [acc[0] / n, acc[1] / n, acc[2] / n];
+                    let (out, inn) = (at(i - r), at(i + r + 1));
+                    acc = [acc[0] - out[0] + inn[0], acc[1] - out[1] + inn[1], acc[2] - out[2] + inn[2]];
+                }
+                for (i, v) in line.iter().take(len).enumerate() {
+                    a[base + i * stride] = *v;
+                }
+            }
+        }
+    }
+    // calming (a large surface shows what is behind as a hint), and how bright it is behind
+    let keep = (1.0 - (short - recipe::CALM_FROM) / recipe::CALM_SPAN).clamp(recipe::CALM_MIN_KEEP, 1.0);
+    let count = a.len().max(1) as f32;
+    let avg = a.iter().fold([0f32; 3], |s, p| [s[0] + p[0], s[1] + p[1], s[2] + p[2]]).map(|v| v / count);
+    let lum = a.iter().map(|p| (p[0] + 2.0 * p[1] + p[2]) / 4.0).sum::<f32>() / count;
+    // the tint, denser over a bright backdrop (the light theme: over a dark one); OLED is black glass
+    let (glass, tint) = match kind {
+        Kind::Light => (tokens::GLASS_LIGHT.tint, tint_alpha(255.0 - lum)),
+        Kind::Dark => (tokens::GLASS_DARK.tint, tint_alpha(lum)),
+        Kind::Oled => {
+            let [lo, hi] = recipe::OLED_TINT_ALPHA;
+            (tokens::GLASS_OLED.tint, lo + (hi - lo) * lum / 255.0)
+        }
+    };
+    let g = [((glass >> 8) & 255) as f32, ((glass >> 16) & 255) as f32, ((glass >> 24) & 255) as f32]; // BGR
+    let t = tint / 255.0;
+    let mut out = Vec::with_capacity(bw * bh * 4);
+    for (i, p) in a.iter().enumerate() {
+        // (rounded with a little noise, different for each pixel: no bands on a smooth backdrop)
+        let hash = (i as u32).wrapping_mul(2654435761).rotate_left(13).wrapping_mul(0x9E3779B1);
+        let noise = (hash >> 24) as f32 / 255.0;
+        for c in 0..3 {
+            let calmed = p[c] * keep + avg[c] * (1.0 - keep);
+            let v = calmed * (1.0 - t) + g[c] * t;
+            out.push((v + noise).floor().clamp(0.0, 255.0) as u8);
+        }
+        out.push(255);
+    }
+    (bw, bh, out)
+}
+
+/// A window or panel's tint density over a backdrop this bright (0 to 255).
+fn tint_alpha(bright: f32) -> f32 {
+    let base = recipe::tint_alpha::PANEL;
+    (base + (recipe::TINT_ALPHA_BRIGHT_MAX - base) * bright / 255.0).min(recipe::TINT_ALPHA_CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_is_a_quarter_size_and_tinted_denser_over_white() {
+        let white = vec![255u8; 80 * 60 * 4];
+        let (bw, bh, data) = glass(&white, 80, 60, 60.0, Kind::Dark);
+        assert_eq!((bw, bh), (20, 15));
+        assert_eq!(data.len(), 20 * 15 * 4);
+        // over white the dark tint is at its densest: well below white, not black
+        let v = data[0] as u32;
+        assert!((40..=120).contains(&v), "{v}");
+        let black = vec![0u8; 80 * 60 * 4];
+        let (_, _, dark) = glass(&black, 80, 60, 60.0, Kind::Dark);
+        assert!(dark[0] < data[0]);
+    }
+}

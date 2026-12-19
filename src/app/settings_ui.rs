@@ -1,0 +1,1141 @@
+//! Settings uses one stable frame across sections. The header, navigation and
+//! Done button stay put while the cards change. Preferences apply immediately.
+
+
+use gpui::{KeyDownEvent, TitlebarOptions, WeakEntity, WindowOptions};
+
+use super::*;
+use crate::theme::{Choice, tokens::size::settings as metrics};
+
+const W: f32 = metrics::WIDTH + 160.0;
+const H: f32 = 574.0;
+const FOOT: f32 = 64.0;
+const SIDE: f32 = metrics::SIDEBAR_WIDTH + 24.0;
+const TOP: f32 = 88.0;
+const GAP: f32 = metrics::CARD_GAP;
+const PAD: f32 = 24.0;
+/// The About tab's first card (the logo, the name, the version and its button).
+const ABOUT_HEAD: f32 = 84.0;
+
+use crate::settings::DefaultZoom;
+use crate::theme::tokens::size::settings_size_slider as slider;
+
+const SHORTCUTS_TAB: usize = 3;
+const ABOUT_TAB: usize = 4;
+const TABS: [(&str, &str); 5] = [("General", "gear"), ("Reading", "book"), ("Appearance", "theme"), ("Shortcuts", "keyboard"), ("About", "info")];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Key {
+    Recent,
+    FastWheel,
+    Thumbnails,
+    CleanStart,
+    Ghost,
+    Night,
+    Daily,
+}
+
+/// Everything that can be pointed at or reached by Tab, in Tab's order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    Tab(usize),
+    Switch(Key),
+    Segment(Group, usize),
+    Size(u8),
+    Shortcut(usize),
+    DefaultApps,
+    CheckNow,
+    DataFolder,
+    Source,
+    License,
+    Log,
+    Done,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group { Pdf, Photos, Toolbar, Theme, Zoom, Thumbnails, Opacity, Keys }
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "Open PDFs in",
+            Self::Photos => "Open images in",
+            Self::Toolbar => "Clean view controls",
+            Self::Theme => "Theme", Self::Zoom => "Default PDF zoom",
+            Self::Thumbnails => "Thumbnails", Self::Opacity => "Pinned opacity", Self::Keys => "Show",
+        }
+    }
+
+    fn choices(self) -> &'static [&'static str] {
+        match self {
+            Self::Pdf | Self::Photos => &["New window", "New tab"],
+            Self::Toolbar => &["Top right", "Top edge"],
+            Self::Theme => &["System", "Light", "Dark", "OLED"],
+            Self::Zoom => &["Fit page", "Fit width", "As last time"],
+            Self::Thumbnails => &["Edge + F9", "F9 only", "Off"],
+            Self::Opacity => &["50%", "60%", "70%", "80%", "90%"],
+            Self::Keys => &["Files", "Reading", "Editing"],
+        }
+    }
+}
+
+/// SkyGlide's title/detail rhythm, with quiet icons on a shared left rail.
+/// About and the shortcut reference have denser rows to fit the same frame.
+fn row_height(tab: usize) -> f32 {
+    match tab {
+        SHORTCUTS_TAB => metrics::ROW_HEIGHT - 2.,
+        ABOUT_TAB => metrics::ROW_HEIGHT + 16.,
+        _ => 2. * theme::tokens::size::CONTROL_HEIGHT,
+    }
+}
+
+fn item_icon(item: Item) -> &'static str {
+    match item {
+        Item::Segment(group, _) => match group {
+            Group::Photos => "photo",
+            Group::Pdf => "document",
+            Group::Toolbar => "toolbar",
+            Group::Theme => "theme",
+            Group::Zoom => "fit-page",
+            Group::Thumbnails => "sidebar",
+            Group::Opacity => "opacity",
+            Group::Keys => "keyboard",
+        },
+        Item::Switch(key) => match key {
+            Key::CleanStart => "clean",
+            Key::Recent => "history",
+            Key::FastWheel => "scroll",
+            Key::Thumbnails => "sidebar",
+            Key::Night => "moon",
+            Key::Ghost => "fade",
+            Key::Daily => "daily",
+        },
+        Item::Size(_) => "size",
+        Item::DefaultApps => "system",
+        Item::DataFolder => "open",
+        Item::Source => "code",
+        Item::License => "license",
+        Item::Log => "log",
+        _ => "info",
+    }
+}
+
+fn shortcut_caps(keys: &'static str, t: &Theme) -> Div {
+    let cap = |key: &'static str| {
+        div().flex_none().h(px(24.)).min_w(px(24.)).px(px(7.))
+            .flex().items_center().justify_center()
+            .rounded(px(theme::tokens::radius::CHECKBOX)).bg(t.control_track())
+            .border_1().border_color(t.glass_stroke)
+            .font_family(NUM_FONT).text_size(px(12.5)).text_color(t.text).child(key)
+    };
+    let mut group = div().flex_none().flex().gap(px(6.)).items_center();
+    let (sep, label) = if keys.contains(", then ") { (", then ", "then") } else { (" / ", "/") };
+    for (i, key) in keys.split(sep).enumerate() {
+        if i > 0 { group = group.child(div().text_size(px(12.)).text_color(t.text2).child(label)); }
+        group = group.child(cap(key));
+    }
+    group
+}
+
+const ZOOMS: [DefaultZoom; 3] = [DefaultZoom::Page, DefaultZoom::Width, DefaultZoom::Last];
+// The selector is a filter, not a preference. Keep the height steady while browsing.
+const SHORTCUTS: [[(&str, &str); 9]; 3] = [
+    [
+        ("Open a file / Print", "Ctrl+O / Ctrl+P"),
+        ("Save / Save as", "Ctrl+S / F12"),
+        ("Next tab / Close tab", "Ctrl+Tab / Ctrl+W"),
+        ("Previous tab", "Ctrl+Shift+Tab"),
+        ("Two side by side", "Ctrl+Shift+S"),
+        ("Sync scroll", "Ctrl+Shift+L"),
+        ("Pin on top", "Ctrl+Shift+T"),
+        ("More / Settings", "F10 / Ctrl+,"),
+        ("Dismiss a menu or dialog", "Esc"),
+    ], [
+        ("Find / Go to page", "Ctrl+F / Ctrl+G"),
+        ("Next match / Previous match", "F3 / Shift+F3"),
+        ("Zoom in / Zoom out", "Ctrl++ / Ctrl+−"),
+        ("Actual size / Fit page", "Ctrl+0 / Ctrl+9"),
+        ("Scroll one screen", "Page Up / Page Down"),
+        ("First page / Last page", "Home / End"),
+        ("Sidebar", "F9"),
+        ("Night pages", "Ctrl+I"),
+        ("Clean view", "Ctrl+Shift+F"),
+    ], [
+        ("Rotate right / Rotate left", "Ctrl+R / Ctrl+Shift+R"),
+        ("Previous photo / Next photo", "← / →"),
+        ("Copy text or image", "Ctrl+C"),
+        ("Move photo to Recycle Bin", "Delete, then Delete"),
+        ("Keep the photo", "Enter"),
+        ("Select all text", "Ctrl+A"),
+        ("Cut / Paste in a form", "Ctrl+X / Ctrl+V"),
+        ("Undo / Redo in a form", "Ctrl+Z / Ctrl+Y"),
+        ("Save rotation / Export PNG", "Ctrl+S / F12"),
+    ],
+];
+
+const TRACK: f32 = 190.0;
+const KNOB_PAD: f32 = 9.0;
+const RUN: f32 = TRACK - 2.0 * KNOB_PAD;
+
+fn size_at(x: f32) -> u8 {
+    let start = W - PAD - 1.0 - 12.0 - TRACK + KNOB_PAD;
+    let fraction = ((x - start) / RUN).clamp(0.0, 1.0);
+    crate::settings::stepped((slider::MIN + fraction * (slider::MAX - slider::MIN)).round() as i32,
+        slider::MIN as u8, slider::MAX as u8)
+}
+
+const THEMES: [Choice; 4] = [Choice::System, Choice::Light, Choice::Dark, Choice::Oled];
+
+const DATA_TITLE: &str = "Where your data is";
+
+/// A path cut in the middle to `max` characters, so its drive and its last folder both show.
+fn middle_elide(path: &str, max: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max {
+        return path.to_string();
+    }
+    let tail = max * 3 / 5;
+    let head = max.saturating_sub(tail + 1);
+    format!("{}…{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
+}
+
+/// The rows of a tab's cards, in order (each inner list is a card).
+fn cards(tab: usize) -> Vec<Vec<Item>> {
+    match tab {
+        0 => vec![
+            vec![Item::Segment(Group::Photos, 0), Item::Segment(Group::Pdf, 0)],
+            vec![Item::Switch(Key::CleanStart), Item::Switch(Key::Recent)],
+            vec![Item::DefaultApps],
+        ],
+        1 => vec![
+            vec![Item::Segment(Group::Zoom, 0), Item::Segment(Group::Thumbnails, 0)],
+            vec![Item::Switch(Key::FastWheel)],
+            vec![Item::Segment(Group::Toolbar, 0)],
+        ],
+        2 => vec![
+            vec![Item::Segment(Group::Theme, 0), Item::Size(0), Item::Switch(Key::Night)],
+            vec![Item::Switch(Key::Ghost), Item::Segment(Group::Opacity, 0)],
+        ],
+        SHORTCUTS_TAB => vec![std::iter::once(Item::Segment(Group::Keys, 0))
+            .chain((0..SHORTCUTS[0].len()).map(Item::Shortcut)).collect()],
+        _ => vec![vec![Item::Switch(Key::Daily)], vec![Item::DataFolder], vec![Item::Source, Item::License, Item::Log]],
+    }
+}
+
+/// Body child for the keyboard target. About has a separate header card.
+fn card_index(tab: usize, item: Item) -> Option<usize> {
+    if matches!(item, Item::Tab(_) | Item::Close | Item::Done) {
+        return None;
+    }
+    if tab == ABOUT_TAB && item == Item::CheckNow {
+        return Some(0);
+    }
+    cards(tab).iter().position(|items| items.contains(&item)).map(|i| i + usize::from(tab == ABOUT_TAB))
+}
+
+const DESCRIPTIONS: [&str; 5] = [
+    "Choose where files open and how Skyleaf starts.",
+    "Set zoom, navigation and clean view controls.",
+    "Choose colours, control size and window opacity.",
+    "Choose a category to see its keyboard shortcuts.",
+    "Image and PDF Viewer",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snap {
+    kind: theme::Kind,
+    glass: bool,
+    choice: Choice,
+    windows: bool,
+    images: bool,
+    toolbar: bool,
+    zoom: DefaultZoom,
+    edge: bool,
+    opacity: u8,
+    size: u8,
+    last_check: u64,
+    flags: [(Key, bool); 7],
+}
+
+pub(super) struct SettingsWindow {
+    reader: WeakEntity<Reader>,
+    snap: Snap,
+    tab: usize,
+    focus: FocusHandle,
+    /// What the keyboard is on (the ring shows only after a key was used).
+    focused: Option<Item>,
+    keyboard: bool,
+    dragging_size: bool,
+    keys: usize,
+    body: gpui::ScrollHandle,
+    /// Only the latest timer matters while dragging the slider or the window.
+    saved: Option<gpui::Task<()>>,
+    /// The last change couldn't be written (the note says so in red).
+    save_failed: bool,
+    applied_dark: Option<bool>,
+    backdrop: Option<crate::glass::Backdrop>,
+    moved: Option<gpui::Task<()>>,
+    retake: bool,
+    _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl Reader {
+    /// Opens Settings (or brings it to the front): centred on this window, on glass taken
+    /// before it shows.
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menus();
+        if let Some(h) = self.settings_window
+            && h.update(cx, |_, w, _| w.activate_window()).is_ok()
+        {
+            return;
+        }
+        let scale = window.scale_factor();
+        let (mut w, mut h) = (W, H);
+        let center = window.bounds().center();
+        let mut origin = point(center.x - px(w / 2.), center.y - px(h / 2.));
+        if let Some(d) = window.display(cx) {
+            let b = d.bounds();
+            w = W.min((f32::from(b.size.width) - 16.).max(448.));
+            h = H.min((f32::from(b.size.height) - 72.).max(380.));
+            let start = b.origin + point(px(8.), px(8.));
+            origin.x = (center.x - px(w / 2.)).min(b.origin.x + b.size.width - px(w + 8.)).max(start.x);
+            origin.y = (center.y - px(h / 2.)).min(b.origin.y + b.size.height - px(h + 64.)).max(start.y);
+        }
+        let t = self.theme();
+        // (window bounds are in logical screen pixels; the picture is taken in device ones)
+        let (sx, sy) = (f32::from(origin.x) * scale, f32::from(origin.y) * scale);
+        let backdrop = backdrop::transparency_on().then(|| crate::glass::take_screen((sx.round() as i32, sy.round() as i32, (w * scale).round() as i32, (h * scale).round() as i32), scale, t.kind)).flatten();
+        let reader = cx.weak_entity();
+        let snap = self.settings_snap();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(w), px(h))))),
+            titlebar: Some(TitlebarOptions { title: Some("Skyleaf Settings".into()), appears_transparent: true, ..Default::default() }),
+            is_resizable: false,
+            is_minimizable: false,
+            app_id: Some("Skyleaf".into()),
+            ..Default::default()
+        };
+        match cx.open_window(options, |window, cx| cx.new(|cx| SettingsWindow::new(reader, snap, backdrop, window, cx))) {
+            Ok(handle) => self.settings_window = Some(handle),
+            Err(_) => self.show_toast("Windows couldn't open Settings".into(), cx),
+        }
+    }
+
+    /// The menu, grip and keyboard share the same change and persistence
+    /// path as Settings. Only these entry points need a reader notification.
+    pub(super) fn toggle_setting(&mut self, key: Key, cx: &mut Context<Self>) {
+        if !self.apply_setting(Item::Switch(key), cx) {
+            self.show_error("Couldn’t save this setting to disk.".into(), cx);
+            return;
+        }
+        let on = self.setting_on(key);
+        let label = match key {
+            Key::CleanStart => if on { "Opens in clean view" } else { "Opens with the title bar" },
+            Key::Thumbnails => if on { "Thumbnails on" } else { "Thumbnails off" },
+            Key::Recent => if on { "Recent files on" } else { "Recent files off" },
+            Key::FastWheel => if on { "Faster long scrolls enabled" } else { "Faster long scrolls disabled" },
+            Key::Night => if on { "Night pages on" } else { "Night pages off" },
+            Key::Ghost => if on { "Pinned window fades" } else { "Pinned window stays opaque" },
+            Key::Daily => if on { "Daily update checks enabled" } else { "Daily update checks disabled" },
+        };
+        self.show_toast(label.into(), cx);
+    }
+
+    /// Report persistence to the originating control. A change in Settings
+    /// must not replace a pending photo action or dismiss a reader error.
+    fn apply_setting(&mut self, item: Item, cx: &mut Context<Self>) -> bool {
+        match item {
+            Item::Switch(Key::Recent) => {
+                self.settings.recent = !self.settings.recent;
+                self.recent_dirty = true;
+            }
+            Item::Switch(Key::FastWheel) => {
+                self.settings.fast_wheel = !self.settings.fast_wheel;
+            }
+            Item::Switch(Key::Thumbnails) => self.set_thumbnails(!self.settings.thumbnails),
+            Item::Switch(Key::CleanStart) => self.settings.clean_start = !self.settings.clean_start,
+            Item::Switch(Key::Ghost) => {
+                self.settings.ghost = !self.settings.ghost;
+                self.sync_pin_fade(cx);
+            }
+            Item::Switch(Key::Night) => {
+                self.settings.night = !self.settings.night;
+                self.drop_thumbs();
+            }
+            Item::Switch(Key::Daily) => self.settings.updates = !self.settings.updates,
+            Item::Segment(Group::Pdf, n) => self.settings.new_windows = n == 0,
+            Item::Segment(Group::Photos, n) => self.settings.image_windows = n == 0,
+            Item::Segment(Group::Toolbar, n) => {
+                self.settings.clean_toolbar = n == 1;
+                self.grip = false;
+            }
+            Item::Segment(Group::Zoom, n) => {
+                self.settings.default_zoom = ZOOMS[n];
+                if !self.clean && self.t.doc.is_some() && ZOOMS[n] != DefaultZoom::Last {
+                    let (fit, _) = Self::opening_zoom(ZOOMS[n], self.settings.zoom);
+                    self.set_fit(fit, cx);
+                }
+            }
+            Item::Segment(Group::Thumbnails, n) => {
+                self.settings.edge_thumbnails = n == 0;
+                self.set_thumbnails(n != 2);
+                if n != 0 && !self.sidebar_docked() { self.hide_side(); }
+            }
+            Item::Segment(Group::Opacity, n) => {
+                self.settings.pin_opacity = 50 + 10 * n as u8;
+                if !self.settings.ghost {
+                    self.settings.ghost = true;
+                    self.sync_pin_fade(cx);
+                }
+            }
+            Item::Size(n) => self.settings.ui_size = n,
+            Item::Segment(Group::Theme, n) => {
+                self.settings.theme = THEMES[n];
+                self.system_light = backdrop::system_light();
+                self.applied = None;
+            }
+            _ => return true,
+        }
+        cx.notify();
+        self.settings.zoom = self.zoom_setting();
+        self.settings.save()
+    }
+
+    fn settings_snap(&self) -> Snap {
+        let keys = [Key::Recent, Key::FastWheel, Key::Thumbnails, Key::CleanStart, Key::Ghost, Key::Night, Key::Daily];
+        Snap { kind: theme::kind_for(self.settings.theme, self.system_light), glass: self.glass, choice: self.settings.theme,
+            windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
+            zoom: self.settings.default_zoom, edge: self.settings.edge_thumbnails,
+            opacity: self.settings.pin_opacity, size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
+    }
+
+    fn setting_on(&self, key: Key) -> bool {
+        match key {
+            Key::Recent => self.settings.recent,
+            Key::FastWheel => self.settings.fast_wheel,
+            Key::Thumbnails => self.settings.thumbnails,
+            Key::CleanStart => self.settings.clean_start,
+            Key::Ghost => self.settings.ghost,
+            Key::Night => self.settings.night,
+            Key::Daily => self.settings.updates,
+        }
+    }
+}
+
+impl Snap {
+    fn selected(&self, group: Group, keys: usize) -> usize {
+        match group {
+            Group::Pdf => usize::from(!self.windows),
+            Group::Photos => usize::from(!self.images),
+            Group::Toolbar => usize::from(self.toolbar),
+            Group::Theme => THEMES.iter().position(|&c| c == self.choice).unwrap_or(0),
+            Group::Zoom => ZOOMS.iter().position(|&z| z == self.zoom).unwrap_or(0),
+            Group::Thumbnails => if !self.flags.iter().any(|&(k, on)| k == Key::Thumbnails && on) { 2 }
+                else { usize::from(!self.edge) },
+            Group::Opacity => ((self.opacity - 50) / 10) as usize,
+            Group::Keys => keys,
+        }
+    }
+}
+
+impl SettingsWindow {
+    fn move_slider(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let n = size_at(x + W - f32::from(window.viewport_size().width));
+        if n != self.snap.size {
+            self.activate(Item::Size(n), window, cx);
+        }
+    }
+
+    fn new(reader: WeakEntity<Reader>, snap: Snap, backdrop: Option<crate::glass::Backdrop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        let mut subscriptions = vec![];
+        if let Some(r) = reader.upgrade() {
+            // (observers run once the reader's update is over: reading it is safe here)
+            subscriptions.push(cx.observe(&r, |this, r, cx| {
+                // Scrolling or decoding in the reader does not change Settings.
+                let next = r.read(cx).settings_snap();
+                if this.snap != next {
+                    this.snap = next;
+                    cx.notify();
+                }
+            }));
+            // (closed with the window it belongs to)
+            subscriptions.push(cx.observe_release_in(&r, window, |_, _, w, _| w.remove_window()));
+        }
+        // a window that was moved takes its glass again once it has stood still a moment
+        subscriptions.push(cx.observe_window_bounds(window, |this, _, cx| {
+            this.moved = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.retake = true;
+                    cx.notify();
+                });
+            }));
+        }));
+        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging_size: false, keys: 0, body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let mut v: Vec<Item> = (0..TABS.len()).map(Item::Tab).collect();
+        if self.tab == ABOUT_TAB {
+            v.push(Item::CheckNow);
+        }
+        for card in cards(self.tab) {
+            v.extend(card.into_iter().filter(|it| !matches!(it, Item::Shortcut(_))));
+        }
+        v.push(Item::Done);
+        v.push(Item::Close);
+        v
+    }
+
+    fn activate(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+        match item {
+            Item::Shortcut(_) => return,
+            Item::Segment(Group::Keys, n) => self.keys = n,
+            Item::Tab(i) => {
+                if self.tab != i {
+                    self.tab = i;
+                    self.dragging_size = false;
+                    self.body = gpui::ScrollHandle::new();
+                }
+            }
+            Item::Close | Item::Done => window.remove_window(),
+            Item::DefaultApps => cx.open_url("ms-settings:defaultapps"),
+            Item::Source => cx.open_url("https://github.com/zoranmod/skyleaf"),
+            Item::License => cx.open_url("https://github.com/zoranmod/skyleaf/blob/main/LICENSE"),
+            Item::Log => {
+                // (in File Explorer, chosen: it may not exist yet when nothing has gone wrong)
+                if let Some(path) = crate::log_path() {
+                    let mut c = std::process::Command::new("explorer.exe");
+                    if path.exists() { c.arg(format!("/select,{}", path.display())) } else { c.arg(path.parent().unwrap_or(&path)) };
+                    let _ = c.spawn();
+                }
+            }
+            Item::DataFolder => {
+                if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Skyleaf")) {
+                    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
+            // (the reader is changed once this update is over, never inside it: a change there
+            // can make Windows ask this window to draw at once)
+            Item::CheckNow => {
+                if let Some(r) = self.reader.upgrade() {
+                    // The update card lives in the reader. Do not leave the
+                    // floating Settings window covering the result.
+                    window.remove_window();
+                    cx.defer(move |cx| r.update(cx, |r, cx| r.check_updates(false, cx)));
+                }
+            }
+            Item::Switch(_) | Item::Segment(_, _) | Item::Size(_) => {
+                if let Some(r) = self.reader.upgrade() {
+                    // ("Saved" only once the file is written; a failed write says so instead)
+                    let me = cx.entity().downgrade();
+                    cx.defer(move |cx| {
+                        let ok = r.update(cx, |r, cx| r.apply_setting(item, cx));
+                        let _ = me.update(cx, |s, cx| s.say_saved(ok, cx));
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// The quiet "Saved" (Sky design D18), for about a second and a half.
+    fn say_saved(&mut self, ok: bool, cx: &mut Context<Self>) {
+        self.save_failed = !ok;
+        cx.notify();
+        if !ok {
+            self.saved = None;
+            return;
+        }
+        self.saved = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(crate::theme::tokens::size::note::SAVED_MS as u64)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.saved = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn focus_item(&mut self, item: Item) {
+        self.keyboard = true;
+        self.focused = Some(item);
+        if let Some(index) = card_index(self.tab, item) {
+            // The shortcut list can exceed the body height. Its only focusable
+            // element is the first row, so keep that row in view.
+            if self.tab == SHORTCUTS_TAB {
+                self.body.scroll_to_top_of_item(index);
+            } else {
+                self.body.scroll_to_item(index);
+            }
+        }
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "tab" => {
+                let items = self.items();
+                let at = self.focused.and_then(|f| items.iter().position(|i| *i == f));
+                let n = items.len();
+                let next = match (at, ev.keystroke.modifiers.shift) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                };
+                self.focus_item(items[next]);
+            }
+            "pageup" | "pagedown" => {
+                let step = (f32::from(self.body.bounds().size.height) - 32.).max(32.);
+                let by = if ev.keystroke.key == "pagedown" { -step } else { step };
+                let mut pos = self.body.offset();
+                pos.y = px((f32::from(pos.y) + by).clamp(-f32::from(self.body.max_offset().height), 0.));
+                self.body.set_offset(pos);
+                if self.focused.is_some_and(|item| card_index(self.tab, item).is_some()) {
+                    self.focused = Some(Item::Tab(self.tab));
+                }
+                self.keyboard = true;
+            }
+            "up" | "down" | "home" | "end" => {
+                let Some(Item::Tab(current)) = self.focused else { return };
+                let next = match ev.keystroke.key.as_str() {
+                    "up" => (current + TABS.len() - 1) % TABS.len(),
+                    "down" => (current + 1) % TABS.len(),
+                    "home" => 0,
+                    _ => TABS.len() - 1,
+                };
+                self.activate(Item::Tab(next), window, cx);
+                self.focus_item(Item::Tab(next));
+            }
+            "space" | "enter" if !ev.is_held => {
+                // (the theme is one stop: the arrows choose it, Space keeps what they chose)
+                if let Some(item) = self.focused.filter(|i| !matches!(i, Item::Segment(_, _) | Item::Size(_))) {
+                    self.focus_item(item);
+                    self.activate(item, window, cx);
+                }
+            }
+            "left" | "right" => {
+                let right = ev.keystroke.key == "right";
+                if let Some(item) = self.focused {
+                    self.focus_item(item);
+                }
+                match self.focused {
+                    Some(Item::Segment(group, _)) => {
+                        let count = group.choices().len();
+                        let next = (self.snap.selected(group, self.keys) + if right { 1 } else { count - 1 }) % count;
+                        self.activate(Item::Segment(group, next), window, cx);
+                    }
+                    Some(Item::Size(_)) => {
+                        let step = if right { slider::STEP } else { -slider::STEP };
+                        let n = (self.snap.size as f32 + step).clamp(slider::MIN, slider::MAX);
+                        self.activate(Item::Size(n as u8), window, cx);
+                    }
+                    _ => {}
+                }
+            }
+            "escape" => window.remove_window(),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.reader.upgrade().is_none() {
+            return div().into_any_element();
+        }
+        let Snap { kind, glass, size: ui_size, last_check, flags, .. } = self.snap;
+        let t = theme::theme(kind, glass);
+        t.use_for_icons();
+        // (the keys come to Settings whatever was clicked in it last)
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus);
+        }
+        if self.applied_dark != Some(t.dark()) {
+            backdrop::apply(window, t.dark(), false);
+            self.applied_dark = Some(t.dark());
+        }
+        // (a theme changed here: the glass is tinted again for it; transparency off: solid)
+        if self.backdrop.as_ref().is_some_and(|b| b.kind != t.kind) {
+            self.retake = true;
+        }
+        if !backdrop::transparency_on() {
+            self.retake = false;
+            if let Some(old) = self.backdrop.take() {
+                let _ = window.drop_image(old.image);
+            }
+        }
+        if self.retake {
+            self.retake = false;
+            if let Some(hwnd) = backdrop::hwnd(window)
+                && let Some(new) = crate::glass::take_behind(hwnd, window.scale_factor(), t.kind)
+                && let Some(old) = self.backdrop.replace(new)
+            {
+                let _ = window.drop_image(old.image);
+            }
+            if self.backdrop.as_ref().is_some_and(|b| b.kind != t.kind) && let Some(old) = self.backdrop.take() {
+                let _ = window.drop_image(old.image);
+            }
+        }
+        let height = f32::from(window.viewport_size().height);
+        let width = f32::from(window.viewport_size().width);
+        let compact = width < 768.;
+        let narrow = width < 520.;
+        let rail = width < metrics::WIDTH;
+        // A portrait monitor at high scaling can be narrower than the
+        // family's regular 640 px window. Keep the controls on screen.
+        let side = if rail { 64. } else if compact { metrics::SIDEBAR_WIDTH } else { SIDE };
+        let glyphs = !compact && self.tab != SHORTCUTS_TAB;
+        let on = |k: Key| flags.iter().any(|(key, on)| *key == k && *on);
+        let ring = |d: Stateful<Div>, item: Item| {
+            super::key_ring(d, self.keyboard && self.focused == Some(item), crate::theme::tokens::radius::CARD, &t)
+        };
+        let hover = t.hover_tile(false, true);
+        let row_hover = t.hover_tile(false, false);
+        let text = t.text;
+
+        // the column of tabs
+        let strip = if t.dark() { with_alpha(gpui::black(), 30.0 / 255.0) } else { with_alpha(gpui::black(), 12.0 / 255.0) };
+        let tabs = TABS.iter().enumerate().map(|(i, (name, glyph))| {
+            let chosen = self.tab == i;
+            let item = Item::Tab(i);
+            let d = div()
+                .id(("settings-tab", i))
+                .h(px(metrics::TAB[1] + 8.0))
+                .w(px(side - 24.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .when(rail, |d| d.justify_center().tooltip(super::tip(*name, &t)))
+                .when(!rail, |d| d.pl(px(12.0)))
+                .rounded(px(crate::theme::tokens::radius::CARD))
+                .text_size(px(15.5))
+                .text_color(if chosen { t.fill_text } else { t.text2 })
+                // (the chosen tab keeps its white icon under the pointer: no tile group there)
+                .when(chosen, |d| d.bg(t.fill).font_weight(FontWeight::SEMIBOLD))
+                .when(!chosen, |d| d.group(crate::theme::TILE_GROUP).hover(move |s| hover.on(s).text_color(text)))
+                .child(icon(glyph, 18.0, if chosen { t.fill_text } else { t.text2 }))
+                .when(!rail, |d| d.child(*name))
+                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                    this.keyboard = false;
+                    this.focused = Some(item);
+                    this.activate(item, w, cx);
+                }));
+            ring(d, item)
+        }).collect::<Vec<_>>();
+        let column = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(side))
+            .bg(strip)
+            .border_r_1()
+            .border_color(t.glass_stroke)
+            .child(
+                div().absolute().left(px(if rail { 14. } else { 18. })).top(px(22.0)).flex().items_center().gap(px(10.0))
+                    .child(super::logo(36.0))
+                    .when(!rail, |d| d.child(div().flex().flex_col()
+                        .child(div().font_family(DISPLAY_FONT).text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
+                        .child(div().text_size(px(12.0)).text_color(t.text2).child("Settings")))),
+            )
+            .child(div().absolute().left(px(12.0)).top(px(TOP)).flex().flex_col().gap(px(4.0)).children(tabs))
+            .when(!rail && height >= 398., |d| d.child(
+                div().absolute().left(px(22.0)).bottom(px(18.0)).text_size(px(12.0)).text_color(t.text3)
+                    .child(div().flex().gap(px(4.0)).child("Version").child(div().font_family(NUM_FONT).child(env!("CARGO_PKG_VERSION")))),
+            ));
+
+        // a switch: "On"/"Off" left of it, as Windows writes it (section 6)
+        let switch = |on: bool| {
+            div().flex().items_center().gap(px(10.0))
+                .child(div().text_size(px(13.0)).text_color(t.text2).child(if on { "On" } else { "Off" }))
+                .child(
+                    div().w(px(40.0)).h(px(20.0)).rounded_full().flex().items_center().px(px(3.0))
+                        .when(on, |d| d.bg(t.lit).justify_end())
+                        .when(!on, |d| d.border_1().border_color(t.border_strong))
+                        .child(div().size(px(if on { 14.0 } else { 12.0 })).rounded_full().bg(if on { gpui::white() } else { t.text2 })),
+                )
+        };
+        let button = |id: &'static str, label: &'static str, item: Item, cx: &mut Context<Self>| {
+            let d = div()
+                .id(id)
+                .h(px(32.0))
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
+                .bg(t.control_track())
+                .border_1()
+                .border_color(t.glass_stroke)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .hover(move |s| hover.on(s))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                    this.keyboard = false;
+                    this.focused = Some(item);
+                    this.activate(item, w, cx);
+                }));
+            ring(d, item)
+        };
+        let link = |id: &'static str, label: SharedString, item: Item, cx: &mut Context<Self>| {
+            let d = div()
+                .id(id)
+                .text_size(px(13.0))
+                .text_color(t.accent_fg)
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.underline())
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                    this.keyboard = false;
+                    this.focused = Some(item);
+                    this.activate(item, w, cx);
+                }));
+            ring(d, item)
+        };
+        // a row: its words on the left (and a second line in `muted`), its control on the right
+        let row = |id: ((&'static str, usize), Item), title: &'static str, sub: Option<SharedString>, control: AnyElement, click: Option<Item>, cx: &mut Context<Self>| {
+            // Below the usual minimum, give the selector an entire line.
+            // Neither a clipped setting name nor an abbreviated option is useful.
+            if narrow && matches!(id.1, Item::Segment(_, _) | Item::Size(_)) {
+                return div().id(id.0).px(px(12.)).h(px(80.)).flex_none().flex().flex_col()
+                    .justify_center().gap(px(6.))
+                    .child(div().flex().items_center().justify_between()
+                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .when_some(sub, |d, s| d.child(div().text_size(px(12.5)).text_color(t.text2).child(s))))
+                    .child(div().flex().justify_end().child(control));
+            }
+            let d = div()
+                .id(id.0)
+                .group(super::ROW_GROUP)
+                .h(px(row_height(self.tab))).flex_none()
+                .px(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .rounded(px(crate::theme::tokens::radius::CARD))
+                .when(glyphs, |d| d.child(svg().path(icons::path(item_icon(id.1)))
+                    .size(px(theme::tokens::size::ICON_GRID)).flex_none().text_color(t.text2)
+                    .when(click.is_some(), |v| v.group_hover(super::ROW_GROUP, move |s| s.text_color(row_hover.ink)))))
+                .child(
+                    div().flex_1().min_w_0().flex().flex_col()
+                        .child(div().text_size(px(if self.tab == SHORTCUTS_TAB || compact { 14. } else { 15.5 }))
+                            .when(self.tab != SHORTCUTS_TAB, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(t.text).truncate().child(title))
+                        // (the second line brightens on the row's tile, so it still reads on the blue;
+                        // a folder is written in Cascadia, section 4)
+                        .children(sub.map(|s| div().text_size(px(13.0)).text_color(t.text2).truncate()
+                            .when(title == DATA_TITLE, |d| d.font_family(NUM_FONT))
+                            .group_hover(super::ROW_GROUP, move |st| st.text_color(text)).child(s))),
+                )
+                .child(control);
+            match click {
+                Some(item) => ring(
+                    d.cursor(CursorStyle::PointingHand).hover(move |s| row_hover.on(s)).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                        this.keyboard = false;
+                        this.focused = Some(item);
+                        this.activate(item, w, cx);
+                    })),
+                    item,
+                ),
+                None => d,
+            }
+        };
+        let card = |rows: Vec<AnyElement>| {
+            let mut c = div().flex().flex_col().flex_none().rounded(px(crate::theme::tokens::radius::CARD)).bg(t.glass_card).border_1().border_color(t.glass_stroke);
+            for (i, r) in rows.into_iter().enumerate() {
+                if i > 0 {
+                    c = c.child(div().h(px(1.)).flex_none().ml(px(if glyphs { 44. } else { 12. }))
+                        .mr(px(12.)).bg(t.glass_stroke));
+                }
+                c = c.child(r);
+            }
+            c
+        };
+
+        let snap = &self.snap;
+        let key_set = self.keys;
+        let mut body: Vec<AnyElement> = vec![];
+        if self.tab == ABOUT_TAB {
+            // About (section 11): the logo, the name, the version and the button that checks
+            body.push(
+                card(vec![
+                    div().h(px(ABOUT_HEAD - 2.0)).px(px(16.0)).flex().items_center().gap(px(14.0))
+                        .child(super::logo(44.0))
+                        .child(div().flex_1().flex().flex_col().gap(px(2.0))
+                            .child(div().font_family(DISPLAY_FONT).text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
+                            .child(div().flex().gap(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("Version").child(div().font_family(NUM_FONT).child(env!("CARGO_PKG_VERSION")))))
+                        .child(ring(
+                            super::primary_look(div().id("settings-check").h(px(32.0)).px(px(16.0)).flex().items_center(), &t)
+                                .child("Check for updates")
+                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                    this.keyboard = false;
+                                    this.focused = Some(Item::CheckNow);
+                                    this.activate(Item::CheckNow, w, cx);
+                                })),
+                            Item::CheckNow,
+                        ))
+                        .into_any_element(),
+                ])
+                .into_any_element(),
+            );
+        }
+        for (k, items) in cards(self.tab).into_iter().enumerate() {
+            let rows: Vec<AnyElement> = items
+                .into_iter()
+                .enumerate()
+                .map(|(j, item)| {
+                    let id = (("settings-row", k * 10 + j), item);
+                    match item {
+                        Item::Switch(key) => {
+                            let (title, sub): (&str, &str) = match key {
+                                Key::Recent => ("Show recent files", "Keep a list on the start screen"),
+                                Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
+                                Key::Thumbnails => ("Show thumbnails", "Press F9 to show or hide the sidebar"),
+                                Key::CleanStart => ("Start in clean view", "Hide the title bar when opening files"),
+                                Key::Ghost => ("Fade when pinned", "Lower opacity when the pointer leaves"),
+                                Key::Night => ("Night pages", "Darken PDFs on screen only"),
+                                Key::Daily => ("Check for updates daily", ""),
+                            };
+                            let sub: SharedString = if key == Key::Daily {
+                                if last_check > 0 { format!("Last checked {}", ago(last_check)).into() } else { "Not checked yet".into() }
+                            } else {
+                                sub.into()
+                            };
+                            row(id, title, Some(sub), switch(on(key)).into_any_element(), Some(item), cx).into_any_element()
+                        }
+                        Item::Segment(group, _) => {
+                            let selected = snap.selected(group, key_set);
+                            let count = group.choices().len() as f32;
+                            let track_width = if narrow {
+                                width - side - 2. * PAD - 26.
+                            } else if compact { 244. } else { 304. };
+                            let width = (track_width - 4. - 2. * (count - 1.)) / count;
+                            let segments = group.choices().iter().enumerate().map(|(n, &label)| {
+                                let chosen = n == selected;
+                                div().id(("segment", group as usize * 10 + n))
+                                    .h(px(32.)).w(px(width)).flex().items_center().justify_center()
+                                    .rounded(px(crate::theme::tokens::radius::CONTROL))
+                                    .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if chosen { t.fill_text } else { t.text2 })
+                                    .when(chosen, |d| d.bg(t.fill))
+                                    .when(!chosen, |d| d.group(theme::TILE_GROUP).hover(move |s| hover.on(s).text_color(text)))
+                                    .when(group == Group::Theme && !compact, |d| d.gap(px(4.))
+                                        .child(icon(THEMES[n].glyph(), 15., if chosen { t.fill_text } else { t.text2 })))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                                        this.keyboard = false;
+                                        this.focused = Some(item);
+                                        this.activate(Item::Segment(group, n), w, cx);
+                                    }))
+                            });
+                            let track = ring(div().id(("segments", group as usize)).flex_none().p(px(2.0))
+                                .flex().gap(px(2.0)).rounded(px(crate::theme::tokens::radius::CARD))
+                                .bg(t.control_track()).children(segments), item);
+                            let detail = match group {
+                                Group::Photos => Some(if compact { "JPG, PNG and more" } else { "JPG, PNG, WebP and more" }),
+                                Group::Pdf => Some("Documents and forms"),
+                                Group::Toolbar => Some(if snap.toolbar { "Full toolbar on hover" } else { "Compact on hover" }),
+                                Group::Zoom => Some("In normal view"),
+                                Group::Thumbnails => Some("Pages and images"),
+                                Group::Theme => Some(match snap.choice {
+                                    Choice::System => "Follow Windows",
+                                    Choice::Light => "Light surfaces",
+                                    Choice::Dark => "Dark surfaces",
+                                    Choice::Oled => "Black background",
+                                }),
+                                Group::Opacity => Some(if on(Key::Ghost) { "When faded" } else { "Pick a level to fade" }),
+                                Group::Keys => None,
+                            }.map(SharedString::from);
+                            row(id, group.label(), detail, track.into_any_element(), None, cx).into_any_element()
+                        }
+                        Item::Size(_) => {
+                            let offset = RUN * (ui_size as f32 - slider::MIN) / (slider::MAX - slider::MIN);
+                            let track = div().id("menu-size").relative().w(px(TRACK)).h(px(32.0))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, w, cx| {
+                                    this.keyboard = false;
+                                    this.focused = Some(Item::Size(0));
+                                    this.dragging_size = true;
+                                    this.move_slider(ev.position.x.into(), w, cx);
+                                }))
+                                .child(div().absolute().left(px(KNOB_PAD)).top(px(14.)).w(px(RUN))
+                                    .h(px(4.)).rounded_full().bg(t.control_track())
+                                    .child(div().h_full().w(px(offset)).rounded_full().bg(t.lit)))
+                                .child(div().absolute().left(px(TRACK / 2.)).top(px(22.)).w(px(1.)).h(px(4.)).bg(t.text3))
+                                .child(div().absolute().left(px(KNOB_PAD + offset - 7.)).top(px(9.))
+                                    .size(px(14.)).rounded_full().bg(gpui::white()).border_1().border_color(t.border_strong));
+                            let control = div().flex().gap(px(10.)).items_center()
+                                .child(div().font_family(NUM_FONT).text_size(px(12.5)).child(format!("{ui_size}%")))
+                                .child(ring(track, item));
+                            row(id, "Control size", Some("Menus and toolbars".into()), control.into_any_element(), None, cx).into_any_element()
+                        }
+                        Item::Shortcut(i) => {
+                            let (name, keys) = SHORTCUTS[key_set][i];
+                            let label = shortcut_caps(keys, &t);
+                            if narrow && keys.contains(" / ") {
+                                return div().id(id.0).flex().flex_col().flex_none().px(px(12.))
+                                    .justify_center().h(px(66.)).gap(px(4.))
+                                    .child(div().text_size(px(14.)).child(name)).child(label).into_any_element();
+                            }
+                            row(id, name, None, label.into_any_element(), None, cx).into_any_element()
+                        }
+                        Item::DefaultApps => row(id, "Default viewer", Some(if compact { "Choose types in Windows" } else { "Choose file types for Skyleaf in Windows" }.into()),
+                            button("settings-default", "Default apps…", item, cx).into_any_element(), None, cx).into_any_element(),
+                        Item::DataFolder => {
+                            // (the folder in the second line, the link to it on the right)
+                            let path = std::env::var_os("APPDATA").map(|a| format!("{}\\Skyleaf", a.to_string_lossy())).unwrap_or_default();
+                            // (a long folder keeps its start and its end, the full one in the tooltip)
+                            row(id, DATA_TITLE, Some(middle_elide(&path, if compact { 32 } else { 44 }).into()),
+                                link("settings-folder", "Open folder".into(), item, cx).into_any_element(), None, cx)
+                                .tooltip(super::tip(path, &t)).into_any_element()
+                        }
+                        Item::Source => row(id, "Source code and bug reports", None,
+                            link("settings-source", "GitHub".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                        Item::License => row(id, "License", None,
+                            link("settings-license", "Apache 2.0".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                        Item::Log => row(id, "Error log", Some("skyleaf.log".into()),
+                            link("settings-log", "Show in folder".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                        _ => div().into_any_element(),
+                    }
+                })
+                .collect();
+            body.push(card(rows).into_any_element());
+        }
+
+        let close = ring(
+            div()
+                .id("settings-close")
+                .absolute()
+                .top(px(14.0))
+                .right(px(14.0))
+                .size(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
+                .group(crate::theme::TILE_GROUP)
+                .child(super::caption_sign("close", true, &t, window.is_window_active()))
+                .on_click(cx.listener(|_, _: &ClickEvent, w, _| w.remove_window())),
+            Item::Close,
+        );
+
+        div()
+            .id("settings")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
+                if this.dragging_size && ev.pressed_button == Some(MouseButton::Left) {
+                    this.move_slider(ev.position.x.into(), w, cx);
+                } else { this.dragging_size = false; }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_size = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_size = false))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(UI_FONT)
+            .text_size(px(14.0))
+            .text_color(t.text)
+            .bg(if t.dark() { t.pill } else { theme::theme(kind, false).bg })
+            .when_some(self.backdrop.as_ref(), |d, b| d.child(img(b.image.clone()).absolute().top_0().left_0().w(px(b.size.0)).h(px(b.size.1.max(height)))))
+            .child(column)
+            // the header moves the window (not over the ×)
+            .child(div().absolute().top_0().left(px(side)).right(px(56.0)).h(px(metrics::HEADER_HEIGHT)).window_control_area(WindowControlArea::Drag))
+            .child(div().absolute().left(px(side + PAD)).top(px(18.0)).font_family(DISPLAY_FONT).text_size(px(26.5)).font_weight(FontWeight::SEMIBOLD).child(TABS[self.tab].0))
+            .child(div().absolute().left(px(side + PAD)).top(px(54.)).right(px(PAD)).truncate().text_color(t.text2).text_size(px(14.)).child(DESCRIPTIONS[self.tab]))
+            .child(div().id(("settings-body", self.tab)).absolute().left(px(side + PAD)).right(px(PAD))
+                .top(px(TOP)).bottom(px(FOOT)).overflow_y_scroll().track_scroll(&self.body)
+                .flex().flex_col().gap(px(GAP)).children(body))
+            .child(div().absolute().right(px(8.)).w(px(8.)).top(px(TOP)).bottom(px(FOOT))
+                .child(super::overflow_thumb(&self.body, t.border_strong)))
+            .child(ring(super::primary_look(div().id("settings-done").absolute().bottom(px(16.)).right(px(PAD))
+                .w(px(96.)).h(px(34.)).flex().items_center().justify_center().gap(px(8.)), &t)
+                .child(super::icon_on("check", 16., t.fill_text, t.fill_text)).child("Done")
+                .on_click(cx.listener(|_, _: &ClickEvent, w, _| w.remove_window())), Item::Done))
+            .child(close)
+            .when(self.saved.is_none() && !self.save_failed, |d| d.child(
+                div().absolute().left(px(side + PAD)).bottom(px(23.)).right(px(PAD + 108.))
+                    .text_size(px(13.)).text_color(t.text2).truncate()
+                    .child(match self.tab {
+                        0 => "Files opened together share a window.",
+                        1 => if compact { "Drag a photo to move. Shift+drag pans." }
+                        else { "In clean view, drag to move a photo. Shift+drag pans." },
+                        2 if narrow => "Document zoom stays the same.",
+                        2 => "Control size leaves document zoom unchanged.",
+                        SHORTCUTS_TAB if height < H => "Use Page Up and Page Down to scroll.",
+                    SHORTCUTS_TAB => "Use ← and → to switch categories.",
+                        _ => "Settings are saved on this computer.",
+                    })))
+            .when(self.saved.is_some() || self.save_failed, |d| {
+                // the quiet note (D18): bottom middle of the window, a moment
+                d.child(
+                    div().absolute().bottom(px(18.0)).left(px(side + PAD)).right(px(PAD + 108.)).flex().justify_center().child(
+                        div().h(px(30.0)).px(px(12.0)).flex().items_center().gap(px(6.0)).rounded(px(crate::theme::tokens::radius::CARD))
+                            .bg(t.pill).border_1().border_color(t.glass_stroke).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
+                            .when(!self.save_failed, |d| d.child(icon("check", 14.0, t.ok)).child("Saved"))
+                            // (D23: a failure in red with the warning sign)
+                            .when(self.save_failed, |d| d.text_color(t.err).child(icon("warn", 14.0, t.err)).child("Couldn’t save settings")),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// "today", "yesterday" or "on 9 Dec" for a time in seconds since 1970.
+fn ago(secs: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match now.saturating_sub(secs) / 86_400 {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        n => format!("{n} days ago"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_size_stops_and_endpoints() {
+        let mid = W - PAD - 1. - 12. - TRACK / 2.;
+        assert_eq!(size_at(mid), 100);
+        assert_eq!(size_at(mid + RUN * 0.05), 105);
+        assert_eq!(size_at(0.), 50);
+        assert_eq!(size_at(W), 150);
+    }
+
+    #[test]
+    fn every_keyboard_stop_in_the_body_scrolls_to_its_card() {
+        for tab in 0..TABS.len() {
+            for (index, items) in cards(tab).into_iter().enumerate() {
+                for item in items {
+                    assert_eq!(card_index(tab, item), Some(index + usize::from(tab == ABOUT_TAB)));
+                }
+            }
+            for item in [Item::Tab(tab), Item::Close, Item::Done] {
+                assert_eq!(card_index(tab, item), None);
+            }
+        }
+        assert_eq!(card_index(ABOUT_TAB, Item::CheckNow), Some(0));
+    }
+
+    #[test]
+    fn every_section_fits_the_stable_frame() {
+        for tab in 0..TABS.len() {
+            let groups = cards(tab);
+            let row = row_height(tab);
+            let rows: usize = groups.iter().map(Vec::len).sum();
+            let header = if tab == ABOUT_TAB { ABOUT_HEAD + GAP } else { 0. };
+            let needed = header + rows as f32 * (row + 1.) + groups.len() as f32 + (groups.len() - 1) as f32 * GAP;
+            assert!(needed <= H - TOP - FOOT, "section {tab}");
+        }
+    }
+}

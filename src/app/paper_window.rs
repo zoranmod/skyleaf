@@ -106,6 +106,16 @@ impl Paper {
         ((w as f64 * self.ratio).round() as i32).clamp(1, height(work).max(1))
     }
 
+    /// Largest complete page on this monitor, in device pixels. Native photo
+    /// dimensions are already orientation-correct and must not be DPI-scaled.
+    pub(super) fn opening(self, work: RECT, native_width: Option<i32>) -> RECT {
+        let target = (f64::from(height(work)) / self.ratio).round() as i32;
+        let (lo, hi) = self.limits(work);
+        let w = target.min(native_width.unwrap_or(i32::MAX)).clamp(lo, hi);
+        let h = self.height(w, work);
+        self.at(work.left + (width(work) - w) / 2, work.top + (height(work) - h) / 2, w, work)
+    }
+
     /// Keep the desired page origin when possible and otherwise reveal its on-screen portion.
     pub(super) fn at(self, x: i32, y: i32, w: i32, work: RECT) -> RECT {
         let (min, max) = self.limits(work);
@@ -443,6 +453,21 @@ mod tests {
         assert!(state.positioning());
         state.applying.set(false);
         assert!(!state.positioning());
+    }
+
+    #[test]
+    fn opening_fits_work_area_and_never_enlarges_photos() {
+        let work = RECT { left: -1920, top: 40, right: 0, bottom: 1080 };
+        let page = Paper { ratio: 1.6, min_width: 1, max_width: 20000, fit_height: false };
+        let r = page.opening(work, None);
+        assert_eq!((r.left, r.top, width(r), height(r)), (-1285, 40, 650, 1040));
+        let wide = Paper { ratio: 0.25, ..page }.opening(work, None);
+        assert_eq!((wide.left, wide.top, width(wide), height(wide)), (-1920, 320, 1920, 480));
+        let photo = Paper { ratio: 0.75, fit_height: true, ..page };
+        let r = photo.opening(work, Some(800));
+        assert_eq!((r.left, r.top, width(r), height(r)), (-1360, 260, 800, 600));
+        let r = photo.opening(work, Some(4000));
+        assert_eq!((width(r), height(r)), (1387, 1040));
     }
 
     #[test]

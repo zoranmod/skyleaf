@@ -1,12 +1,16 @@
 //! Native photo actions run off the window thread, including clipboard conversion and Shell I/O.
 use super::*;
 use std::path::Path;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_DIBV5;
 use windows::Win32::UI::Shell::*;
 use windows::core::HSTRING;
+
+/// GPUI actions do not carry the native key repeat bit. Confirmation must
+/// require a second physical press, even if the user holds the first one.
+fn delete_pressed(event: &gpui::KeyDownEvent) -> bool {
+    !event.is_held && event.keystroke.key == "delete" && !event.keystroke.modifiers.modified()
+}
 
 fn recycle(path: &Path, expected: Option<crate::forms::FileStamp>) -> Result<(), String> {
     // A directory replacing the displayed file must never be recycled recursively.
@@ -44,7 +48,7 @@ fn show_folder(path: &Path) -> Result<(), String> {
     }
 }
 
-fn clipboard_dib(w: u32, h: u32, pixels: &[u8]) -> Result<windows::Win32::Foundation::HGLOBAL, String> {
+fn clipboard_dib(w: u32, h: u32, pixels: &[u8]) -> Result<crate::clipboard::Block, String> {
     let header = BITMAPV5HEADER {
         bV5Size: size_of::<BITMAPV5HEADER>() as u32,
         bV5Width: w as i32,
@@ -59,61 +63,20 @@ fn clipboard_dib(w: u32, h: u32, pixels: &[u8]) -> Result<windows::Win32::Founda
         bV5CSType: 0x73524742,
         ..Default::default()
     };
-    unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&header) + pixels.len())
-            .map_err(|_| "Not enough memory to copy this photo.")?;
-        let ptr = GlobalLock(mem).cast::<u8>();
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(mem));
-            return Err("Not enough memory to copy this photo.".into());
-        }
-        ptr.cast::<BITMAPV5HEADER>().write(header);
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr.add(size_of_val(&header)), pixels.len());
-        let _ = GlobalUnlock(mem);
-        Ok(mem)
-    }
+    let len = size_of_val(&header).checked_add(pixels.len()).ok_or("This photo is too large to copy.")?;
+    crate::clipboard::Block::new(len, |bytes| {
+        // BITMAPV5HEADER is DWORD aligned. Avoid assuming the slice's alignment.
+        unsafe { bytes.as_mut_ptr().cast::<BITMAPV5HEADER>().write_unaligned(header); }
+        bytes[size_of_val(&header)..].copy_from_slice(pixels);
+    }).ok_or_else(|| "Not enough memory to copy this photo.".into())
 }
 
-fn clipboard(path: &Path, turns: u8, owner: isize) -> Result<(), String> {
-    let (w, h, pixels) = crate::photo::decode_bgra(path, turns, None)?;
-    let mem = clipboard_dib(w, h, &pixels)?;
-    unsafe {
-        let copied = if OpenClipboard(Some(HWND(owner as *mut _))).is_ok() {
-            let ok = EmptyClipboard()
-                .and_then(|_| SetClipboardData(17, Some(HANDLE(mem.0))))
-                .is_ok(); // CF_DIBV5
-            let _ = CloseClipboard();
-            ok
-        } else {
-            false
-        };
-        if !copied {
-            let _ = GlobalFree(Some(mem));
-            return Err("Windows couldn't put this photo on the clipboard.".into());
-        }
+fn clipboard(path: &Path, turns: u8, expected: Option<crate::forms::FileStamp>, owner: isize) -> Result<(), String> {
+    let (w, h, pixels) = crate::photo::decode_shown(path, turns, expected)?;
+    if !clipboard_dib(w, h, &pixels)?.publish(owner, CF_DIBV5.0 as u32) {
+        return Err("Windows couldn't put this photo on the clipboard.".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clipboard_dib_preserves_top_down_bgra_and_transparency() {
-        let pixels = [1, 2, 3, 255, 160, 90, 30, 127];
-        let mem = clipboard_dib(1, 2, &pixels).unwrap();
-        unsafe {
-            let ptr = GlobalLock(mem).cast::<u8>();
-            assert!(!ptr.is_null());
-            let hdr = ptr.cast::<BITMAPV5HEADER>().read();
-            assert_eq!((hdr.bV5Width, hdr.bV5Height, hdr.bV5BitCount), (1, -2, 32));
-            assert_eq!((hdr.bV5BlueMask, hdr.bV5AlphaMask), (255, 0xff000000));
-            assert_eq!(std::slice::from_raw_parts(ptr.add(hdr.bV5Size as usize), 8), pixels);
-            let _ = GlobalUnlock(mem);
-            let _ = GlobalFree(Some(mem));
-        }
-    }
 }
 
 impl Reader {
@@ -127,7 +90,7 @@ impl Reader {
             let result = cx.background_executor().spawn(async move { work() }).await;
             let _ = this.update(cx, |r, cx| match result {
                 Ok(()) if !success.is_empty() => r.show_toast(success.into(), cx),
-                Err(e) => r.show_toast(e, cx),
+                Err(e) => r.show_error(e, cx),
                 _ => {}
             });
         })
@@ -135,11 +98,13 @@ impl Reader {
     }
 
     pub(super) fn copy_photo(&mut self, cx: &mut Context<Self>) {
+        if !self.photo_ready() { return; }
         let Some(p) = self.t.photo.as_ref().filter(|p| p.image.is_some()) else {
             return;
         };
-        let (path, rot, hwnd) = (p.path.clone(), self.t.rot, self.hwnd);
-        self.photo_action(cx, move || clipboard(&path, rot, hwnd), "Photo copied");
+        // (the file that is on screen: one replaced meanwhile isn't copied in its place)
+        let (path, rot, hwnd, stamp) = (p.path.clone(), self.t.rot, self.hwnd, p.stamp);
+        self.photo_action(cx, move || clipboard(&path, rot, stamp, hwnd), "Photo copied");
     }
 
     pub(super) fn show_photo_in_folder(&mut self, cx: &mut Context<Self>) {
@@ -149,15 +114,21 @@ impl Reader {
         }
     }
 
+    pub(super) fn on_photo_delete(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if delete_pressed(ev) {
+            self.ask_delete_photo(cx);
+            cx.stop_propagation();
+        }
+    }
+
     pub(super) fn ask_delete_photo(&mut self, cx: &mut Context<Self>) {
-        if self.clean_controls_blocked() || self.t.opening.is_some() {
+        if self.clean_controls_blocked() || self.t.opening.is_some() || self.t.saving {
             return;
         }
         if let Some(p) = &self.t.photo {
             self.recycle_prompt = Some((self.t.doc_id, p.path.clone()));
             self.focus_save = true;
-            self.menu = None;
-            self.more = false;
+            self.close_menus();
             cx.notify();
         }
     }
@@ -179,7 +150,7 @@ impl Reader {
             let _ = this.update(cx, |r, cx| {
                 r.asking = false;
                 if let Err(e) = result {
-                    r.show_toast(e, cx);
+                    r.show_error(e, cx);
                     return;
                 }
                 let tab = r.tab_of(id, false);
@@ -215,24 +186,25 @@ impl Reader {
     pub(super) fn recycle_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (_, path) = self.recycle_prompt.as_ref()?;
         let name = path.file_name()?.to_string_lossy().into_owned();
-        let button = |id, label, background| {
-            div()
-                .id(id)
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(5.))
-                .bg(background)
-                .cursor_pointer()
-                .child(label)
-        };
+        // (a destructive question: the safe choice is the primary button, the destructive one
+        // red words with the red hover tile, Sky design section 3 and 14)
+        let button = |id: &'static str, label: &'static str| div().id(id).px(px(12.)).py(px(7.)).cursor_pointer().child(label);
+        let remove = t.hover_tile(true, true);
+        let on_red = if t.dark() { gpui::white() } else { t.text };
         let card = div()
             .id("recycle-card")
             .occlude()
             .track_focus(&self.save_focus)
             .key_context("RecycleCard")
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if delete_pressed(ev) {
+                    this.recycle_photo(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .w(px((self.win.0 - 16.).clamp(1., 360.)))
             .p(px(16.))
-            .rounded(px(9.))
+            .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
             .border_color(t.stroke2)
@@ -247,6 +219,7 @@ impl Reader {
                     .child("Move photo to Recycle Bin?"),
             )
             .child(div().truncate().text_color(t.text2).child(name))
+            .child(div().text_size(px(12.5)).text_color(t.text3).child("Press Delete again to move it, Enter to keep it."))
             .child(
                 div()
                     .flex()
@@ -254,13 +227,16 @@ impl Reader {
                     .justify_end()
                     .gap(px(6.))
                     .child(
-                        button("recycle-cancel", "Cancel", t.hover)
-                            .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.dismiss(w, cx))),
+                        button("recycle-ok", "Move to Recycle Bin")
+                            .rounded(px(crate::theme::tokens::radius::CONTROL))
+                            .text_color(t.err)
+                            // (on the red tile the words turn plain, so they keep their contrast)
+                            .hover(move |s| remove.on(s).text_color(on_red))
+                            .on_click(cx.listener(|r, _: &ClickEvent, _, cx| r.recycle_photo(cx))),
                     )
                     .child(
-                        button("recycle-ok", "Move to Recycle Bin", t.btn)
-                            .text_color(t.btn_text)
-                            .on_click(cx.listener(|r, _: &ClickEvent, _, cx| r.recycle_photo(cx))),
+                        super::primary_look(button("recycle-cancel", "Cancel"), t)
+                            .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.dismiss(w, cx))),
                     ),
             );
         Some(
@@ -276,5 +252,43 @@ impl Reader {
                 .child(self.fit_clean_card("recycle-scroll", self.win.0, card))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_dib_preserves_top_down_bgra_and_transparency() {
+        let pixels = [1, 2, 3, 255, 160, 90, 30, 127];
+        use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+        let block = clipboard_dib(1, 2, &pixels).unwrap();
+        let mem = block.handle();
+        unsafe {
+            let ptr = GlobalLock(mem).cast::<u8>();
+            assert!(!ptr.is_null());
+            let hdr = ptr.cast::<BITMAPV5HEADER>().read();
+            assert_eq!((hdr.bV5Width, hdr.bV5Height, hdr.bV5BitCount), (1, -2, 32));
+            assert_eq!((hdr.bV5BlueMask, hdr.bV5AlphaMask), (255, 0xff000000));
+            assert_eq!(std::slice::from_raw_parts(ptr.add(hdr.bV5Size as usize), 8), pixels);
+            let _ = GlobalUnlock(mem);
+        }
+    }
+
+    #[test]
+    fn holding_delete_never_opens_or_confirms_a_recycle_request() {
+        let mut event = gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("delete").unwrap(),
+            is_held: false,
+        };
+        assert!(delete_pressed(&event));
+        event.is_held = true;
+        assert!(!delete_pressed(&event));
+        event.is_held = false;
+        event.keystroke.modifiers.shift = true;
+        assert!(!delete_pressed(&event));
+        event.keystroke = gpui::Keystroke::parse("enter").unwrap();
+        assert!(!delete_pressed(&event));
     }
 }

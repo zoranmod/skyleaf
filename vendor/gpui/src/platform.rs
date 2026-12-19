@@ -1101,6 +1101,16 @@ pub struct WindowsOwnedPopup {
     pub bounds: Bounds<DevicePixels>,
 }
 
+/// Center the first placement in the monitor work area after measuring the native frame.
+#[cfg(target_os = "windows")] // Skyleaf patch
+#[derive(Clone, Copy, Debug)]
+pub struct WindowsWorkAreaFit {
+    /// Extend the client from the top of the work area to its bottom edge.
+    pub full_height: bool,
+    /// Limit the outer width to this fraction of the work area.
+    pub max_width: f32,
+}
+
 /// The variables that can be configured when creating a new window
 #[derive(Debug)]
 pub struct WindowOptions {
@@ -1128,6 +1138,9 @@ pub struct WindowOptions {
     /// Skyleaf patch: expose the Windows client only after its first accepted scene is presented.
     #[cfg(target_os = "windows")]
     pub windows_wait_for_content: bool,
+    /// Fit the initial window using real border sizes before Windows first shows it.
+    #[cfg(target_os = "windows")] // Skyleaf patch
+    pub windows_work_area_fit: Option<WindowsWorkAreaFit>,
 
     /// Whether the window should be movable by the user
     pub is_movable: bool,
@@ -1183,6 +1196,9 @@ pub(crate) struct WindowParams {
     pub windows_owned_popup: Option<WindowsOwnedPopup>,
     #[cfg(target_os = "windows")] // Skyleaf patch
     pub windows_wait_for_content: bool,
+    /// Fit the initial window using real border sizes before Windows first shows it.
+    #[cfg(target_os = "windows")] // Skyleaf patch
+    pub windows_work_area_fit: Option<WindowsWorkAreaFit>,
 
     /// Whether the window should be movable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
@@ -1264,6 +1280,8 @@ impl Default for WindowOptions {
             windows_owned_popup: None,
             #[cfg(target_os = "windows")] // Skyleaf patch
             windows_wait_for_content: false,
+            #[cfg(target_os = "windows")] // Skyleaf patch
+            windows_work_area_fit: None,
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,

@@ -1,4 +1,4 @@
-"""Writes the licence notices of every Rust crate built into skyleaf.exe (MIT, BSD and similar
+"""Writes the licence notices of the Windows viewer and thumbnail worker dependencies (MIT, BSD and similar
 licences ask for their copyright text to go along with the program) into one text file:
 
     python tools/third_party.py dist/stage/Skyleaf/licenses/rust-crates.txt
@@ -18,18 +18,18 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # the crates in the Windows build (normal dependencies only, no build or test tools)
     tree = subprocess.run(
-        ["cargo", "tree", "-e", "normal", "--target", "x86_64-pc-windows-msvc", "--prefix", "none", "-f", "{p}"],
+        ["cargo", "tree", "--workspace", "--locked", "-e", "normal", "--target", "x86_64-pc-windows-msvc", "--prefix", "none", "-f", "{p}"],
         cwd=root, capture_output=True, text=True, encoding="utf-8", check=True).stdout
     wanted = set()
     for line in tree.splitlines():
         parts = line.replace(" (*)", "").split()
         if len(parts) >= 2 and parts[1].startswith("v"):
             wanted.add((parts[0], parts[1][1:]))
-    meta = json.loads(subprocess.run(["cargo", "metadata", "--format-version", "1"], cwd=root,
+    meta = json.loads(subprocess.run(["cargo", "metadata", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--format-version", "1"], cwd=root,
                                      capture_output=True, text=True, encoding="utf-8", check=True).stdout)
     sections = []
     for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
-        if (pkg["name"], pkg["version"]) not in wanted or pkg["name"] == "skyleaf":
+        if (pkg["name"], pkg["version"]) not in wanted or pkg["id"] in meta["workspace_members"]:
             continue
         folder = os.path.dirname(pkg["manifest_path"])
         texts = []
