@@ -203,7 +203,7 @@ impl Render for Flyout {
         let panel = self.reader.upgrade().and_then(|reader| {
             let session = self.session.upgrade()?;
             reader.update(cx, |r, cx| {
-                if !r.settings.thumbnails || !r.flyout.as_ref().is_some_and(|s| Rc::ptr_eq(s, &session)) {
+                if !r.sidebar_pref().enabled || !r.flyout.as_ref().is_some_and(|s| Rc::ptr_eq(s, &session)) {
                     return None;
                 }
                 // Window-level leave still fires when the pointer goes straight from a list row
@@ -247,7 +247,7 @@ impl Reader {
 
     pub(super) fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = HWND(self.hwnd as *mut _);
-        let want = self.settings.thumbnails && !self.sidebar_docked() && self.t.side.t > 0.0
+        let want = self.sidebar_pref().enabled && !self.sidebar_docked() && self.t.side.t > 0.0
             && (self.t.doc.is_some() || self.t.photo.is_some()) && !self.clean_controls_blocked();
         let Some(Placement { mut rect, scale, right }) = want.then(|| popup_bounds(owner, window)).flatten() else {
             if let Some(state) = self.flyout.take() {
@@ -306,7 +306,7 @@ impl Reader {
         let parent = WindowHandle::<Reader>::new(window.window_handle().window_id());
         cx.defer(move |cx| {
             let (Some(state), Ok(reader)) = (pending.upgrade(), parent.entity(cx)) else { return };
-            if !reader.read(cx).settings.thumbnails || reader.read(cx).sidebar_docked() { return; }
+            if !reader.read(cx).sidebar_pref().enabled || reader.read(cx).sidebar_docked() { return; }
             let Some(native_owner) = NonZeroIsize::new(owner.0 as isize) else { return };
             let r = state.bounds.get();
             let bounds = Bounds::new(

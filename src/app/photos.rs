@@ -1099,7 +1099,7 @@ impl Reader {
         let reader = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = reader.update(cx, |r, _| {
-                if r.t.doc_id != id || !r.settings.thumbnails || r.t.side.t == 0.0
+                if r.t.doc_id != id || !r.sidebar_pref().enabled || r.t.side.t == 0.0
                     || (r.flown_out() || r.sidebar_docked()) != flown {
                     return;
                 }

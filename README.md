@@ -99,7 +99,7 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   windows, or windows with no space beside them, show it inside.
   Press F9 to open and close a column that pushes the page aside. In clean view F9 toggles
   the floating sheets. In Settings → Reading, choose **Edge + F9**, **F9 only** or **Off**.
-  These choices also apply to photos. Use Ctrl+G to jump to a page even with thumbnails off.
+  Set **PDF sidebar** and **Image sidebar** separately. **F9 only** stops the panel from opening on hover. **Off** disables it completely. Use Ctrl+G to jump to a page even with thumbnails off.
 - **Text:** drag over text to select it (across pages too), double-click a word, triple-click a
   line, Ctrl+A for everything; Ctrl+C or right-click → Copy. Scanned pages have no text to select.
 - **Links:** a table of contents and other links inside the PDF jump to their page; web and e-mail

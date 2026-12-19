@@ -326,7 +326,7 @@ impl Reader {
             (before.paper.0, before.paper.1 - ((depth - before.entry_depth) * target_h).round() as i32)
         } else {
             // (the sidebar's column is back by the time the window is: the pages land beside it)
-            let column = if self.sidebar_open && self.sidebar_fed() { (sidebar::COLUMN * before.scale).round() as i32 } else { 0 };
+            let column = if self.sidebar_open() && self.sidebar_fed() { (sidebar::COLUMN * before.scale).round() as i32 } else { 0 };
             let room = width(to) - column;
             let left = column + self.split.filter(|s| !s.live_left).map_or(0, |s| (room as f32 * s.ratio).round() as i32);
             let pane_w = self.split.map_or(room, |s| (room as f32 * if s.live_left { s.ratio } else { 1.0 - s.ratio }).round() as i32);

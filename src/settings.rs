@@ -51,6 +51,18 @@ pub fn stepped(value: i32, min: u8, max: u8) -> u8 {
     ((value + 2) / 5 * 5) as u8
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sidebar {
+    pub enabled: bool,
+    pub edge: bool,
+}
+
+impl Sidebar {
+    pub fn selection(self) -> usize {
+        if self.enabled { usize::from(!self.edge) } else { 2 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: Choice,
@@ -62,9 +74,8 @@ pub struct Settings {
     pub night: bool,
     /// Recent files in the empty window.
     pub recent: bool,
-    /// Open the page thumbnails when the pointer approaches the left edge.
-    pub thumbnails: bool,
-    pub edge_thumbnails: bool,
+    pub pdf_side: Sidebar,
+    pub image_side: Sidebar,
     pub new_windows: bool,
     pub image_windows: bool,
     pub clean_toolbar: bool,
@@ -91,7 +102,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, thumbnails: true, edge_thumbnails: true, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new() }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new() }
     }
 }
 
@@ -160,6 +171,12 @@ impl Settings {
 
     fn sync_opening(&mut self, last: &mut Self, disk: &Self) {
         for (current, saved, value) in [
+            (&mut self.pdf_side, &mut last.pdf_side, disk.pdf_side),
+            (&mut self.image_side, &mut last.image_side, disk.image_side),
+        ] {
+            if *current == *saved { *current = value; *saved = value; }
+        }
+        for (current, saved, value) in [
             (&mut self.clean_images, &mut last.clean_images, disk.clean_images),
             (&mut self.clean_pdfs, &mut last.clean_pdfs, disk.clean_pdfs),
             (&mut self.image_windows, &mut last.image_windows, disk.image_windows),
@@ -172,6 +189,7 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         let (mut legacy, mut images, mut pdfs) = (false, None, None);
+        let (mut image_enabled, mut image_edge) = (None, None);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -183,11 +201,13 @@ impl Settings {
                 "zoom" => s.zoom = Zoom::from_key(v),
                 "night" => s.night = v == "1",
                 "recent" => s.recent = v != "0",
-                "thumbnails" => s.thumbnails = v != "0",
+                "thumbnails" => s.pdf_side.enabled = v != "0",
+                "image_thumbnails" => image_enabled = Some(v != "0"),
+                "image_edge_thumbnails" => image_edge = Some(v != "0"),
                 "image_windows" => s.image_windows = v != "0",
                 "new_windows" => s.new_windows = v != "0",
                 "clean_toolbar" => s.clean_toolbar = v == "1",
-                "edge_thumbnails" => s.edge_thumbnails = v != "0",
+                "edge_thumbnails" => s.pdf_side.edge = v != "0",
                 "default_zoom" => s.default_zoom = match v {
                     "width" => DefaultZoom::Width, "last" => DefaultZoom::Last, _ => DefaultZoom::Page,
                 },
@@ -206,6 +226,11 @@ impl Settings {
             }
         }
         // An older window may preserve the legacy key at the end of the file.
+        // Up to 0.13.1 the PDF keys applied to both types.
+        s.image_side = Sidebar {
+            enabled: image_enabled.unwrap_or(s.pdf_side.enabled),
+            edge: image_edge.unwrap_or(s.pdf_side.edge),
+        };
         s.clean_images = images.unwrap_or(legacy);
         s.clean_pdfs = pdfs.unwrap_or(legacy);
         let d = Settings::default();
@@ -216,7 +241,7 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nghost={}\nupdates={}\nsized={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nimage_thumbnails={}\nimage_edge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nghost={}\nupdates={}\nsized={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.width,
             self.height,
@@ -224,8 +249,10 @@ impl Settings {
             self.zoom.key(),
             self.night as u8,
             self.recent as u8,
-            self.thumbnails as u8,
-            self.edge_thumbnails as u8,
+            self.pdf_side.enabled as u8,
+            self.pdf_side.edge as u8,
+            self.image_side.enabled as u8,
+            self.image_side.edge as u8,
             self.new_windows as u8,
             self.image_windows as u8,
             self.clean_toolbar as u8,
@@ -341,12 +368,42 @@ height=inf
     }
 
     #[test]
+    fn sidebar_preferences_migrate_and_round_trip_independently() {
+        for enabled in [false, true] {
+            for edge in [false, true] {
+                let s = Settings::parse(&format!("thumbnails={}\nedge_thumbnails={}\n", enabled as u8, edge as u8));
+                assert_eq!(s.pdf_side, Sidebar { enabled, edge });
+                assert_eq!(s.image_side, s.pdf_side);
+                for n in 0..3 {
+                    let images = Sidebar { enabled: n != 2, edge: n == 0 };
+                    let prefs = Settings { image_side: images, ..s.clone() };
+                    let restored = Settings::parse(&prefs.text());
+                    assert_eq!(restored.image_side.selection(), n);
+                    assert_eq!(restored.pdf_side, s.pdf_side);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separate_windows_keep_each_others_sidebar_changes() {
+        let mut last = Settings::default();
+        let mut a = last.clone();
+        let mut b = last.clone();
+        a.pdf_side.enabled = false;
+        b.image_side.edge = false;
+        let saved = Settings::parse(&merge_settings(&last.text(), &a.text(), &b.text()));
+        a.sync_opening(&mut last, &saved);
+        assert_eq!((a.pdf_side.selection(), a.image_side.selection()), (2, 1));
+    }
+
+    #[test]
     fn legacy_sidebar_and_out_of_range_values() {
         let s = Settings::parse("sidebar=1\npin_opacity=61\nui_size=500");
         assert!(!s.text().contains("sidebar="));
         assert_eq!((s.pin_opacity, s.ui_size), (60, 150));
         assert_eq!(s.default_zoom, DefaultZoom::Page);
-        assert!(s.edge_thumbnails);
+        assert!(s.pdf_side.edge);
         assert_eq!(stepped(-1, 50, 90), 50);
         assert_eq!(stepped(98, 50, 150), 100);
         for opacity in [50, 60, 70, 80, 90] {
@@ -360,12 +417,12 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, thumbnails: false, edge_thumbnails: false, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");
         assert_eq!(t.theme, Choice::System);
-        assert!(t.thumbnails);
+        assert!(t.pdf_side.enabled);
         assert_eq!(t.width, 980.0);
         assert_eq!(t.height, 300.0);
         assert_eq!(t.zoom, Zoom::Width);

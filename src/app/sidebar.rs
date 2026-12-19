@@ -56,7 +56,7 @@ impl Reader {
 
     /// The same, whatever the view (clean view has no sidebar, but leaves room for it on the way out).
     pub(super) fn sidebar_fed(&self) -> bool {
-        if self.print_only || !self.settings.thumbnails {
+        if self.print_only || !self.sidebar_pref().enabled {
             return false;
         }
         if let Some(p) = &self.t.photo {
@@ -68,7 +68,7 @@ impl Reader {
 
     /// The sidebar is open (and has something to show).
     pub(super) fn sidebar_docked(&self) -> bool {
-        self.sidebar_open && self.sidebar_wanted()
+        self.sidebar_open() && self.sidebar_wanted()
     }
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -87,7 +87,7 @@ impl Reader {
         if !self.sidebar_wanted() {
             return;
         }
-        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_open[usize::from(self.t.photo.is_some())] = !self.sidebar_open();
         self.hide_side();
         // (a menu opened on the page would be left where the page no longer is)
         self.menu = None;
@@ -111,7 +111,7 @@ impl Reader {
         }
         // The contents, asked for once: the column's other list, and for a document of one page
         // what decides whether there is a sidebar at all.
-        if self.sidebar_open && self.settings.thumbnails && !self.print_only && !self.t.side.outline_asked && self.t.doc.is_some() {
+        if self.sidebar_open() && self.sidebar_pref().enabled && !self.print_only && !self.t.side.outline_asked && self.t.doc.is_some() {
             self.t.side.outline_asked = true;
             self.worker.outline(self.t.doc_id);
         }

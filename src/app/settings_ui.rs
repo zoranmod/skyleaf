@@ -55,7 +55,7 @@ enum Item {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Group { Pdf, Photos, Toolbar, Theme, Zoom, Thumbnails, Opacity, Keys }
+enum Group { Pdf, Photos, Toolbar, Theme, Zoom, PdfSide, ImageSide, Opacity, Keys }
 
 impl Group {
     fn label(self) -> &'static str {
@@ -64,7 +64,7 @@ impl Group {
             Self::Photos => "Open images in",
             Self::Toolbar => "Clean view controls",
             Self::Theme => "Theme", Self::Zoom => "Default PDF zoom",
-            Self::Thumbnails => "Thumbnails", Self::Opacity => "Pinned opacity", Self::Keys => "Show",
+            Self::PdfSide => "PDF sidebar", Self::ImageSide => "Image sidebar", Self::Opacity => "Pinned opacity", Self::Keys => "Show",
         }
     }
 
@@ -74,7 +74,7 @@ impl Group {
             Self::Toolbar => &["Top right", "Top edge"],
             Self::Theme => &["System", "Light", "Dark", "OLED"],
             Self::Zoom => &["Fit page", "Fit width", "As last time"],
-            Self::Thumbnails => &["Edge + F9", "F9 only", "Off"],
+            Self::PdfSide | Self::ImageSide => &["Edge + F9", "F9 only", "Off"],
             Self::Opacity => &["50%", "60%", "70%", "80%", "90%"],
             Self::Keys => &["Files", "Reading", "Editing"],
         }
@@ -99,7 +99,7 @@ fn item_icon(item: Item) -> &'static str {
             Group::Toolbar => "toolbar",
             Group::Theme => "theme",
             Group::Zoom => "fit-page",
-            Group::Thumbnails => "sidebar",
+            Group::PdfSide | Group::ImageSide => "sidebar",
             Group::Opacity => "opacity",
             Group::Keys => "keyboard",
         },
@@ -210,8 +210,8 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
             vec![Item::Switch(Key::Recent), Item::DefaultApps],
         ],
         1 => vec![
-            vec![Item::Segment(Group::Zoom, 0), Item::Segment(Group::Thumbnails, 0)],
-            vec![Item::Switch(Key::FastWheel)],
+            vec![Item::Segment(Group::Zoom, 0), Item::Switch(Key::FastWheel)],
+            vec![Item::Segment(Group::PdfSide, 0), Item::Segment(Group::ImageSide, 0)],
             vec![Item::Segment(Group::Toolbar, 0)],
         ],
         2 => vec![
@@ -252,7 +252,8 @@ struct Snap {
     images: bool,
     toolbar: bool,
     zoom: DefaultZoom,
-    edge: bool,
+    pdf_side: usize,
+    image_side: usize,
     opacity: u8,
     size: u8,
     last_check: u64,
@@ -285,7 +286,7 @@ impl Reader {
     /// Opens Settings (or brings it to the front): centred on this window, on glass taken
     /// before it shows.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.refresh_opening();
+        self.refresh_opening();
         self.close_menus();
         if let Some(h) = self.settings_window
             && h.update(cx, |_, w, _| w.activate_window()).is_ok()
@@ -356,7 +357,11 @@ impl Reader {
             Item::Switch(Key::FastWheel) => {
                 self.settings.fast_wheel = !self.settings.fast_wheel;
             }
-            Item::Switch(Key::Thumbnails) => self.set_thumbnails(!self.settings.thumbnails),
+            Item::Switch(Key::Thumbnails) => {
+                let mut pref = self.sidebar_pref();
+                pref.enabled = !pref.enabled;
+                self.set_sidebar_pref(self.t.photo.is_some(), pref);
+            }
             Item::Switch(Key::CleanImages) => self.settings.clean_images = !self.settings.clean_images,
             Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
             Item::Switch(Key::Ghost) => {
@@ -381,10 +386,10 @@ impl Reader {
                     self.set_fit(fit, cx);
                 }
             }
-            Item::Segment(Group::Thumbnails, n) => {
-                self.settings.edge_thumbnails = n == 0;
-                self.set_thumbnails(n != 2);
-                if n != 0 && !self.sidebar_docked() { self.hide_side(); }
+            Item::Segment(group @ (Group::PdfSide | Group::ImageSide), n) => {
+                self.set_sidebar_pref(group == Group::ImageSide, crate::settings::Sidebar {
+                    enabled: n != 2, edge: n == 0,
+                });
             }
             Item::Segment(Group::Opacity, n) => {
                 self.settings.pin_opacity = 50 + 10 * n as u8;
@@ -410,7 +415,7 @@ impl Reader {
         let keys = [Key::Recent, Key::FastWheel, Key::Thumbnails, Key::CleanImages, Key::CleanPdfs, Key::Ghost, Key::Night, Key::Daily];
         Snap { kind: theme::kind_for(self.settings.theme, self.system_light), glass: self.glass, choice: self.settings.theme,
             windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
-            zoom: self.settings.default_zoom, edge: self.settings.edge_thumbnails,
+            zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
             opacity: self.settings.pin_opacity, size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
     }
 
@@ -418,7 +423,7 @@ impl Reader {
         match key {
             Key::Recent => self.settings.recent,
             Key::FastWheel => self.settings.fast_wheel,
-            Key::Thumbnails => self.settings.thumbnails,
+            Key::Thumbnails => self.sidebar_pref().enabled,
             Key::CleanImages => self.settings.clean_images,
             Key::CleanPdfs => self.settings.clean_pdfs,
             Key::Ghost => self.settings.ghost,
@@ -436,8 +441,8 @@ impl Snap {
             Group::Toolbar => usize::from(self.toolbar),
             Group::Theme => THEMES.iter().position(|&c| c == self.choice).unwrap_or(0),
             Group::Zoom => ZOOMS.iter().position(|&z| z == self.zoom).unwrap_or(0),
-            Group::Thumbnails => if !self.flags.iter().any(|&(k, on)| k == Key::Thumbnails && on) { 2 }
-                else { usize::from(!self.edge) },
+            Group::PdfSide => self.pdf_side,
+            Group::ImageSide => self.image_side,
             Group::Opacity => ((self.opacity - 50) / 10) as usize,
             Group::Keys => keys,
         }
@@ -949,7 +954,8 @@ impl Render for SettingsWindow {
                                 Group::Pdf => Some("Documents and forms"),
                                 Group::Toolbar => Some(if snap.toolbar { "Full toolbar on hover" } else { "Compact on hover" }),
                                 Group::Zoom => Some("In normal view"),
-                                Group::Thumbnails => Some("Pages and images"),
+                                Group::PdfSide => Some("Pages and contents"),
+                                Group::ImageSide => Some("Folder thumbnails"),
                                 Group::Theme => Some(match snap.choice {
                                     Choice::System => "Follow Windows",
                                     Choice::Light => "Light surfaces",

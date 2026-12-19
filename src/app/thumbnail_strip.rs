@@ -199,7 +199,7 @@ impl Reader {
         let requests = missing.clone();
         cx.defer(move |cx| {
             let _ = reader.update(cx, |r, _| {
-                if r.settings.thumbnails && r.t.doc_id == doc_id && r.t.side.t > 0.0 && (r.flown_out() || r.sidebar_docked()) == flown {
+                if r.sidebar_pref().enabled && r.t.doc_id == doc_id && r.t.side.t > 0.0 && (r.flown_out() || r.sidebar_docked()) == flown {
                     let mut batch = std::mem::take(&mut *requests.borrow_mut());
                     batch.sort_unstable_by_key(|entry: &ThumbnailRequest| entry.1);
                     batch.dedup_by_key(|entry| entry.1);

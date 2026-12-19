@@ -230,7 +230,7 @@ impl Reader {
             l.extend([
                 item(Pin, "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true),
                 item(Ghost, "Fade when pinned", "", Some(self.settings.ghost), true),
-                item(Thumbnails, if self.t.photo.is_some() { "Show image thumbnails" } else { "Show page thumbnails" }, "", Some(self.settings.thumbnails), true),
+                item(Thumbnails, if self.t.photo.is_some() { "Show image thumbnails" } else { "Show page thumbnails" }, "", Some(self.sidebar_pref().enabled), true),
                 MenuLine::Sep,
                 item(Update, "Check for updates", "", None, true),
                 item(UpdateDaily, "Check for updates daily", "", Some(self.settings.updates), true),
@@ -318,7 +318,7 @@ impl Reader {
 
     /// Opens a menu so the keyboard is in it (`keyboard`: on its first item, as F10 does).
     pub(super) fn focus_menu(&mut self, keyboard: bool, window: &mut Window) {
-        if self.more { self.settings.refresh_opening(); }
+        if self.more { self.refresh_opening(); }
         self.menu_scroll = gpui::ScrollHandle::new();
         window.focus(&self.menu_focus);
         self.menu_key = None;

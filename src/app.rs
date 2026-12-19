@@ -672,7 +672,7 @@ pub struct Reader {
     bar_timer: Option<gpui::Task<()>>,
     side_timer: Option<gpui::Task<()>>,
     /// The sidebar column's slide (0 closed, 1 open) and its last step.
-    sidebar_open: bool,
+    sidebar_open: [bool; 2], // PDF, image
     sidebar_t: f32,
     sidebar_step: Option<Instant>,
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
@@ -984,7 +984,7 @@ impl Reader {
             bar_gen: 0,
             bar_timer: None,
             side_timer: None,
-            sidebar_open: false,
+            sidebar_open: [false; 2],
             sidebar_t: 0.0,
             sidebar_step: None,
             pinned: false,
@@ -1229,7 +1229,7 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.settings.refresh_opening();
+        self.refresh_opening();
         let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
         if occupied && self.settings.separate_window(&path) {
             let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
@@ -1406,7 +1406,7 @@ impl Reader {
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
         self.focus_pw = self.t.password.is_some();
         self.focus_doc = !self.focus_pw;
-        if self.settings.thumbnails {
+        if self.settings.pdf_side.enabled {
             self.worker.thumbs(vec![]);
         }
         self.t.side.wanted.clear();
@@ -1713,7 +1713,7 @@ impl Reader {
                 self.tile_bytes += bytes;
             }
             Msg::Tile { image, .. } => self.to_drop.push(image),
-            Msg::Thumb { doc, page, w, h, look, image } if self.settings.thumbnails && doc == self.t.doc_id => {
+            Msg::Thumb { doc, page, w, h, look, image } if self.sidebar_pref().enabled && doc == self.t.doc_id => {
                 self.t.side.failed.remove(&(doc, page, w, h, look));
                 if let Some(old) = self.t.side.thumbs.insert(page, Thumb { w, h, look, image, used: self.frame }) {
                     self.to_drop.push(old.image);
@@ -2146,15 +2146,42 @@ impl Reader {
         side.last_step = None;
     }
 
-    fn set_thumbnails(&mut self, enabled: bool) {
-        if self.settings.thumbnails == enabled { return; }
-        self.settings.thumbnails = enabled;
-        if !self.settings.thumbnails {
-            self.sidebar_open = false;
+    fn sidebar_pref(&self) -> crate::settings::Sidebar {
+        if self.t.photo.is_some() { self.settings.image_side } else { self.settings.pdf_side }
+    }
+
+    fn sidebar_open(&self) -> bool {
+        self.sidebar_open[usize::from(self.t.photo.is_some())]
+    }
+
+    fn refresh_opening(&mut self) {
+        let before = [self.settings.pdf_side, self.settings.image_side];
+        self.settings.refresh_opening();
+        for (images, old) in [false, true].into_iter().zip(before) {
+            self.sidebar_changed(images, old);
+        }
+    }
+
+    fn set_sidebar_pref(&mut self, images: bool, new: crate::settings::Sidebar) {
+        let current = if images { &mut self.settings.image_side } else { &mut self.settings.pdf_side };
+        let old = std::mem::replace(current, new);
+        self.sidebar_changed(images, old);
+    }
+
+    fn sidebar_changed(&mut self, images: bool, old: crate::settings::Sidebar) {
+        let new = if images { self.settings.image_side } else { self.settings.pdf_side };
+        if old == new { return; }
+        if !new.enabled {
+            self.sidebar_open[usize::from(images)] = false;
+        }
+        if self.t.photo.is_some() == images && (!new.enabled || (!new.edge && !self.sidebar_docked())) {
             self.hide_side();
-            self.worker.thumbs(vec![]);
+        }
+        if !new.enabled {
+            if !images { self.worker.thumbs(vec![]); }
             for i in 0..self.tabs.len() {
                 self.with_tab(i, |r| {
+                    if r.t.photo.is_some() != images { return; }
                     r.drop_thumbs();
                     if let Some(p) = &mut r.t.photo {
                         if p.thumbs.cancel() && let Some(w) = &r.photo_worker {
@@ -2170,6 +2197,7 @@ impl Reader {
 
     /// Brings the side panel in (or keeps it) and starts the countdown to hiding it.
     fn poke_side(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar_pref().enabled { return; }
         if let Some(photo) = &self.t.photo {
             if photo.folder.len() < 2 { return }
         } else {
@@ -2211,7 +2239,7 @@ impl Reader {
     }
 
     fn side_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        if !self.settings.thumbnails { return }
+        if !self.sidebar_pref().enabled { return }
         self.t.side.hovered = hovered;
         if hovered {
             self.side_timer = None;
@@ -3097,7 +3125,7 @@ impl Reader {
         }
         let Some(drag) = self.drag else {
             self.update_hover(pos.0, pos.1, cx);
-            if self.settings.thumbnails && self.settings.edge_thumbnails && !self.sidebar_docked()
+            if self.sidebar_pref().enabled && self.sidebar_pref().edge && !self.sidebar_docked()
                 && self.sidebar_t == 0.0 && !self.more && self.menu.is_none() && !self.tab_menu
                 && pos.1 > self.top_h() && !self.clean_controls_blocked()
                 && ((pos.0 >= self.left && pos.0 < self.left + 16.0)
@@ -4022,8 +4050,8 @@ impl Reader {
                             |c| icon("link", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
                     })
                     .when(self.sidebar_wanted(), |d| {
-                        d.child(self.ghost("sidebar", t, b, b, interactive, self.sidebar_open,
-                            if self.sidebar_open { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
+                        d.child(self.ghost("sidebar", t, b, b, interactive, self.sidebar_open(),
+                            if self.sidebar_open() { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
                             |c| icon("sidebar", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sidebar(cx)))
                     })
                     .when(self.t.photo.is_some(), |d| d.child(self.ghost("turn", t, b, b,
@@ -4470,7 +4498,7 @@ impl Render for Reader {
             self.project_opening_paper();
         }
         self.step_animation(window, cx);
-        if self.settings.thumbnails {
+        if self.sidebar_pref().enabled {
             self.step_side(window);
         }
         self.step_sidebar(window);
@@ -4592,7 +4620,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Top, _, cx| this.doc_bound(false, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if paths.paths().len() > 1 { this.settings.refresh_opening(); }
+                if paths.paths().len() > 1 { this.refresh_opening(); }
                 for p in paths.paths() {
                     if paths.paths().len() == 1 { this.open(p.clone(), cx); }
                     else { this.open_tab(p.clone(), cx); }
@@ -4932,7 +4960,7 @@ impl Reader {
                         }),
                 )
             })
-            .when(live && (has_doc || photo) && self.settings.thumbnails && self.t.side.t > 0.0 && !self.flown_out() && !self.sidebar_docked(), |d| d.child(self.side_panel(t, cx)))
+            .when(live && (has_doc || photo) && self.sidebar_pref().enabled && self.t.side.t > 0.0 && !self.flown_out() && !self.sidebar_docked(), |d| d.child(self.side_panel(t, cx)))
             .when(size_bar, |d| {
                 // (the pane without the keyboard: a quieter size bar)
                 d.child(
@@ -5046,7 +5074,7 @@ pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::
                 batch.push(m);
             }
             let alive = window.update(cx, |r, window, cx| {
-                r.settings.refresh_opening();
+                r.refresh_opening();
                 for p in batch.into_iter().flatten() {
                     r.open_tab(p, cx);
                 }
