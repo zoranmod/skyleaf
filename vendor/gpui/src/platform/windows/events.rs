@@ -26,6 +26,7 @@ pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
 pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+pub(crate) const WM_GPUI_PAPER_FRAME: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
@@ -53,6 +54,12 @@ impl WindowsWindowInner {
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle, msg == WM_EXITSIZEMOVE),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
+            WM_GPUI_PAPER_FRAME => {
+                // Refresh only the frame. This is posted so neither the state nor the
+                // application is borrowed when Windows sends the nested WM_SIZE.
+                notify_frame_changed(handle);
+                Some(0)
+            }
             WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
             WM_NCHITTEST => self.handle_hit_test_msg(handle, msg, wparam, lparam),
@@ -778,11 +785,17 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let (is_maximized, sizing_paper) = {
+        let (is_maximized, sizing_paper, paper) = {
             let state = self.state.borrow();
-            (state.is_maximized(), state.sizing_paper)
+            (state.is_maximized(), state.sizing_paper, state.synchronized_resize.is_some())
         };
-        let insets = get_client_area_insets(handle, is_maximized, self.windows_version);
+        let mut insets = get_client_area_insets(handle, is_maximized, self.windows_version);
+        // Skyleaf removes DWM's border for the entire paper-window lifetime. Keeping
+        // the normal Windows 11 top inset would leave 1–2 non-client rows above the
+        // image. Maximized windows still extend outside the work area on all sides.
+        if paper && !is_maximized {
+            insets.top = 0;
+        }
         // wparam is TRUE so lparam points to an NCCALCSIZE_PARAMS structure
         let mut params = lparam.0 as *mut NCCALCSIZE_PARAMS;
         let mut requested_client_rect = unsafe { &mut ((*params).rgrc) };

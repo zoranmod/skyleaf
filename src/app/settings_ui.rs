@@ -29,7 +29,8 @@ pub(super) enum Key {
     Recent,
     FastWheel,
     Thumbnails,
-    CleanStart,
+    CleanImages,
+    CleanPdfs,
     Ghost,
     Night,
     Daily,
@@ -103,7 +104,7 @@ fn item_icon(item: Item) -> &'static str {
             Group::Keys => "keyboard",
         },
         Item::Switch(key) => match key {
-            Key::CleanStart => "clean",
+            Key::CleanImages | Key::CleanPdfs => "clean",
             Key::Recent => "history",
             Key::FastWheel => "scroll",
             Key::Thumbnails => "sidebar",
@@ -166,7 +167,7 @@ const SHORTCUTS: [[(&str, &str); 9]; 3] = [
         ("Previous photo / Next photo", "← / →"),
         ("Copy text or image", "Ctrl+C"),
         ("Move photo to Recycle Bin", "Delete, then Delete"),
-        ("Keep the photo", "Enter"),
+        ("Add PDF text / New line", "Ctrl+T / Shift+Enter"),
         ("Select all text", "Ctrl+A"),
         ("Cut / Paste in a form", "Ctrl+X / Ctrl+V"),
         ("Undo / Redo in a form", "Ctrl+Z / Ctrl+Y"),
@@ -205,8 +206,8 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
     match tab {
         0 => vec![
             vec![Item::Segment(Group::Photos, 0), Item::Segment(Group::Pdf, 0)],
-            vec![Item::Switch(Key::CleanStart), Item::Switch(Key::Recent)],
-            vec![Item::DefaultApps],
+            vec![Item::Switch(Key::CleanImages), Item::Switch(Key::CleanPdfs)],
+            vec![Item::Switch(Key::Recent), Item::DefaultApps],
         ],
         1 => vec![
             vec![Item::Segment(Group::Zoom, 0), Item::Segment(Group::Thumbnails, 0)],
@@ -255,7 +256,7 @@ struct Snap {
     opacity: u8,
     size: u8,
     last_check: u64,
-    flags: [(Key, bool); 7],
+    flags: [(Key, bool); 8],
 }
 
 pub(super) struct SettingsWindow {
@@ -284,6 +285,7 @@ impl Reader {
     /// Opens Settings (or brings it to the front): centred on this window, on glass taken
     /// before it shows.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.refresh_opening();
         self.close_menus();
         if let Some(h) = self.settings_window
             && h.update(cx, |_, w, _| w.activate_window()).is_ok()
@@ -331,7 +333,8 @@ impl Reader {
         }
         let on = self.setting_on(key);
         let label = match key {
-            Key::CleanStart => if on { "Opens in clean view" } else { "Opens with the title bar" },
+            Key::CleanImages => if on { "Images open in clean view" } else { "Images open with the title bar" },
+            Key::CleanPdfs => if on { "PDFs open in clean view" } else { "PDFs open with the title bar" },
             Key::Thumbnails => if on { "Thumbnails on" } else { "Thumbnails off" },
             Key::Recent => if on { "Recent files on" } else { "Recent files off" },
             Key::FastWheel => if on { "Faster long scrolls enabled" } else { "Faster long scrolls disabled" },
@@ -354,7 +357,8 @@ impl Reader {
                 self.settings.fast_wheel = !self.settings.fast_wheel;
             }
             Item::Switch(Key::Thumbnails) => self.set_thumbnails(!self.settings.thumbnails),
-            Item::Switch(Key::CleanStart) => self.settings.clean_start = !self.settings.clean_start,
+            Item::Switch(Key::CleanImages) => self.settings.clean_images = !self.settings.clean_images,
+            Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
             Item::Switch(Key::Ghost) => {
                 self.settings.ghost = !self.settings.ghost;
                 self.sync_pin_fade(cx);
@@ -403,7 +407,7 @@ impl Reader {
     }
 
     fn settings_snap(&self) -> Snap {
-        let keys = [Key::Recent, Key::FastWheel, Key::Thumbnails, Key::CleanStart, Key::Ghost, Key::Night, Key::Daily];
+        let keys = [Key::Recent, Key::FastWheel, Key::Thumbnails, Key::CleanImages, Key::CleanPdfs, Key::Ghost, Key::Night, Key::Daily];
         Snap { kind: theme::kind_for(self.settings.theme, self.system_light), glass: self.glass, choice: self.settings.theme,
             windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
             zoom: self.settings.default_zoom, edge: self.settings.edge_thumbnails,
@@ -415,7 +419,8 @@ impl Reader {
             Key::Recent => self.settings.recent,
             Key::FastWheel => self.settings.fast_wheel,
             Key::Thumbnails => self.settings.thumbnails,
-            Key::CleanStart => self.settings.clean_start,
+            Key::CleanImages => self.settings.clean_images,
+            Key::CleanPdfs => self.settings.clean_pdfs,
             Key::Ghost => self.settings.ghost,
             Key::Night => self.settings.night,
             Key::Daily => self.settings.updates,
@@ -898,7 +903,8 @@ impl Render for SettingsWindow {
                                 Key::Recent => ("Show recent files", "Keep a list on the start screen"),
                                 Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
                                 Key::Thumbnails => ("Show thumbnails", "Press F9 to show or hide the sidebar"),
-                                Key::CleanStart => ("Start in clean view", "Hide the title bar when opening files"),
+                                Key::CleanImages => ("Open images in clean view", "Show just the photo, without the title bar"),
+                                Key::CleanPdfs => ("Open PDFs in clean view", "Show just the pages, without the title bar"),
                                 Key::Ghost => ("Fade when pinned", "Lower opacity when the pointer leaves"),
                                 Key::Night => ("Night pages", "Darken PDFs on screen only"),
                                 Key::Daily => ("Check for updates daily", ""),

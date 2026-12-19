@@ -920,6 +920,9 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_synchronized_resize(&self, callback: Option<Rc<dyn Fn()>>) {
         let mut state = self.0.state.borrow_mut();
+        if callback.is_some() != state.synchronized_resize.is_some() {
+            unsafe { let _ = PostMessageW(Some(state.hwnd), WM_GPUI_PAPER_FRAME, WPARAM(0), LPARAM(0)); }
+        }
         state.trim_resize = callback.is_none() && state.synchronized_resize.is_some();
         state.synchronized_resize = callback;
         if state.synchronized_resize.is_none() {

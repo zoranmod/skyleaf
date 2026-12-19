@@ -94,6 +94,7 @@ mod opening_tests {
 /// the entire clean session even when a different tab is opened or the paper is resized.
 pub(super) struct Before {
     client: RECT,
+    outer: RECT,
     placement: WINDOWPLACEMENT,
     arranged: bool,
     normal_size: (f32, f32),
@@ -241,7 +242,7 @@ impl Reader {
                  (height(normal) - (height(outer) - height(from))) as f32 / self.scale)
             } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
             let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
-            self.before_clean = Some(Before { client: from, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
+            self.before_clean = Some(Before { client: from, outer, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
                 fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth, photo: self.regular_photo_view(pb, paper) });
         }
         self.split = None;
@@ -312,8 +313,12 @@ impl Reader {
         };
         native.paper(None);
         self.t.target = None;
-        let keep_placement = from == to && native.shell_owns()
-            && (before.arranged || before.placement.showCmd == SW_MAXIMIZE.0 as u32);
+        // Paper fills the top frame, so an unchanged Snap zone can have different
+        // client heights on entry and exit. Compare the shell's outer bounds.
+        let mut outer = RECT::default();
+        let keep_placement = native.shell_owns()
+            && (before.arranged || before.placement.showCmd == SW_MAXIMIZE.0 as u32)
+            && unsafe { GetWindowRect(hwnd, &mut outer) }.is_ok() && outer == before.outer;
         self.clean_anim = Some(CleanAnim { start: Instant::now(), doc: self.t.doc_id, from, to, page,
             paper_from: paper, paper_to: screen_target, first_width: pw, last_width,
             final_posted: false, restored: keep_placement || before.arranged, keep_placement });

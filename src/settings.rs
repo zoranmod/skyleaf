@@ -73,8 +73,9 @@ pub struct Settings {
     pub ui_size: u8,
     /// The mouse wheel speeds up while it keeps turning.
     pub fast_wheel: bool,
-    /// New windows open in clean view (only the pages).
-    pub clean_start: bool,
+    /// Independent opening defaults. Ctrl+Shift+F only changes the current view.
+    pub clean_images: bool,
+    pub clean_pdfs: bool,
     /// A pinned window fades while the pointer is elsewhere.
     pub ghost: bool,
     /// Look for a new version once a day.
@@ -90,7 +91,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, thumbnails: true, edge_thumbnails: true, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_start: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new() }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, thumbnails: true, edge_thumbnails: true, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new() }
     }
 }
 
@@ -133,8 +134,44 @@ impl Settings {
         if crate::photo::is_photo(path) { self.image_windows } else { self.new_windows }
     }
 
+    pub fn start_clean(&self, path: Option<&std::path::Path>) -> bool {
+        match path {
+            Some(p) if crate::photo::is_photo(p) => self.clean_images,
+            Some(_) => self.clean_pdfs,
+            None => self.clean_images && self.clean_pdfs,
+        }
+    }
+
+    /// The IPC receiver may predate a different window's Settings panel.
+    /// Refresh only on an open request or when showing the corresponding controls.
+    /// Leave failed local writes intact and update the merge baseline with each
+    /// adopted value, so toggling it back in this window can still be saved.
+    pub fn refresh_opening(&mut self) {
+        let Some(text) = file().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+        LOCAL.with(|local| {
+            let mut saved = local.borrow_mut();
+            let Some(last) = saved.as_mut() else { return };
+            if *last == text { return; }
+            let mut previous = Settings::parse(last);
+            self.sync_opening(&mut previous, &Settings::parse(&text));
+            *last = previous.text();
+        });
+    }
+
+    fn sync_opening(&mut self, last: &mut Self, disk: &Self) {
+        for (current, saved, value) in [
+            (&mut self.clean_images, &mut last.clean_images, disk.clean_images),
+            (&mut self.clean_pdfs, &mut last.clean_pdfs, disk.clean_pdfs),
+            (&mut self.image_windows, &mut last.image_windows, disk.image_windows),
+            (&mut self.new_windows, &mut last.new_windows, disk.new_windows),
+        ] {
+            if *current == *saved { *current = value; *saved = value; }
+        }
+    }
+
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
+        let (mut legacy, mut images, mut pdfs) = (false, None, None);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
@@ -159,13 +196,18 @@ impl Settings {
                 "updates" => s.updates = v != "0",
                 "sized" => s.sized = v == "1",
                 "fast_wheel" => s.fast_wheel = v != "0",
-                "clean_start" => s.clean_start = v == "1",
+                "clean_start" => legacy = v == "1",
+                "clean_images" => images = Some(v == "1"),
+                "clean_pdfs" => pdfs = Some(v == "1"),
                 "ghost" => s.ghost = v != "0",
                 "update_checked" => s.update_checked = v.parse().unwrap_or(0),
                 "update_skip" => s.update_skip = v.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(24).collect(),
                 _ => {}
             }
         }
+        // An older window may preserve the legacy key at the end of the file.
+        s.clean_images = images.unwrap_or(legacy);
+        s.clean_pdfs = pdfs.unwrap_or(legacy);
         let d = Settings::default();
         s.width = if s.width.is_finite() { s.width.clamp(360.0, 10000.0) } else { d.width };
         s.height = if s.height.is_finite() { s.height.clamp(300.0, 10000.0) } else { d.height };
@@ -174,7 +216,7 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_start={}\nghost={}\nupdates={}\nsized={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nghost={}\nupdates={}\nsized={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.width,
             self.height,
@@ -191,7 +233,8 @@ impl Settings {
             self.pin_opacity,
             self.ui_size,
             self.fast_wheel as u8,
-            self.clean_start as u8,
+            self.clean_images as u8,
+            self.clean_pdfs as u8,
             self.ghost as u8,
             self.updates as u8,
             self.sized as u8,
@@ -225,6 +268,42 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_view_is_independent_by_type_and_migrates_both_old_defaults() {
+        use std::path::Path;
+        for legacy in [false, true] {
+            let old = format!("clean_start={}\n", legacy as u8);
+            let s = Settings::parse(&old);
+            assert_eq!((s.clean_images, s.clean_pdfs), (legacy, legacy));
+            for images in [false, true] {
+                for pdfs in [false, true] {
+                    let prefs = Settings { clean_images: images, clean_pdfs: pdfs, ..s.clone() };
+                    let s = Settings::parse(&(prefs.text() + &old));
+                    assert_eq!(s.start_clean(None), images && pdfs);
+                    assert_eq!(s.start_clean(Some(Path::new("Landscape.JPEG"))), images);
+                    assert_eq!(s.start_clean(Some(Path::new("Page.PDF"))), pdfs);
+                }
+            }
+            let a = Settings { clean_images: !legacy, ..s.clone() };
+            let b = Settings { clean_pdfs: !legacy, ..s.clone() };
+            let merged = Settings::parse(&merge_settings(&s.text(), &a.text(), &b.text()));
+            assert_eq!((merged.clean_images, merged.clean_pdfs), (!legacy, !legacy));
+        }
+    }
+
+    #[test]
+    fn a_previous_window_sees_opening_preferences_and_can_change_them_back() {
+        let mut last = Settings::default();
+        let mut local = Settings { clean_pdfs: true, ..last.clone() }; // unsaved local switch
+        let disk = Settings { clean_images: true, image_windows: false, new_windows: false, night: true, ..last.clone() };
+        local.sync_opening(&mut last, &disk);
+        assert!(local.clean_images && local.clean_pdfs);
+        assert!(!local.image_windows && !local.new_windows && !local.night);
+        local.clean_images = false;
+        let saved = Settings::parse(&merge_settings(&last.text(), &local.text(), &disk.text()));
+        assert!(saved.night && !saved.clean_images && saved.clean_pdfs);
+    }
 
     #[test]
     fn image_and_pdf_window_preferences_are_independent() {
@@ -281,7 +360,7 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, thumbnails: false, edge_thumbnails: false, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_start: true, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, thumbnails: false, edge_thumbnails: false, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");

@@ -120,7 +120,7 @@ impl Reader {
     fn got_latest(&mut self, answer: Result<Release, String>, auto: bool, seq: u64, can_install: bool, cx: &mut Context<Self>) {
         if seq != self.update_seq || (auto && (!self.settings.updates || self.ask_save.is_some()
             || self.print.is_some() || self.printing || self.asking || self.t.password.is_some()
-            || self.recycle_prompt.is_some())) {
+            || self.recycle_prompt.is_some() || self.note.is_some())) {
             return; // (the card was closed, or another check started)
         }
         if answer.is_ok() || !auto {

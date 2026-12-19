@@ -38,6 +38,9 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   add opt-in synchronized sizing for the clean paper window. A native size change lays out and
   presents the new scene together. If the app is already updating, the next paint uses the latest
   client size and DPI. Ordinary windows keep their normal frame clock.
+- The paper window hides the native border. Its non-maximized client starts at the
+  top edge, including at fractional display scales. A posted frame recalculation on
+  enter and exit also covers unchanged outer bounds, without moving or activating it.
 - During synchronized sizing, DirectComposition keeps displaying the last populated swap chain
   until a larger or smaller allocation has its first populated frame. The scene occupies the
   top-left of a reusable, untransformed visual at exactly one device pixel per pixel. Windows

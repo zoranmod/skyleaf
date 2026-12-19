@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HEADERS = "\n".join(p.read_text(encoding="utf8") for p in (ROOT / "vendor/pdfium/include").glob("*.h"))
 HEADERS = re.sub(r"//[^\n]*", "", HEADERS)
 RUST = {
+    "const FS_RECTF*": "*const RectF", "FPDF_WCHAR*": "*mut u16", "FPDF_ANNOT_APPEARANCEMODE": "i32",
     "void": "()", "FPDF_BOOL": "i32", "int": "i32", "FPDF_ANNOTATION_SUBTYPE": "i32",
     "unsigned long": "u32", "unsigned int": "u32", "FPDF_DWORD": "u32", "size_t": "usize",
     "unsigned char": "u8", "double": "f64", "float": "f32", "FS_FLOAT": "f32",

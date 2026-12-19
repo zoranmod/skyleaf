@@ -14,9 +14,9 @@ pub(super) enum MenuStep {
 /// What a menu item does (the same for a click and for Enter on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuCmd {
-    Save, SaveAs, Print, RotateRight, RotateLeft, Night, Recent, FastWheel, Clean, CleanStart, Pin, Ghost,
+    Save, SaveAs, Print, RotateRight, RotateLeft, Night, Recent, FastWheel, Clean, CleanImages, CleanPdfs, Pin, Ghost,
     Thumbnails, Update, UpdateDaily, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
-    SelectAll, Find, GoTo, Tab(usize),
+    SelectAll, Find, GoTo, TextTool, Tab(usize),
 }
 
 /// The same entries drive drawing, keyboard navigation and activation.
@@ -41,6 +41,7 @@ impl MenuCmd {
     fn glyph(self) -> &'static str {
         use MenuCmd::*;
         match self {
+            TextTool => "add-text",
             Save | SaveAs => "save",
             Print => "print",
             RotateRight => "rotate-right",
@@ -49,7 +50,7 @@ impl MenuCmd {
             Recent => "history",
             FastWheel => "scroll",
             Clean => "clean",
-            CleanStart => "launch",
+            CleanImages | CleanPdfs => "launch",
             Pin => "pin",
             Ghost => "fade",
             Thumbnails => "sidebar",
@@ -182,10 +183,12 @@ impl Reader {
         }
         if self.more {
             let has_doc = self.t.doc.is_some() || self.photo_ready();
-            let forms = self.t.doc.as_ref().is_some_and(|d| d.forms == 1);
+            let writable = self.t.doc.as_ref().is_some_and(|d| d.forms == 1 || d.can_annotate);
             let mut l = vec![];
-            // saving first (what a filled-in form needs most), when the document has a form
-            if forms {
+            if self.t.doc.is_some() {
+                l.push(item(TextTool, "Add text", "Ctrl+T", None, self.note_ready()));
+            }
+            if writable {
                 let ready = !self.t.saving && !self.asking;
                 l.extend([
                     item(Save, "Save", "Ctrl+S", None, ready && (self.t.dirty || self.t.inflight > 0)),
@@ -217,7 +220,14 @@ impl Reader {
             l.extend([
                 item(Recent, "Show recent files", "", Some(self.settings.recent), true),
                 item(Clean, "Clean view", "Ctrl+Shift+F", Some(self.clean), true),
-                item(CleanStart, "Start in clean view", "", Some(self.settings.clean_start), true),
+            ]);
+            if self.t.doc.is_none() {
+                l.push(item(CleanImages, "Open images in clean view", "", Some(self.settings.clean_images), true));
+            }
+            if self.t.photo.is_none() {
+                l.push(item(CleanPdfs, "Open PDFs in clean view", "", Some(self.settings.clean_pdfs), true));
+            }
+            l.extend([
                 item(Pin, "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true),
                 item(Ghost, "Fade when pinned", "", Some(self.settings.ghost), true),
                 item(Thumbnails, if self.t.photo.is_some() { "Show image thumbnails" } else { "Show page thumbnails" }, "", Some(self.settings.thumbnails), true),
@@ -250,7 +260,10 @@ impl Reader {
             return lines;
         }
         let can_copy = self.t.selection.is_some_and(|s| !s.is_empty()) && self.t.doc.as_ref().is_some_and(|d| d.can_copy);
+        let editing = self.menu.and_then(|pos| self.note_under(pos)).is_some();
         vec![
+            item(TextTool, if editing { "Edit text…" } else { "Add text" }, "Ctrl+T", None, self.note_ready()),
+            MenuLine::Sep,
             item(CopyText, "Copy", "Ctrl+C", None, can_copy),
             item(SelectAll, "Select all", "Ctrl+A", None, true),
             MenuLine::Sep,
@@ -266,9 +279,11 @@ impl Reader {
     /// command gives it to something else.
     pub(super) fn run_menu(&mut self, cmd: MenuCmd, window: &mut Window, cx: &mut Context<Self>) {
         use MenuCmd::*;
+        let at = self.menu;
         self.close_menus();
         window.focus(&self.focus);
         match cmd {
+            TextTool => self.begin_note(at, window, cx),
             Save => self.save(false, window, cx),
             SaveAs => self.save(true, window, cx),
             Print => self.ask_print(window, cx),
@@ -278,7 +293,8 @@ impl Reader {
             Recent => self.toggle_setting(settings_ui::Key::Recent, cx),
             FastWheel => self.toggle_setting(settings_ui::Key::FastWheel, cx),
             Clean => self.toggle_clean(cx),
-            CleanStart => self.toggle_setting(settings_ui::Key::CleanStart, cx),
+            CleanImages => self.toggle_setting(settings_ui::Key::CleanImages, cx),
+            CleanPdfs => self.toggle_setting(settings_ui::Key::CleanPdfs, cx),
             Pin => self.toggle_pin(cx),
             Ghost => self.toggle_setting(settings_ui::Key::Ghost, cx),
             Thumbnails => self.toggle_setting(settings_ui::Key::Thumbnails, cx),
@@ -302,6 +318,7 @@ impl Reader {
 
     /// Opens a menu so the keyboard is in it (`keyboard`: on its first item, as F10 does).
     pub(super) fn focus_menu(&mut self, keyboard: bool, window: &mut Window) {
+        if self.more { self.settings.refresh_opening(); }
         self.menu_scroll = gpui::ScrollHandle::new();
         window.focus(&self.menu_focus);
         self.menu_key = None;

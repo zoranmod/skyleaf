@@ -27,6 +27,17 @@ pub struct Layer {
     pub links: Vec<Link>,
     /// The form's fields on the page (a PDF with a form).
     pub fields: Vec<Field>,
+    /// Only printable, editable FreeText written by Skyleaf, in stacking order.
+    pub notes: Vec<Note>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub index: i32,
+    pub rect: [f32; 4],
+    pub text: String,
+    pub size: u8,
+    pub turn: u8,
 }
 
 /// A form field on a page: where (fractions of the page as stored), what kind (forms::FIELD_*),
@@ -39,6 +50,10 @@ pub struct Field {
 }
 
 impl Layer {
+    pub fn note_at(&self, x: f32, y: f32) -> Option<&Note> {
+        self.notes.iter().rev().find(|n| x >= n.rect[0] && x <= n.rect[2] && y >= n.rect[1] && y <= n.rect[3])
+    }
+
     /// The field under a point of the page (fractions of the page as stored).
     pub fn field_at(&self, x: f32, y: f32) -> Option<Field> {
         self.fields.iter().rev().find(|f| x >= f.rect[0] && x <= f.rect[2] && y >= f.rect[1] && y <= f.rect[3]).copied()
@@ -292,7 +307,7 @@ mod tests {
             boxes.push([x, y, x + 0.05, y + 0.1]);
             x += 0.05;
         }
-        Layer { chars: text.chars().collect(), boxes, links: vec![], fields: vec![] }
+        Layer { chars: text.chars().collect(), boxes, ..Layer::default() }
     }
 
     #[test]

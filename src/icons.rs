@@ -11,6 +11,7 @@ const fn icon(name: &'static str, body: &'static str) -> (&'static str, &'static
 
 const ICONS: &[(&str, &str)] = &[
     icon("open", r#"<path d="M2.5 6.2a2 2 0 0 1 2-2h3.3l1.8 1.8h5.9a2 2 0 0 1 2 2v6.8a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z"/>"#),
+    icon("add-text", r#"<path d="M3 6V3.5h11V6M8.5 3.5v12M5.5 15.5h6M15.5 10v6m-3-3h6"/>"#),
     icon("print", r#"<path d="M6 7V3.5h8V7"/><path d="M6 14H4.5A1.5 1.5 0 0 1 3 12.5v-4A1.5 1.5 0 0 1 4.5 7h11A1.5 1.5 0 0 1 17 8.5v4a1.5 1.5 0 0 1-1.5 1.5H14"/><path d="M6.5 11.5h7v5h-7z"/>"#),
     icon("fit-width", r#"<rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M6 10h8M8 8l-2 2 2 2M12 8l2 2-2 2"/>"#),
     icon("fit-page", r#"<path d="M3 6.5V4.5a1.5 1.5 0 0 1 1.5-1.5h2M13.5 3h2A1.5 1.5 0 0 1 17 4.5v2M17 13.5v2a1.5 1.5 0 0 1-1.5 1.5h-2M6.5 17h-2A1.5 1.5 0 0 1 3 15.5v-2"/><rect x="7" y="6" width="6" height="8" rx="1"/>"#),

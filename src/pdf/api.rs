@@ -8,7 +8,7 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{HSTRING, s};
 
-type FAnnot = *mut c_void;
+pub(super) type FAnnot = *mut c_void;
 
 // If even one symbol is missing, drop the module without initialising PDFium.
 struct Module(HMODULE);
@@ -126,6 +126,17 @@ pdfium_api! {
     form_select_all: unsafe extern "system" fn(FForm, FPage) -> i32 = "FORM_SelectAllText";
     form_undo: unsafe extern "system" fn(FForm, FPage) -> i32 = "FORM_Undo";
     form_redo: unsafe extern "system" fn(FForm, FPage) -> i32 = "FORM_Redo";
+    // Printable FreeText annotations, kept separate from the page contents.
+    signature_count: unsafe extern "system" fn(FDoc) -> i32 = "FPDF_GetSignatureCount";
+    annot_create: unsafe extern "system" fn(FPage, i32) -> FAnnot = "FPDFPage_CreateAnnot";
+    annot_remove: unsafe extern "system" fn(FPage, i32) -> i32 = "FPDFPage_RemoveAnnot";
+    annot_index: unsafe extern "system" fn(FPage, FAnnot) -> i32 = "FPDFPage_GetAnnotIndex";
+    annot_get_string: unsafe extern "system" fn(FAnnot, *const c_char, *mut u16, u32) -> u32 = "FPDFAnnot_GetStringValue";
+    annot_string: unsafe extern "system" fn(FAnnot, *const c_char, *const u16) -> i32 = "FPDFAnnot_SetStringValue";
+    annot_set_rect: unsafe extern "system" fn(FAnnot, *const RectF) -> i32 = "FPDFAnnot_SetRect";
+    annot_flags: unsafe extern "system" fn(FAnnot) -> i32 = "FPDFAnnot_GetFlags";
+    annot_set_flags: unsafe extern "system" fn(FAnnot, i32) -> i32 = "FPDFAnnot_SetFlags";
+    annot_ap: unsafe extern "system" fn(FAnnot, i32, *const u16) -> i32 = "FPDFAnnot_SetAP";
     annot_field_type: unsafe extern "system" fn(FForm, FAnnot) -> i32 = "FPDFAnnot_GetFormFieldType";
     annot_field_flags: unsafe extern "system" fn(FForm, FAnnot) -> i32 = "FPDFAnnot_GetFormFieldFlags";
     annot_count: unsafe extern "system" fn(FPage) -> i32 = "FPDFPage_GetAnnotCount";

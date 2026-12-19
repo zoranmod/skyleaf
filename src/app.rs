@@ -29,7 +29,7 @@ use crate::{backdrop, dialog, icons, print, trace};
 actions!(
     skyleaf,
     [
-        Open, Print, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
+        Open, Print, AddText, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, PrintGo, PrintPrev, PrintNext, PrintFirst,
@@ -42,6 +42,7 @@ mod card;
 mod find;
 use find::Finder;
 mod forms_ui;
+mod text_tool;
 mod menus;
 mod welcome;
 mod clean;
@@ -69,6 +70,14 @@ pub fn bind_keys(cx: &mut App) {
     let (f, sc) = (Some("Form"), Some("SaveCard"));
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
+        KeyBinding::new("ctrl-t", AddText, r),
+        KeyBinding::new("enter", DialogRun, Some("PdfText")),
+        KeyBinding::new("tab", TabNext, Some("PdfText")),
+        KeyBinding::new("shift-tab", TabPrev, Some("PdfText")),
+        KeyBinding::new("ctrl-s", Save, Some("PdfText")),
+        KeyBinding::new("f12", SaveAs, Some("PdfText")),
+        KeyBinding::new("ctrl-w", CloseTab, Some("PdfText")),
+        KeyBinding::new("ctrl-f4", CloseTab, Some("PdfText")),
         KeyBinding::new("ctrl-p", Print, r),
         KeyBinding::new("ctrl-,", OpenSettings, r),
         // the menus: F10 opens More with the keyboard in it (as Windows' menu bars), then arrows
@@ -748,6 +757,7 @@ pub struct Reader {
     failed: HashMap<TileKey, u8>,
     /// The "Save your changes?" card; the window closes once it's answered for every tab.
     ask_save: Option<AskSave>,
+    note: Option<text_tool::Editor>,
     close_window_pending: bool,
     close_later: Option<forms_ui::CloseLater>,
     /// The update card (checking, a new version, downloading), its answers' number, and whether
@@ -826,7 +836,7 @@ impl Reader {
     fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, opening: Opening) -> Self {
         let Opening { path, settings, print_paths, positions, first_pdf, sized } = opening;
         let print_only = print_paths.is_some();
-        let clean_start = settings.clean_start && !print_only;
+        let clean_start = !print_only && settings.start_clean(path.as_deref());
         let focus = cx.focus_handle();
         window.focus(&focus);
 
@@ -999,6 +1009,7 @@ impl Reader {
             stale: HashSet::new(),
             failed: HashMap::new(),
             ask_save: None,
+            note: None,
             close_window_pending: false,
             close_later: None,
             update: None,
@@ -1217,6 +1228,7 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.settings.refresh_opening();
         let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
         if occupied && self.settings.separate_window(&path) {
             let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
@@ -1228,7 +1240,7 @@ impl Reader {
     }
 
     fn modal_open(&self) -> bool {
-        self.print.is_some() || self.ask_save.is_some() || self.recycle_prompt.is_some() || self.update.is_some()
+        self.print.is_some() || self.ask_save.is_some() || self.recycle_prompt.is_some() || self.update.is_some() || self.note.is_some()
     }
 
     fn open_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1265,6 +1277,11 @@ impl Reader {
             self.new_tab(cx);
         }
         self.t.password = None;
+        // Also handle Open, recent files, drops and Explorer forwarding into a running
+        // reader. A deliberate side-by-side comparison keeps its shared normal frame.
+        if self.split.is_none() && self.clean != self.settings.start_clean(Some(&path)) {
+            self.toggle_clean(cx);
+        }
         self.open_with(path, None, cx);
     }
 
@@ -1285,7 +1302,7 @@ impl Reader {
 
     /// Shows tab `i`.
     fn switch_to(&mut self, i: usize, cx: &mut Context<Self>) {
-        if i == self.cur || i >= self.tabs.len() || self.ask_save.is_some() {
+        if i == self.cur || i >= self.tabs.len() || self.ask_save.is_some() || self.note.is_some() {
             return;
         }
         self.remember_position();
@@ -1571,12 +1588,13 @@ impl Reader {
         let form_completion = match &msg {
             Msg::FormDone { doc } => Some((*doc, true)),
             Msg::Saved { doc, result, .. } => Some((*doc, result.is_ok())),
+            Msg::NoteDone { doc, result, .. } => Some((*doc, result.is_ok())),
             _ => None,
         };
         let route = match &msg {
             Msg::Opened { doc, .. } | Msg::OpenFailed { doc, .. } => Some(self.tab_of(*doc, true)),
             Msg::Layer { doc, .. } | Msg::Thumb { doc, .. } | Msg::ThumbFailed { doc, .. } | Msg::Outline { doc, .. } => Some(self.tab_of(*doc, false)),
-            Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } | Msg::FormDone { doc } => Some(self.tab_of(*doc, false)),
+            Msg::NoteDone { doc, .. } | Msg::FormChanged { doc } | Msg::FormFocus { doc, .. } | Msg::Saved { doc, .. } | Msg::FormDone { doc } => Some(self.tab_of(*doc, false)),
             Msg::Found { id, .. } | Msg::Searched { id, .. } | Msg::HitRects { id, .. } => Some(
                 if self.t.find.id == *id { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].find.id == *id) },
             ),
@@ -1737,6 +1755,7 @@ impl Reader {
                     self.show_error(crate::clipboard::ERROR.into(), cx);
                 }
             }
+            Msg::NoteDone { page, result, .. } => self.got_note(page, result, cx),
             Msg::FormDone { .. } => self.t.inflight = self.t.inflight.saturating_sub(1),
             Msg::TileFailed { key } if self.has_doc(key.doc) => {
                 let count = self.failed.entry(key).or_default();
@@ -1933,7 +1952,9 @@ impl Reader {
 
     /// Enter in a text field: go to the page typed, open with the password, or find the next hit.
     fn on_submit(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.print.is_some() {
+        if self.note.is_some() {
+            self.note_enter(back, window, cx);
+        } else if self.print.is_some() {
             self.print_range_done(window, cx);
         } else if self.t.page_edit {
             self.end_page_edit(true, window, cx);
@@ -1946,7 +1967,9 @@ impl Reader {
 
     /// Esc: closes the innermost thing open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recycle_prompt.take().is_some() {
+        if self.note.is_some() {
+            self.cancel_note(cx);
+        } else if self.recycle_prompt.take().is_some() {
             self.focus_doc = true;
             cx.notify();
         } else if self.ask_save.is_some() {
@@ -2927,6 +2950,13 @@ impl Reader {
             _ => 1,
         };
         self.clicks = Some((now, pos, count));
+        if count <= 2 && !ev.modifiers.shift && self.note_under(pos).is_some() {
+            // The first click of a double-click must not follow a link under the text.
+            window.prevent_default();
+            self.press = None;
+            if count == 2 { self.begin_note(Some(pos), window, cx); }
+            return;
+        }
         let hit = self.page_point(pos.0, pos.1, false);
         if hit.is_none() && count == 1 && !ev.modifiers.shift && !window.is_maximized() {
             // the grey round the pages: holding it moves the window (as a photo's)
@@ -4558,6 +4588,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Top, _, cx| this.doc_bound(false, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if paths.paths().len() > 1 { this.settings.refresh_opening(); }
                 for p in paths.paths() {
                     if paths.paths().len() == 1 { this.open(p.clone(), cx); }
                     else { this.open_tab(p.clone(), cx); }
@@ -4592,6 +4623,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &LineDown, _, cx| { let s = this.scale; this.scroll_by(0.0, (LINE * 1.5 * s) as f64, true, cx) }))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
+            .on_action(cx.listener(|this, _: &AddText, w, cx| this.begin_note(None, w, cx)))
             .on_action(cx.listener(|this, _: &Save, w, cx| this.save(false, w, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save(true, w, cx)))
             .on_action(cx.listener(|this, _: &FormCopy, _, cx| this.form_command(crate::pdf::FormEvent::Copy, cx)))
@@ -4647,6 +4679,7 @@ impl Render for Reader {
             .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !self.clean && !modal),
                 |d| d.child(self.popup_menu(&t, cx)))
             .children(self.print_overlay(&t, window, cx))
+            .children(self.note_overlay(&t, window, cx))
             .children(self.update_overlay(&t, cx))
             .children(self.ask_save_overlay(&t, cx))
             .children(self.recycle_overlay(&t, cx))
@@ -5009,6 +5042,7 @@ pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::
                 batch.push(m);
             }
             let alive = window.update(cx, |r, window, cx| {
+                r.settings.refresh_opening();
                 for p in batch.into_iter().flatten() {
                     r.open_tab(p, cx);
                 }
@@ -5059,11 +5093,12 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     let mut first_pdf = None;
     let mut sized = false;
     let mut short = false;
+    let start_clean = !print_only && settings.start_clean(path.as_deref());
     if !print_only && let Some((_, _, ww, wh)) = work {
         let h = wh.round().max(320.0);
         settings.width = (h * 0.82).round().clamp(420.0, (ww * 0.9).max(420.0));
         settings.height = h;
-        if !settings.clean_start && let Some(path) = path.as_ref() {
+        if !start_clean && let Some(path) = path.as_ref() {
             let mut turn = positions.rot(path);
             let content = if let Some(photos) = &first_photo {
                 photos.first_size().map(|(size, stamp)| {
@@ -5093,7 +5128,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     };
     // (it opens as a window, never maximized: a maximized window showed pages full-screen and
     // enlarged; the user maximizes it when they want to)
-    let wait_for_content = settings.clean_start && path.is_some();
+    let wait_for_content = start_clean && path.is_some();
     let opening = Opening { path, settings, print_paths, positions, first_pdf, sized };
     let handle = cx
         .open_window(

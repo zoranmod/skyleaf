@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use gpui::RenderImage;
 
 mod api;
+mod lettering;
+pub mod notes;
 pub use api::Api;
 
 use crate::forms::{FormInfo, MemWriter, SaveError, SaveTarget, Writer};
@@ -152,6 +154,7 @@ pub struct Document<'api> {
     scratch: crate::search::PageText,
     pub can_print: bool,
     can_fill: bool,
+    can_annotate: bool,
     pub can_copy: bool,
     /// The form engine (null without an AcroForm), and its callbacks' table (alive as long).
     form: FForm,
@@ -233,7 +236,13 @@ impl<'api> Document<'api> {
         doc.path = path.to_path_buf();
         doc.stamp = stamp;
         doc.password = pw;
-        match unsafe { (api.form_type)(raw) } {
+        // Signature fields live in an AcroForm. Skip the extra traversal for
+        // ordinary PDFs and keep the worker-side check at mutation time.
+        let form_type = unsafe { (api.form_type)(raw) };
+        if form_type != 0 {
+            doc.can_annotate &= unsafe { (api.signature_count)(raw) } == 0;
+        }
+        match form_type {
             1 | 3 => {
                 let mut info = FormInfo::new();
                 let form = unsafe { (api.form_init)(raw, &mut *info) };
@@ -264,6 +273,7 @@ impl<'api> Document<'api> {
             texts: HashMap::new(),
             text_bytes: 0,
             scratch: Default::default(),
+            can_annotate: permissions & (1 << 5) != 0,
             can_print: permissions & (1 << 2) != 0,
             can_copy: permissions & (1 << 4) != 0,
             can_fill: permissions & ((1 << 5) | (1 << 8)) != 0,
@@ -556,6 +566,7 @@ impl<'api> Document<'api> {
         let (sx, sy) = (((w * 16.0) as i32).max(1), ((h * 16.0) as i32).max(1));
         let raw = self.raw;
         let form = self.form;
+        let notes_allowed = self.can_annotate && self.forms != 2;
         let sizes = self.pages.clone();
         self.with_page(index, |p| unsafe {
             let to = |x: f64, y: f64| {
@@ -608,20 +619,26 @@ impl<'api> Document<'api> {
                     layer.links.push(Link { rects: vec![rr], target });
                 }
             }
-            // the form's fields: where they are, what kind, whether they can be changed
-            if !form.is_null() {
+            // One pass for widgets and editable FreeText. No page content or annotation
+            // strings are fetched for unrelated subtypes.
+            if !form.is_null() || notes_allowed {
                 for i in 0..(api.annot_count)(p).clamp(0, 10_000) {
                     let a = (api.annot_get)(p, i);
-                    if a.is_null() {
-                        continue;
-                    }
+                    if a.is_null() { continue; }
                     let mut r = RectF::default();
-                    if (api.annot_subtype)(a) == 20 && (api.annot_rect)(a, &mut r) != 0 {
-                        let kind = (api.annot_field_type)(form, a).clamp(0, 255) as u8;
-                        let read_only = (api.annot_field_flags)(form, a) & 1 != 0;
-                        if kind > 0 && kind < 8 {
-                            let rr = rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
-                            layer.fields.push(crate::select::Field { rect: rr, kind, read_only });
+                    let kind = (api.annot_subtype)(a);
+                    let widget = kind == 20 && !form.is_null();
+                    let note = kind == 3 && notes_allowed && layer.notes.len() < notes::MAX_NOTES;
+                    if (widget || note) && (api.annot_rect)(a, &mut r) != 0 {
+                        let rr = rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64);
+                        if widget {
+                            let kind = (api.annot_field_type)(form, a).clamp(0, 255) as u8;
+                            let read_only = (api.annot_field_flags)(form, a) & 1 != 0;
+                            if kind > 0 && kind < 8 {
+                                layer.fields.push(crate::select::Field { rect: rr, kind, read_only });
+                            }
+                        } else if let Some(n) = notes::read(api, a, i, rr) {
+                            layer.notes.push(n);
                         }
                     }
                     (api.annot_close)(a);
@@ -1185,6 +1202,7 @@ pub struct DocInfo {
     /// file allows filling it.
     pub forms: u8,
     pub can_fill: bool,
+    pub can_annotate: bool,
     /// The widest page and all pages' heights added up (points); turned a quarter, the tallest
     /// page and all widths.
     pub widest: f32,
@@ -1233,6 +1251,8 @@ pub enum Msg {
     PreviewFailed { req: PreviewReq },
     /// One form edit has been handled (the window counts what it sent).
     FormDone { doc: u64 },
+    /// A rejected annotation leaves its draft and the saved state intact.
+    NoteDone { doc: u64, page: u32, result: Result<(), &'static str> },
     /// A save finished.
     Saved { doc: u64, path: PathBuf, result: Result<(), SaveError> },
 }
@@ -1255,6 +1275,7 @@ pub enum MouseKind {
 
 enum FormOp {
     Event(FormEvent),
+    Note(notes::Change),
     Save(SaveTarget),
 }
 
@@ -1544,6 +1565,10 @@ impl Worker {
     }
 
     /// Writes document `doc` (as filled in) to `path`.
+    pub fn note(&self, doc: u64, change: notes::Change) {
+        self.with(|s| s.forms.push_back((doc, FormOp::Note(change))));
+    }
+
     pub fn save(&self, doc: u64, target: SaveTarget) {
         self.with(|s| s.forms.push_back((doc, FormOp::Save(target))));
     }
@@ -1598,6 +1623,7 @@ enum Task {
     Copy(CopyJob),
     Preview(PreviewReq),
     Form(u64, FormEvent),
+    Note(u64, notes::Change),
     Save(u64, SaveTarget),
     Timers,
     Tile(TileReq),
@@ -1649,6 +1675,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some((d, op)) = s.forms.pop_front() {
                     break match op {
                         FormOp::Event(ev) => Task::Form(d, ev),
+                        FormOp::Note(change) => Task::Note(d, change),
                         FormOp::Save(p) => Task::Save(d, p),
                     };
                 }
@@ -1737,6 +1764,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                             forms: d.forms,
                             // (bit 6: annotations and forms; bit 9: filling in alone)
                             can_fill: d.can_fill,
+                            can_annotate: d.can_annotate && d.forms != 2,
                         };
                         docs.insert(id, d);
                         let _ = tx.send(Msg::Opened { doc: id, info });
@@ -1791,6 +1819,15 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     d.form_timers(&mut out);
                     send_form(&tx, d_id, out, &mut recent);
                 }
+            }
+            Task::Note(doc, change) => {
+                let page = change.page;
+                let result = docs.get_mut(&doc).ok_or("This document has closed.").and_then(|d| d.change_note(&change));
+                if result.is_ok() {
+                    let out = FormOut { dirty: vec![(page, [0., 0., 1., 1.])], changed: true, ..Default::default() };
+                    send_form(&tx, doc, out, &mut recent);
+                }
+                let _ = tx.send(Msg::NoteDone { doc, page, result });
             }
             Task::Save(d_id, target) => {
                 let Some(d) = docs.get_mut(&d_id) else { continue };
@@ -1936,11 +1973,15 @@ pub(crate) mod tests {
 
     /// A one-page PDF (200 × 100 pt) with a black square at (20, 20)–(70, 70) in PDF coordinates.
     pub(crate) fn tiny_pdf() -> Vec<u8> {
+        tiny_pdf_with_boxes("/MediaBox [0 0 200 100]")
+    }
+
+    pub(crate) fn tiny_pdf_with_boxes(boxes: &str) -> Vec<u8> {
         let content = "0 0 0 rg 20 20 50 50 re f";
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R {boxes} /Contents 4 0 R >>"),
             format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
         ];
         let mut out = b"%PDF-1.4\n".to_vec();

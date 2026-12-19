@@ -222,9 +222,17 @@ impl Reader {
             self.save_photo(as_new, cx);
             return;
         }
+        if self.note.is_some() {
+            self.apply_note(super::text_tool::Done::Save(as_new), cx);
+        } else {
+            self.save_pdf(as_new, cx);
+        }
+    }
+
+    pub(super) fn save_pdf(&mut self, as_new: bool, cx: &mut Context<Self>) {
         let Some(doc) = &self.t.doc else { return };
         // (edits still on their way count: the save is queued behind them)
-        if doc.forms != 1 || self.t.saving || (!as_new && !self.t.dirty && self.t.inflight == 0) {
+        if (doc.forms != 1 && !doc.can_annotate) || self.t.saving || (!as_new && !self.t.dirty && self.t.inflight == 0) {
             return;
         }
         let path = doc.path.clone();
@@ -242,7 +250,7 @@ impl Reader {
         cx.notify();
     }
 
-    /// Windows' save dialog (same folder, "name (filled).pdf"), then the save.
+    /// Windows' save dialog suggests a sibling copy, then queues the save.
     fn ask_save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.asking {
             return;
@@ -250,7 +258,8 @@ impl Reader {
         let owner = self.hwnd;
         let folder = path.parent().map(PathBuf::from).unwrap_or_default();
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Document".into());
-        let name = format!("{stem} (filled).pdf");
+        let suffix = if self.t.doc.as_ref().is_some_and(|d| d.forms == 1) { "filled" } else { "edited" };
+        let name = format!("{stem} ({suffix}).pdf");
         let doc_id = self.t.doc_id;
         self.t.saving = true;
         self.asking = true;
@@ -337,6 +346,7 @@ impl Reader {
             self.show_toast("Still printing. This tab can close once the printer has every page.".into(), cx);
             return;
         }
+        if self.note.is_some() && (i != self.cur || !self.finish_note_for_close(cx)) { return; }
         if self.tab_has_pending_writes(i) {
             self.switch_to(i, cx);
             self.close_later = Some(CloseLater::Tab(self.t.doc_id));
@@ -369,6 +379,7 @@ impl Reader {
             self.show_toast("Installing the update. Skyleaf closes by itself in a moment.".into(), cx);
             return false;
         }
+        if !self.finish_note_for_close(cx) { return false; }
         if self.update_closable() { self.close_update(cx); }
         // Dismiss the previous card before a Save prompt takes the keyboard.
         self.close_print(cx);
@@ -519,7 +530,7 @@ impl Reader {
                     .text_size(px(13.0))
                     .line_height(px(20.0))
                     .text_color(t.text2)
-                    .child(format!("You filled in {name}. Without saving, what you entered is lost.")),
+                    .child(format!("Your changes to {name} will be lost if you don't save them.")),
             )
             .children(a.error.clone().map(|e| super::error_line(t, e, 12.0)))
             .child(

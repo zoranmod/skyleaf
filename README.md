@@ -23,7 +23,7 @@ The Windows binaries are unsigned. Download them from this project's GitHub Rele
 
 **Updating Skyleaf** — Choose **More → Check for updates → Install and restart**.
 Skyleaf downloads the ZIP, checks it against the SHA-256 file from the same GitHub release
-and reopens your files after installation. It prompts you to save edited PDF forms first.
+and reopens your files after installation. It prompts you to save PDF edits first.
 Automatic checks run daily. Change **Check for updates daily** in the More menu.
 Installation from the app requires Windows 10 version 1803 or later and a writable folder.
 If the app cannot write to its folder, it offers the download page.
@@ -71,9 +71,10 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
 - **Clean view** — Press Ctrl+Shift+F or choose **Clean view** from ⋯. The window closes around
   the page. Drag an edge or corner to scale the paper as you resize. A tall page scrolls
   inside the monitor's working height, and you can keep scrolling into the next page.
-  Press Esc or Ctrl+Shift+F to return to the previous window. Choose **Start in clean view**
-  from ⋯ to open documents this way. A new file in a free clean window uses the largest
-  complete page or photo that fits above the taskbar. Small photos stay at their native size.
+  Press Esc or Ctrl+Shift+F to return to the previous window. In **Settings > General**, set
+  **Open images in clean view** and **Open PDFs in clean view** independently. The ⋯ menu
+  also has the switch for the current file type. A new file in a free clean window uses the
+  largest complete page or photo that fits above the taskbar. Small photos stay at their native size.
 - **Clean view controls** — Drag the photo to move a non-maximized window, even when zoomed.
   Shift+drag pans the photo. Alt+drag moves a PDF window. Press **F10** for the menu.
   The empty screen always shows the window controls. With a file open, move to the top-right
@@ -102,6 +103,14 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   links open in your browser or mail app (other kinds, such as files or programs, never open).
   The pointer shows a hand over a link and its address appears bottom left.
 - **Passwords:** a protected PDF asks for its password in a small card.
+- **Add text** — Right-click a spot on a PDF and choose **Add text**, or press Ctrl+T
+  and click a page. You can also press Enter to start near the centre. Type a name, date or
+  short note, even on a scan. Shift+Enter adds a line. Click elsewhere on the page or
+  use Alt+arrow keys to move the text. Press Enter to apply or Esc to cancel.
+  Double-click your text to change or delete it, even after reopening the PDF.
+  Ctrl+S saves the file and F12 saves a copy. The text is a printable FreeText annotation.
+  It leaves the underlying content intact and cannot be used to redact information.
+  Skyleaf skips this tool for digitally signed PDFs and files that disallow annotations.
 - **Forms:** a PDF with a form (AcroForm) shows its fields tinted blue; click a field and type
   (any keyboard layout), Tab moves to the next one, check boxes and lists work as usual. Ctrl+S
   saves into the same file, F12 saves a copy under another name; a tab with unsaved changes shows a
