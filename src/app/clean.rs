@@ -51,7 +51,7 @@ fn native_drag(main: HWND) -> bool {
 }
 
 #[path = "paper_window.rs"]
-mod paper_window;
+pub(super) mod paper_window;
 pub(super) use paper_window::PaperWindow;
 #[path = "zoom_cover.rs"]
 mod zoom_cover;
@@ -216,7 +216,7 @@ impl Reader {
         let to = if animate || docked {
             sheet.at(paper.0, paper.1, pb.w, work)
         } else {
-            sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32))
+            sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin())
         };
         self.clean_float_width = width(to) as f32 / self.scale;
         self.clean_undocking = false;
@@ -273,6 +273,28 @@ impl Reader {
 
     fn leave_paper(&mut self) {
         let hwnd = HWND(self.hwnd as *mut _);
+        // Opening a regular tab from a floating photo must not resurrect the
+        // old centred restore rectangle. Esc still restores the original view.
+        if let Some(before) = self.before_clean.as_mut()
+            && self.t.doc_id != before.doc && !before.arranged
+            && before.placement.showCmd != SW_MAXIMIZE.0 as u32
+            && self.paper_window.as_ref().is_some_and(|w| !w.shell_owns())
+            && let Some((x, y)) = super::placement::origin() {
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool() {
+                let work = m.rcWork;
+                let r = before.client;
+                let left = x.clamp(work.left, (work.right - width(r)).max(work.left));
+                let top = y.clamp(work.top, (work.bottom - height(r)).max(work.top));
+                let shift = |r: RECT, dx, dy| RECT {
+                    left: r.left + dx, right: r.right + dx, top: r.top + dy, bottom: r.bottom + dy,
+                };
+                before.client = shift(r, left - r.left, top - r.top);
+                before.placement.rcNormalPosition = shift(before.outer,
+                    left - r.left + m.rcMonitor.left - work.left,
+                    top - r.top + m.rcMonitor.top - work.top);
+            }
+        }
         let Some(before) = self.before_clean.as_ref() else { return };
         let Some(native) = self.paper_window.as_ref() else { return };
         native.cancel();
@@ -496,7 +518,7 @@ impl Reader {
                 .or_else(|| self.t.layout.as_ref().map(|(_, l)| l.page_at(self.t.scroll.1.floor() as i32))).unwrap_or(0);
             if let (Some((_, sheet)), Some(work)) = (self.paper_geometry(page), work_area(hwnd)) {
                 self.clean_padding = (0, 0);
-                let target = sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32));
+                let target = sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin());
                 self.clean_float_width = width(target) as f32 / self.scale;
                 native.paper(Some(sheet));
                 self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target,

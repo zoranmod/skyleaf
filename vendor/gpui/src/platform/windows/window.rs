@@ -458,6 +458,8 @@ impl WindowsWindow {
             let center = popup.bounds.center();
             let monitor = unsafe { MonitorFromPoint(POINT { x: center.x.0, y: center.y.0 }, MONITOR_DEFAULTTONEAREST) };
             WindowsDisplay::new_with_handle(monitor)
+        } else if let Some((x, y)) = params.windows_work_area_fit.and_then(|fit| fit.client_origin) {
+            WindowsDisplay::new_with_handle(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
         } else if let Some(display_id) = params.display_id {
             // if we obtain a display_id, then this ID must be valid.
             WindowsDisplay::new(display_id).unwrap()
@@ -1442,7 +1444,7 @@ fn retrieve_window_placement(
     };
     unsafe { GetWindowPlacement(hwnd, &mut placement)? };
     // the bounds may be not inside the display
-    let bounds = if display.check_given_bounds(initial_bounds) {
+    let bounds = if work_fit.is_some_and(|fit| fit.client_origin.is_some()) || display.check_given_bounds(initial_bounds) {
         initial_bounds
     } else {
         display.default_bounds()
@@ -1468,6 +1470,15 @@ fn retrieve_window_placement(
             let height = if fit.full_height { h + border_offset.height_offset } else { (r.bottom - r.top).min(h) };
             r.left = monitor.rcMonitor.left + (w - width) / 2;
             r.top = monitor.rcMonitor.top + if fit.full_height { outer.top - origin.y } else { (h - height) / 2 };
+            if let Some((x, y)) = fit.client_origin {
+                // Workspace coordinates exclude a taskbar on the left or top.
+                let dx = origin.x - outer.left;
+                let dy = origin.y - outer.top;
+                r.left = monitor.rcMonitor.left + (x - work.left - dx).clamp(-dx, (w - width + dx).max(-dx));
+                if !fit.full_height {
+                    r.top = monitor.rcMonitor.top + (y - work.top - dy).clamp(-dy, (h - height).max(-dy));
+                }
+            }
             r.right = r.left + width;
             r.bottom = r.top + height;
         }

@@ -86,3 +86,6 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
   Failure to start the font thread falls back to direct initialization. A failed native
   message window creation returns a contextual error instead of unwrapping an empty context.
 - Grid sizing in `src/taffy.rs` uses explicit f32 literals for Rust's future type inference rules.
+- WindowsWorkAreaFit accepts a saved physical client origin. Initial placement uses that
+  monitor and clamps to its work area before showing the reader. Without an origin the
+  window is centred as before.

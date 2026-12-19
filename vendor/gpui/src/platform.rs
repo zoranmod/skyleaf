@@ -1101,10 +1101,12 @@ pub struct WindowsOwnedPopup {
     pub bounds: Bounds<DevicePixels>,
 }
 
-/// Center the first placement in the monitor work area after measuring the native frame.
+/// Place the first window inside its monitor work area after measuring the native frame.
 #[cfg(target_os = "windows")] // Skyleaf patch
 #[derive(Clone, Copy, Debug)]
 pub struct WindowsWorkAreaFit {
+    /// Last user-positioned client origin in physical virtual-screen coordinates.
+    pub client_origin: Option<(i32, i32)>,
     /// Extend the client from the top of the work area to its bottom edge.
     pub full_height: bool,
     /// Limit the outer width to this fraction of the work area.

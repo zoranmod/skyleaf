@@ -46,6 +46,7 @@ mod text_tool;
 mod menus;
 mod welcome;
 mod clean;
+mod placement;
 mod flyout;
 mod thumbnail_strip;
 mod sidebar;
@@ -4391,7 +4392,10 @@ impl Render for Reader {
             self.menu_key = None;
             window.focus(&self.focus);
         }
-        self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
+        if self.hwnd == 0 && let Some(hwnd) = backdrop::hwnd(window) {
+            self.hwnd = hwnd.0 as isize;
+            placement::watch(hwnd);
+        }
         if self.focus_save {
             self.focus_save = false;
             window.focus(&self.save_focus);
@@ -5089,7 +5093,9 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     // usually have sent the first page sizes by now too. Never wait for either.
     let positions = if print_only { Positions::default() } else { Positions::load() };
     let mut settings = settings;
-    let work = work_area();
+    let client_origin = if print_only { None } else { placement::load() };
+    let monitor = placement::work();
+    let work = monitor.map(|m| m.0).or_else(work_area);
     let mut first_pdf = None;
     let mut sized = false;
     let mut short = false;
@@ -5112,7 +5118,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
                     _ => None,
                 }
             };
-            let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.;
+            let scale = monitor.map_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96., |m| m.1);
             if let Some(size) = content.and_then(|c| c.opening_size(h, scale, turn, Reader::title_height(settings.ui_size), 0.)) {
                 settings.width = size.width.min(ww * 0.92).max(420.);
                 settings.height = size.short_height.unwrap_or(h);
@@ -5134,7 +5140,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
         .open_window(
             WindowOptions {
                 windows_wait_for_content: wait_for_content,
-                windows_work_area_fit: (!print_only).then_some(gpui::WindowsWorkAreaFit { full_height: !short, max_width: 0.92 }),
+                windows_work_area_fit: (!print_only).then_some(gpui::WindowsWorkAreaFit { client_origin, full_height: !short, max_width: 0.92 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: true, ..Default::default() }),
                 window_min_size: Some(size(px(420.0), px(320.0))),

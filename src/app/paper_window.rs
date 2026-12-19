@@ -19,7 +19,7 @@ pub(super) fn height(r: RECT) -> i32 {
     r.bottom - r.top
 }
 
-pub(super) fn client_rect(hwnd: HWND) -> Option<RECT> {
+pub(in crate::app) fn client_rect(hwnd: HWND) -> Option<RECT> {
     let mut r = RECT::default();
     let mut o = POINT::default();
     unsafe { GetClientRect(hwnd, &mut r) }.ok()?;
@@ -35,7 +35,7 @@ pub(super) fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
 
 /// Windows 10 1903 added the shell's authoritative Snap query. Keep 1703 loadable:
 /// its restore rectangle differs in size from the live window after Aero Snap.
-pub(super) fn arranged(hwnd: HWND) -> bool {
+pub(in crate::app) fn arranged(hwnd: HWND) -> bool {
     type Query = unsafe extern "system" fn(HWND) -> BOOL;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     if let Some(query) = QUERY.get_or_init(|| unsafe {
@@ -108,12 +108,13 @@ impl Paper {
 
     /// Largest complete page on this monitor, in device pixels. Native photo
     /// dimensions are already orientation-correct and must not be DPI-scaled.
-    pub(super) fn opening(self, work: RECT, native_width: Option<i32>) -> RECT {
+    pub(super) fn opening(self, work: RECT, native_width: Option<i32>, origin: Option<(i32, i32)>) -> RECT {
         let target = (f64::from(height(work)) / self.ratio).round() as i32;
         let (lo, hi) = self.limits(work);
         let w = target.min(native_width.unwrap_or(i32::MAX)).clamp(lo, hi);
         let h = self.height(w, work);
-        self.at(work.left + (width(work) - w) / 2, work.top + (height(work) - h) / 2, w, work)
+        let (x, y) = origin.unwrap_or((work.left + (width(work) - w) / 2, work.top + (height(work) - h) / 2));
+        self.at(x, y, w, work)
     }
 
     /// Keep the desired page origin when possible and otherwise reveal its on-screen portion.
@@ -456,17 +457,30 @@ mod tests {
     }
 
     #[test]
+    fn opening_keeps_the_requested_corner_until_a_screen_edge() {
+        let work = RECT { left: -1600, top: 40, right: 0, bottom: 940 };
+        let photo = Paper { ratio: 0.5, min_width: 1, max_width: 4000, fit_height: true };
+        let anchor = Some((-1400, 190));
+        for w in [400, 600, 800] {
+            let r = photo.opening(work, Some(w), anchor);
+            assert_eq!((r.left, r.top, width(r)), (-1400, 190, w));
+        }
+        let r = photo.opening(work, Some(600), Some((-100, 820)));
+        assert_eq!((r.right, r.bottom), (0, 940));
+    }
+
+    #[test]
     fn opening_fits_work_area_and_never_enlarges_photos() {
         let work = RECT { left: -1920, top: 40, right: 0, bottom: 1080 };
         let page = Paper { ratio: 1.6, min_width: 1, max_width: 20000, fit_height: false };
-        let r = page.opening(work, None);
+        let r = page.opening(work, None, None);
         assert_eq!((r.left, r.top, width(r), height(r)), (-1285, 40, 650, 1040));
-        let wide = Paper { ratio: 0.25, ..page }.opening(work, None);
+        let wide = Paper { ratio: 0.25, ..page }.opening(work, None, None);
         assert_eq!((wide.left, wide.top, width(wide), height(wide)), (-1920, 320, 1920, 480));
         let photo = Paper { ratio: 0.75, fit_height: true, ..page };
-        let r = photo.opening(work, Some(800));
+        let r = photo.opening(work, Some(800), None);
         assert_eq!((r.left, r.top, width(r), height(r)), (-1360, 260, 800, 600));
-        let r = photo.opening(work, Some(4000));
+        let r = photo.opening(work, Some(4000), None);
         assert_eq!((width(r), height(r)), (1387, 1040));
     }
 

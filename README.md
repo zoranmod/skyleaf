@@ -33,6 +33,9 @@ If the app cannot write to its folder, it offers the download page.
 Open **Settings** with Ctrl+, or from ⋯. In **Appearance**, **Control size** scales the menus and
 toolbars from 50% to 150% in 5% steps. **Shortcuts** groups the keys under Files, Reading and Editing.
 Changes take effect immediately and are saved in `%APPDATA%\Skyleaf\settings.txt`.
+Move the viewer to choose where the next image or PDF opens. Skyleaf remembers the
+upper-left corner in `%APPDATA%\Skyleaf\window.txt` and adjusts the position when a
+larger page or photo needs more room. Maximizing the window keeps your saved position.
 
 ### Photos
 

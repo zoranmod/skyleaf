@@ -172,6 +172,7 @@ impl Reader {
         self.fitted = Some(rx);
         let (hwnd, client_w) = (self.hwnd, (w * scale).round() as i32);
         let client_h = client_h.map(|ch| (ch * scale).round() as i32);
+        let origin = super::placement::origin();
         // (from a thread of its own: sized from inside GPUI's handling, the new size is lost)
         std::thread::spawn(move || unsafe {
             use windows::Win32::Foundation::{HWND, RECT};
@@ -192,12 +193,16 @@ impl Reader {
             let mut top = r.top;
             if let Some(wk) = work {
                 width = width.min(((wk.right - wk.left) as f32 * 0.92) as i32);
-                left = (centre - width / 2).clamp(wk.left, (wk.right - width).max(wk.left));
+                let dx = (r.right - r.left - c.right).max(0) / 2;
+                left = origin.map_or(centre - width / 2, |(x, _)| x - dx)
+                    .clamp(wk.left - dx, (wk.right - width + dx).max(wk.left - dx));
                 // (a shorter window for a small photo: in the middle of the screen's height;
                 // otherwise the client from the top of the work area to the taskbar)
                 if client_h.is_some() {
                     height = height.min(wk.bottom - wk.top);
-                    top = wk.top + (wk.bottom - wk.top - height) / 2;
+                    top = origin.and_then(|(_, y)| super::clean::paper_window::client_rect(hwnd)
+                        .map(|c| (y - (c.top - r.top)).clamp(wk.top - (c.top - r.top), wk.bottom - height)))
+                        .unwrap_or(wk.top + (wk.bottom - wk.top - height) / 2);
                 } else {
                     (top, height) = full_height(hwnd, r, c, wk);
                 }
