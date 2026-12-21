@@ -56,10 +56,18 @@ impl Order {
     }
 }
 
+/// The orientation before and after, and whether every byte kept its place.
+#[derive(Clone, Copy)]
+struct Turned {
+    old: u16,
+    new: u16,
+    in_place: bool,
+}
+
 /// Change two inline bytes if possible. Otherwise append a new root directory
 /// and repoint only the TIFF header. Old offsets, child directories, maker
 /// notes and the thumbnail data remain at their original TIFF positions.
-fn update_exif(payload: &mut Vec<u8>, turns: u8) -> io::Result<()> {
+fn update_exif(payload: &mut Vec<u8>, turns: u8) -> io::Result<Turned> {
     let tiff = &mut payload[EXIF.len()..];
     let order = Order {
         little: match tiff.get(..4) {
@@ -118,14 +126,16 @@ fn update_exif(payload: &mut Vec<u8>, turns: u8) -> io::Result<()> {
         if patch.is_some() || kind != 3 || n != 1 {
             return Err(invalid(META));
         }
-        patch = Some((pos + 8, rotated(order.word(&entry[8..]), turns)?));
+        let old = order.word(&entry[8..]);
+        patch = Some((pos + 8, old, rotated(old, turns)?));
     }
-    if let Some((pos, value)) = patch {
-        tiff[pos..pos + 2].copy_from_slice(&order.bytes(value.to_be_bytes()));
-        return Ok(());
+    if let Some((pos, old, new)) = patch {
+        tiff[pos..pos + 2].copy_from_slice(&order.bytes(new.to_be_bytes()));
+        return Ok(Turned { old, new, in_place: true });
     }
-    if turns.is_multiple_of(4) {
-        return Ok(());
+    let new = rotated(1, turns)?;
+    if new == 1 {
+        return Ok(Turned { old: 1, new, in_place: true });
     }
     let next = tiff.len().next_multiple_of(2);
     if EXIF.len() + next + (end - root) + 12 + 4 > u16::MAX as usize - 2 {
@@ -135,15 +145,45 @@ fn update_exif(payload: &mut Vec<u8>, turns: u8) -> io::Result<()> {
     payload.resize(EXIF.len() + next, 0);
     payload.extend(order.bytes((count + 1).to_be_bytes()));
     payload.extend_from_within(EXIF.len() + start..EXIF.len() + insert);
-    payload.extend(order.entry(rotated(1, turns)?));
+    payload.extend(order.entry(new));
     payload.extend_from_within(EXIF.len() + insert..EXIF.len() + end + 4);
-    Ok(())
+    Ok(Turned { old: 1, new, in_place: false })
 }
 
+/// The one digit of an XMP packet's `tiff:Orientation`, as an attribute or an element.
+/// Editors write the same value here as in EXIF, so both have to turn together.
+fn xmp_orientation(xml: &str) -> io::Result<Option<(usize, u16)>> {
+    const NAME: &str = "Orientation";
+    let Some(at) = xml.find(NAME) else { return Ok(None) };
+    let start = at + NAME.len();
+    let rest = &xml[start..];
+    let element = rest.starts_with('>');
+    let tail = match rest.as_bytes() {
+        [b'=', q @ (b'"' | b'\''), b'1'..=b'8', end, ..] if q == end => Some((start + 2, &rest[4..])),
+        [b'>', b'1'..=b'8', ..] => rest[2..].strip_prefix("</tiff:Orientation>").map(|t| (start + 1, t)),
+        _ => None,
+    };
+    let (digit, tail) = tail.ok_or_else(|| invalid(META))?;
+    let opens = if element { "<tiff:" } else { "tiff:" };
+    if !xml[..at].ends_with(opens) || tail.contains(NAME) {
+        return Err(invalid(META));
+    }
+    Ok(Some((digit, u16::from(xml.as_bytes()[digit] - b'0'))))
+}
+
+/// Bytes `at..at + replace` of the source are written as `bytes` instead.
 struct Edit {
     at: u64,
     replace: u64,
-    payload: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+fn app1(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let len = u16::try_from(payload.len() + 2).map_err(|_| invalid(META))?;
+    let mut bytes = vec![0xff, 0xe1];
+    bytes.extend(len.to_be_bytes());
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
 }
 
 fn byte(reader: &mut impl Read) -> io::Result<u8> {
@@ -152,16 +192,19 @@ fn byte(reader: &mut impl Read) -> io::Result<u8> {
     Ok(b[0])
 }
 
-/// Inspect marker boundaries through EOI, including progressive scans. Bound
+/// Inspect marker boundaries through EOI, including progressive scans. What a phone
+/// appends after it (Samsung's trailer, a motion photo, a gain map) is copied as it is. Bound
 /// reads by the initial file size and buffers by a 16-bit JPEG segment length.
 /// WIC validates the compressed pixels separately.
-fn inspect(input: impl BufRead, size: u64, turns: u8) -> io::Result<Edit> {
+fn inspect(input: impl BufRead, size: u64, turns: u8) -> io::Result<Vec<Edit>> {
     let mut r = input.take(size);
     if byte(&mut r)? != 0xff || byte(&mut r)? != 0xd8 {
         return Err(invalid(BAD));
     }
     let mut insert = 2;
-    let mut edit = None;
+    let mut exif: Option<(Edit, Turned)> = None;
+    let mut xmp: Option<(u64, u16)> = None;
+    let mut fixed = false;
     let mut segment = Vec::new();
     let (mut frame, mut scans, mut entropy, mut data) = (false, false, false, false);
     loop {
@@ -187,7 +230,7 @@ fn inspect(input: impl BufRead, size: u64, turns: u8) -> io::Result<Edit> {
             }
         }
         match marker {
-            0xd9 if scans && r.limit() == 0 => break,
+            0xd9 if scans => break,
             0xc0..=0xc2 | 0xc4 | 0xda | 0xdb | 0xdd | 0xe0..=0xef | 0xfe => {}
             _ => return Err(invalid(BAD)),
         }
@@ -215,44 +258,60 @@ fn inspect(input: impl BufRead, size: u64, turns: u8) -> io::Result<Edit> {
             }
             0xe0 if boundary == insert => insert = size - r.limit(), // JFIF stays first
             0xe1 if segment.starts_with(EXIF) => {
-                if scans || edit.is_some() {
+                if scans || exif.is_some() {
                     return Err(invalid(META));
                 }
-                update_exif(&mut segment, turns)?;
-                edit = Some(Edit {
-                    at,
-                    replace: u64::from(len) + 2,
-                    payload: std::mem::take(&mut segment),
-                });
+                let turned = update_exif(&mut segment, turns)?;
+                let edit = Edit { at, replace: u64::from(len) + 2, bytes: app1(&segment)? };
+                exif = Some((edit, turned));
             }
-            0xe1 => {
-                // Leave independent XMP untouched. Never introduce conflicting
-                // orientation tags, edit XML in place or patch extended packets.
-                let xml = segment
-                    .strip_prefix(XMP)
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .ok_or_else(|| invalid(META))?;
-                if xml.contains('\0') || xml.contains("Orientation") || xml.contains("HasExtendedXMP") {
+            0xe1 if segment.starts_with(XMP) => {
+                let xml = std::str::from_utf8(&segment[XMP.len()..]).map_err(|_| invalid(META))?;
+                if xml.contains('\0') {
                     return Err(invalid(META));
                 }
+                if let Some((digit, value)) = xmp_orientation(xml)? {
+                    let at = at + 4 + (XMP.len() + digit) as u64;
+                    if xmp.replace((at, value)).is_some() {
+                        return Err(invalid(META));
+                    }
+                }
             }
-            // Multi-picture offsets and signed JUMBF containers need their own writers.
-            0xe2 if segment.starts_with(b"MPF\0") => return Err(invalid(META)),
+            // Other APP1 data (a phone maker's own, extended XMP) is copied untouched. It
+            // must not hold an orientation of its own, which would now disagree, nor be a
+            // damaged EXIF header.
+            0xe1 if segment.starts_with(b"Exif") || segment.windows(11).any(|w| w == b"Orientation") => {
+                return Err(invalid(META));
+            }
+            // The multi-picture index holds sizes and offsets: nothing before or in the
+            // first picture may move. A signed JUMBF container can't be changed at all.
+            0xe2 if segment.starts_with(b"MPF\0") => fixed = true,
             0xeb if segment.starts_with(b"JP") => return Err(invalid(META)),
             _ => {}
         }
     }
-    if let Some(edit) = edit {
-        return Ok(edit);
+    let (edit, turned) = match exif {
+        Some(found) => found,
+        None => {
+            let turned = Turned { old: 1, new: rotated(1, turns)?, in_place: false };
+            let mut payload = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+            payload.extend(Order { little: true }.entry(turned.new));
+            payload.extend([0; 4]);
+            (Edit { at: insert, replace: 0, bytes: app1(&payload)? }, turned)
+        }
+    };
+    if fixed && !turned.in_place {
+        return Err(invalid(META));
     }
-    let mut payload = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
-    payload.extend(Order { little: true }.entry(rotated(1, turns)?));
-    payload.extend([0; 4]);
-    Ok(Edit {
-        at: insert,
-        replace: 0,
-        payload,
-    })
+    let mut edits = vec![edit];
+    if let Some((at, value)) = xmp {
+        if value != turned.old {
+            return Err(invalid(META)); // which of the two is right is a guess
+        }
+        edits.push(Edit { at, replace: 1, bytes: vec![b'0' + turned.new as u8] });
+        edits.sort_by_key(|e| e.at);
+    }
+    Ok(edits)
 }
 
 fn copy_bytes(input: &mut impl Read, output: &mut impl Write, count: u64) -> io::Result<()> {
@@ -263,18 +322,19 @@ fn copy_bytes(input: &mut impl Read, output: &mut impl Write, count: u64) -> io:
 }
 
 fn apply(mut input: impl BufRead + Seek, output: &mut impl Write, size: u64, turns: u8) -> io::Result<()> {
-    let edit = inspect(&mut input, size, turns)?;
+    let edits = inspect(&mut input, size, turns)?;
     input.rewind()?;
     if turns.is_multiple_of(4) {
         return copy_bytes(&mut input, output, size);
     }
-    copy_bytes(&mut input, output, edit.at)?;
-    input.seek_relative(edit.replace as i64)?;
-    let len = u16::try_from(edit.payload.len() + 2).map_err(|_| invalid(META))?;
-    output.write_all(&[0xff, 0xe1])?;
-    output.write_all(&len.to_be_bytes())?;
-    output.write_all(&edit.payload)?;
-    copy_bytes(&mut input, output, size - edit.at - edit.replace)
+    let mut done = 0;
+    for edit in edits {
+        copy_bytes(&mut input, output, edit.at - done)?;
+        input.seek_relative(edit.replace as i64)?;
+        output.write_all(&edit.bytes)?;
+        done = edit.at + edit.replace;
+    }
+    copy_bytes(&mut input, output, size - done)
 }
 
 pub(super) fn write(source: &mut File, destination: &mut File, turns: u8) -> Result<(), String> {
@@ -410,7 +470,7 @@ mod tests {
     fn refuses_bad_exif_offsets_tags_types_duplicates_and_full_segments() {
         let reject = |x: &[u8]| assert!(change(&jpeg(&segment(0xe1, x)), 1).is_err());
         let x = exif(true, 1);
-        for n in 0..x.len() {
+        for n in 4..x.len() {
             reject(&x[..n]);
         }
         for (at, byte) in [
@@ -449,6 +509,52 @@ mod tests {
     }
 
     #[test]
+    fn phone_photos_change_only_the_orientation_and_keep_what_follows_the_picture() {
+        let photo = |tag, extra: &[u8]| {
+            let mut bytes = jpeg(&[&segment(0xe1, &exif(true, tag)), extra].concat());
+            bytes.extend(b"\xff\xd8 second picture \xff\xd9 motion \0SEFT");
+            bytes
+        };
+        for extra in [
+            vec![],
+            segment(0xe1, b"NeoGeo\0\0\0a"),
+            segment(0xe1, b"http://ns.adobe.com/xmp/extension/\0 depth map"),
+            segment(0xe1, &[XMP, b"xmpNote:HasExtendedXMP=\"0\""].concat()),
+            segment(0xe2, b"MPF\0II*\0 offsets"),
+        ] {
+            assert_eq!(change(&photo(6, &extra), 1).unwrap(), photo(3, &extra));
+        }
+        for (a, b) in [("<x tiff:Orientation=\"", "\"/>"), ("<tiff:Orientation>", "</tiff:Orientation>")] {
+            let xmp = |tag| segment(0xe1, &[XMP, format!("{a}{tag}{b} after").as_bytes()].concat());
+            assert_eq!(change(&photo(6, &xmp(6)), 1).unwrap(), photo(3, &xmp(3)));
+            // The packet may also come before EXIF.
+            let first = |tag| jpeg(&[xmp(tag), segment(0xe1, &exif(false, tag as u8))].concat());
+            assert_eq!(change(&first(8), 3).unwrap(), first(3));
+        }
+    }
+
+    /// `SKYLEAF_JPEGS` lists files, one a line: how many could be turned (nothing is written).
+    #[test]
+    #[ignore]
+    fn real_photos_can_be_turned() {
+        let list = std::fs::read_to_string(std::env::var("SKYLEAF_JPEGS").unwrap()).unwrap();
+        let (mut good, mut bad) = (0, std::collections::BTreeMap::<String, usize>::new());
+        for path in list.lines() {
+            let src = std::fs::read(path).unwrap();
+            match change(&src, 1) {
+                Ok(once) => {
+                    let back = change(&once, 3).unwrap();
+                    let same = back == src || once.len() != src.len();
+                    assert!(same && src.len().abs_diff(once.len()) < 65_536);
+                    good += 1;
+                }
+                Err(e) => *bad.entry(e.to_string()).or_default() += 1,
+            }
+        }
+        println!("can be turned: {good}, refused: {bad:?}");
+    }
+
+    #[test]
     fn rejects_ambiguous_metadata_truncated_scans_and_multi_image_files() {
         let app1 = segment(0xe1, &exif(false, 1));
         let src = jpeg(&app1);
@@ -457,17 +563,19 @@ mod tests {
         }
         for extra in [
             app1.clone(),
-            segment(0xe1, &[XMP, b"tiff:Orientation=\"6\""].concat()),
-            segment(0xe1, &[XMP, b"HasExtendedXMP"].concat()),
-            segment(0xe1, b"unknown"),
-            segment(0xe2, b"MPF\0"),
+            segment(0xe1, &[XMP, b"tiff:Orientation=\"6\""].concat()), // EXIF says 1
+            segment(0xe1, &[XMP, b"tiff:Orientation=\"1\" tiff:Orientation=\"1\""].concat()),
+            segment(0xe1, &[XMP, b"tiff:Orientation=\"12\""].concat()),
+            segment(0xe1, &[XMP, b"my:Orientation=\"1\""].concat()),
+            segment(0xe1, b"unknown tiff:Orientation"),
             segment(0xeb, b"JP"),
             vec![0xff, 0xe2, 0, 1],
             vec![0xff, 0xd9],
         ] {
             assert!(change(&jpeg(&[app1.as_slice(), &extra].concat()), 1).is_err());
         }
-        assert!(change(&[src.as_slice(), b"trailing"].concat(), 1).is_err());
+        // Without an EXIF value to change in place, a multi-picture index would go stale.
+        assert!(change(&jpeg(&segment(0xe2, b"MPF\0")), 1).is_err());
         let mut empty = src;
         empty.truncate(empty.len() - 10);
         empty.extend([0xff, 0xd9]);
