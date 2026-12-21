@@ -1,5 +1,7 @@
 # Skyleaf
 
+[![Downloads](https://img.shields.io/github/downloads/zoranmod/skyleaf/total?label=downloads)](https://github.com/zoranmod/skyleaf/releases)
+
 Skyleaf is a small, fast image and PDF viewer for Windows. Open documents and photos
 in tabs or separate windows, compare them side by side, or use clean view to focus on one.
 Choose System, Light, Dark or OLED in Settings.
