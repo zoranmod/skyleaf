@@ -210,6 +210,33 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
+    /// `SKYLEAF_JPEGS` lists photos, one a line: copies of a few are turned, saved and compared
+    /// with what was shown. The originals are only read.
+    #[test]
+    #[ignore]
+    fn copies_of_real_photos_save_as_shown() {
+        let list = fs::read_to_string(std::env::var("SKYLEAF_JPEGS").unwrap()).unwrap();
+        let dir = folder();
+        let path = dir.join("Copy.jpg");
+        let paths: Vec<_> = list.lines().collect();
+        let (mut saved, mut refused) = (0, 0);
+        for source in paths.iter().step_by((paths.len() / 24).max(1)) {
+            fs::write(&path, fs::read(source).unwrap()).unwrap();
+            let old = stamp(&path);
+            let shown = decode_shown(&path, 1, old).unwrap();
+            match save_photo(&path, old, 1, &SaveTarget::Current) {
+                Ok(new) => {
+                    assert!(decode_shown(&path, 0, Some(new)).unwrap() == shown);
+                    saved += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        println!("saved as shown: {saved}, refused: {refused}");
+    }
+
     #[test]
     fn png_export_and_save_use_native_samples_and_do_not_overwrite_stale_targets() {
         let dir = folder();

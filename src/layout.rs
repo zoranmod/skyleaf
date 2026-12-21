@@ -149,6 +149,59 @@ impl Layout {
         }
     }
 
+    /// Where Page Down (`dir` > 0) or Page Up stops when a page fills the view: the next
+    /// page's top (or this one's, scrolled past), `margin` below the view's. None where a page
+    /// is longer than the view, or several fit in it, unless the view takes `each` page's shape.
+    pub fn page_stop(&self, from: f64, margin: f64, view_h: f64, dir: i32, each: bool) -> Option<f64> {
+        let top_of = |i: usize| f64::from(self.pages[i].y) - margin;
+        let fills = |i: usize| {
+            let h = f64::from(self.pages[i].h);
+            h <= view_h + 2.0 && (each || 2.0 * h > view_h)
+        };
+        if self.pages.is_empty() {
+            return None;
+        }
+        let here = self.page_at((from + margin + 1.0).floor() as i32);
+        let to = if dir > 0 {
+            here + 1
+        } else if from - top_of(here) > 1.5 {
+            here
+        } else {
+            here.checked_sub(1)?
+        };
+        (to < self.pages.len() && fills(here) && fills(to)).then(|| top_of(to))
+    }
+
+    /// The page being read at scroll `y`: the one whose top lies at the view's (`margin` below
+    /// it), where going to a page stops, else the one in the middle.
+    pub fn shown(&self, y: f64, margin: f64, view_h: f64) -> usize {
+        let i = self.page_at((y + margin + 1.5).floor() as i32);
+        match self.pages.get(i) {
+            Some(p) if (f64::from(p.y) - margin - y).abs() <= 1.5 => i,
+            _ => self.page_at((y + view_h / 2.0) as i32),
+        }
+    }
+
+    /// The place in `new` (another zoom) of scroll `y` here: a page's top stays that page's, the
+    /// end stays the end, else what is in the middle stays there. None if another page would be
+    /// the one shown, which in fit page would ask for yet another zoom, back and forth.
+    pub fn refit(&self, new: &Layout, y: f64, margin: f64, view: (f64, f64)) -> Option<f64> {
+        let end = |l: &Layout| l.max_scroll(view.0 as i32, view.1 as i32).1;
+        let page = self.shown(y, margin, view.1);
+        let top = |l: &Layout| f64::from(l.pages[page].y) - margin;
+        let to = if self.pages.is_empty() {
+            return None;
+        } else if (top(self) - y).abs() <= 1.5 {
+            top(new)
+        } else if y >= end(self) - 1.0 {
+            end(new)
+        } else {
+            Anchor::at(self, (0.0, y), view.0 / 2.0, view.1 / 2.0)?.scroll_in(new).1
+        };
+        let to = to.clamp(0.0, end(new));
+        (new.shown(to, margin, view.1) == page).then_some(to)
+    }
+
     /// Pages that reach into the band y0..y1.
     pub fn visible(&self, y0: i32, y1: i32) -> Range<usize> {
         if self.pages.is_empty() {
@@ -345,6 +398,76 @@ mod tests {
         let z = fit_page(A4, 1000.0, 800.0);
         assert!(page_px(A4, z, 1.0).1 <= 800 - 84);
         assert_eq!(fit_width(&[A4], 0.0), MIN_ZOOM);
+    }
+
+    #[test]
+    fn page_keys_stop_at_page_tops_only_when_a_page_fills_the_view() {
+        let l = column(&[(595., 842.); 5], false, 595., 1.0, 1.0, 700);
+        let (top, step) = (f64::from(TOP), f64::from(l.pages[1].y - l.pages[0].y));
+        let view = f64::from(l.pages[0].h) + top + 20.0;
+        let stop = |from, dir| l.page_stop(from, top, view, dir, false);
+        for i in 0..4 {
+            assert_eq!(stop(i as f64 * step, 1), Some((i + 1) as f64 * step));
+            assert_eq!(stop((i + 1) as f64 * step, -1), Some(i as f64 * step));
+        }
+        // Part-way down a page: on to the next, or back to this one's top.
+        assert_eq!((stop(step + 300.0, 1), stop(step + 300.0, -1)), (Some(2.0 * step), Some(step)));
+        assert_eq!((stop(4.0 * step, 1), stop(0.0, -1)), (None, None));
+        // Longer than the view, or several in it: a step of the view's height.
+        assert_eq!(l.page_stop(0.0, top, 600.0, 1, false), None);
+        assert_eq!(l.page_stop(0.0, top, 3000.0, 1, false), None);
+        // A clean window as tall as each sheet in turn stops at every one that fits the screen.
+        let mixed = paper_layout(&[(595., 842.), (842., 595.), (595., 842.), (595., 2000.)], false, 700, 1.0);
+        let y = |i: usize| Some(f64::from(mixed.pages[i].y));
+        assert_eq!(mixed.page_stop(0.0, 0.0, 1040.0, 1, true), y(1));
+        assert_eq!(mixed.page_stop(y(1).unwrap(), 0.0, 1040.0, 1, true), y(2));
+        assert_eq!(mixed.page_stop(y(2).unwrap(), 0.0, 1040.0, 1, true), None);
+        assert_eq!(column(&[], false, 1., 1.0, 1.0, 700).page_stop(0.0, top, 900.0, 1, true), None);
+    }
+
+    #[test]
+    fn fit_page_takes_one_zoom_on_the_way_to_any_mixed_sheet_and_stops_at_its_top() {
+        let pages = [(595., 842.), (842., 595.), (612., 792.), (1684., 400.), (420., 595.), (2000., 300.), (595., 842.), (595., 842.)];
+        let margin = f64::from(TOP);
+        for (vw, vh) in [(974., 1372.), (700., 500.), (1800., 900.)] {
+            let view = (f64::from(vw), f64::from(vh));
+            let make = |page: usize| column(&pages, false, 2000., fit_page(pages[page], vw, vh), 1.0, vw as i32);
+            // As a frame does it: the zoom of the page shown where the glide ends, then a step.
+            let run = |from: usize, y: f64, to: Option<usize>| {
+                let mut l = make(from);
+                let end = l.max_scroll(vw as i32, vh as i32).1;
+                let mut y = y.min(end);
+                let mut target = to.map(|p| (f64::from(l.pages[p].y) - margin).min(end));
+                let (mut changes, mut page) = (0, from);
+                for _ in 0..120 {
+                    if let Some(t) = target {
+                        y += (t - y) * 0.12;
+                        if (t - y).abs() < 0.5 { (y, target) = (t, None); }
+                    }
+                    let now = l.shown(target.unwrap_or(y), margin, view.1);
+                    if now == page { continue; }
+                    let next = make(now);
+                    let Some(goal) = l.refit(&next, target.unwrap_or(y), margin, view) else { continue };
+                    y = if target.is_some() { l.refit(&next, y, margin, view).unwrap_or(goal) } else { goal };
+                    target = target.map(|_| goal);
+                    (l, page, changes) = (next, now, changes + 1);
+                }
+                (l, y, changes)
+            };
+            for from in 0..pages.len() {
+                let start = f64::from(make(from).pages[from].y) - margin;
+                for to in 0..pages.len() {
+                    let (l, y, changes) = run(from, start, Some(to));
+                    assert!(changes <= 1, "{vw}x{vh}: {from} to {to} changed the zoom {changes} times");
+                    let top = (f64::from(l.pages[to].y) - margin).min(l.max_scroll(vw as i32, vh as i32).1);
+                    assert!((y - top).abs() < 1.0, "{vw}x{vh}: {from} to {to} stopped at {y}, not {top}");
+                }
+                // Left anywhere at all, it comes to rest too.
+                for n in 0..100 {
+                    assert!(run(from, f64::from(n) * 71.0, None).2 <= 1);
+                }
+            }
+        }
     }
 
     #[test]

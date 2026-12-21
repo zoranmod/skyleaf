@@ -2582,7 +2582,7 @@ impl Reader {
 
     fn current_page(&self) -> usize {
         match &self.t.layout {
-            Some((_, l)) => l.page_at((self.t.scroll.1 + self.view_dev().1 / 2.0) as i32),
+            Some((_, l)) => l.shown(self.t.scroll.1, f64::from(self.margin_top() * self.scale), self.view_dev().1),
             None => 0,
         }
     }
@@ -2670,11 +2670,15 @@ impl Reader {
         })
     }
 
-    /// The zoom a fit comes to in this view, for the page in the middle of it.
+    /// The zoom a fit comes to in this view, for the page shown (or the one being gone to).
     fn fit_zoom_of(&self, fit: Fit) -> Option<f32> {
         let doc = self.t.doc.as_ref()?;
+        let shown = match (&self.t.layout, self.t.target) {
+            (Some((_, l)), Some(t)) => l.shown(t.1, f64::from(self.margin_top() * self.scale), self.view_dev().1),
+            _ => self.current_page(),
+        };
         let turned = self.t.rot % 2 == 1;
-        let page = *doc.pages.get(self.current_page().min(doc.pages.len().checked_sub(1)?))?;
+        let page = *doc.pages.get(shown.min(doc.pages.len().checked_sub(1)?))?;
         let page = if turned { (page.1, page.0) } else { page };
         let (vw, vh) = self.view;
         let zoom = match fit {
@@ -2841,8 +2845,22 @@ impl Reader {
 
     fn page_step(&mut self, dir: i32, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_step(dir, cx); return }
+        self.finish_page_glide();
         let (_, vh) = self.view_dev();
-        self.scroll_by(0.0, dir as f64 * (vh * 0.9).max(1.0), true, cx);
+        let (x, y) = self.t.target.unwrap_or(self.t.scroll);
+        let margin = f64::from(self.margin_top() * self.scale);
+        // (whole pages: from top to top, or each step would cut them a little further on)
+        let (room, each) = if self.clean && !self.clean_zone && self.clean_work_height > 0 {
+            (f64::from(self.clean_work_height), true)
+        } else if !self.clean && self.t.fit == Fit::Page {
+            (f64::INFINITY, true)
+        } else {
+            (vh, false)
+        };
+        match self.t.layout.as_ref().and_then(|(_, l)| l.page_stop(y, margin, room, dir, each)) {
+            Some(y) => self.scroll_to((x, y), true, cx),
+            None => self.scroll_by(0.0, dir as f64 * (vh * 0.9).max(1.0), true, cx),
+        }
     }
 
     fn go_to_page(&mut self, page: usize, cx: &mut Context<Self>) {
@@ -2856,7 +2874,9 @@ impl Reader {
 
     fn sideways(&mut self, dir: i32, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_step(dir, cx); return }
-        let wide = self.t.layout.as_ref().is_some_and(|(_, l)| l.width as f64 > self.view_dev().0);
+        // (the page shown, not the widest in the document: a wide sheet further on doesn't count)
+        let page = self.current_page();
+        let wide = self.t.layout.as_ref().and_then(|(_, l)| l.pages.get(page)).is_some_and(|p| f64::from(p.w) > self.view_dev().0);
         if wide {
             self.scroll_by(dir as f64 * (LINE * 2.0 * self.scale) as f64, 0.0, true, cx);
         } else {
@@ -3266,13 +3286,32 @@ impl Reader {
         };
         // The window can change width on every animation frame while every sheet remains
         // exactly its original size. The screen anchor supplies that frame's translation.
-        let key = LayoutKey { doc: self.t.doc_id, zoom: if tight { paper_width as u32 } else { self.t.zoom.to_bits() },
+        let mut key = LayoutKey { doc: self.t.doc_id, zoom: if tight { paper_width as u32 } else { self.t.zoom.to_bits() },
             scale: scale.to_bits(), view_w: if tight { paper_width } else { vw as i32 }, rot: self.t.rot, tight };
         // the pages one under another at a zoom (turned, if the view is)
         let column = |zoom: f32| {
             let widest = if turned { doc.tallest } else { doc.widest };
             Rc::new(layout::column(&doc.pages, turned, widest, zoom, scale, vw as i32))
         };
+        // Fit page on sheets of different sizes: the page shown has just become another. Where a
+        // glide is going decides, so the zoom changes once and the glide still arrives.
+        let mut refit = None;
+        if let Some((k, old)) = &self.t.layout && !tight && !glided && self.t.fit == Fit::Page
+            && self.t.anchor.is_none() && self.clean_anim.is_none()
+            && *k != key && (LayoutKey { zoom: key.zoom, ..*k }) == key
+        {
+            let new = column(self.t.zoom);
+            let place = |y: f64| old.refit(&new, y, f64::from(layout::TOP * scale), (vw, vh));
+            let goal = self.t.target.map(|t| place(t.1));
+            refit = match goal {
+                Some(goal) => goal.map(|y| (place(self.t.scroll.1).unwrap_or(y), Some(y))),
+                None => place(self.t.scroll.1).map(|y| (y, None)),
+            };
+            if refit.is_none() {
+                self.t.zoom = f32::from_bits(k.zoom);
+                key = *k;
+            }
+        }
         if self.t.layout.as_ref().map(|(k, _)| *k) != Some(key) {
             let new = if tight { Rc::new(layout::paper_layout(&doc.pages, turned, paper_width, scale)) } else { column(self.t.zoom) };
             // A fit following the window (it or the sidebar being sized): the pages are scaled as
@@ -3285,7 +3324,11 @@ impl Reader {
                 self.tiles_wait = Some(now + RESIZE_REST);
                 self.tiles_hold = Some(now + RESIZE_REST + TILES_HOLD);
             }
-            if let Some((old_key, old)) = &self.t.layout {
+            if let Some((y, goal)) = refit {
+                let x = f64::from((new.width - vw as i32).max(0) / 2);
+                self.t.scroll = (x, y);
+                self.t.target = goal.map(|y| (x, y));
+            } else if let Some((old_key, old)) = &self.t.layout {
                 if let Some(a) = self.t.anchor.take().or_else(|| {
                     if old_key.doc != key.doc || self.t.scroll.1 < 1.0 {
                         None
