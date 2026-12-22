@@ -200,8 +200,18 @@ impl HitRects {
         Self { boxes: Vec::with_capacity(hits), ends: Vec::with_capacity(hits) }
     }
 
+    /// Adds a hit. Some PDFs place every letter by itself, and PDFium then gives a box per
+    /// letter: those on one line become one box, so a word is marked as a word.
     pub fn push(&mut self, bounds: impl IntoIterator<Item = [f32; 4]>) {
-        self.boxes.extend(bounds);
+        let start = self.boxes.len();
+        for b in bounds {
+            match self.boxes[start..].last_mut() {
+                Some(r) if same_line(r, &b) => {
+                    *r = [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])];
+                }
+                _ => self.boxes.push(b),
+            }
+        }
         self.ends.push(self.boxes.len());
     }
 
@@ -221,8 +231,30 @@ impl HitRects {
     }
 }
 
+/// Whether two boxes of one hit stand on the same line: they share at least a third of the lower
+/// one's height (a comma or an accent beside a capital does; the next line does not).
+fn same_line(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    let shared = a[3].min(b[3]) - a[1].max(b[1]);
+    let lower = (a[3] - a[1]).min(b[3] - b[1]);
+    shared > 0.0 && shared >= lower / 3.0
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_box_per_letter_becomes_one_per_line() {
+        let mut r = super::HitRects::with_capacity(3);
+        // "Ri," with a low comma, then "dge" on the next line, whose tops nearly touch the comma
+        r.push([
+            [0.10, 0.10, 0.12, 0.12], [0.121, 0.099, 0.125, 0.12], [0.126, 0.117, 0.128, 0.124],
+            [0.05, 0.126, 0.07, 0.14], [0.071, 0.13, 0.09, 0.145], [0.091, 0.13, 0.11, 0.14],
+        ]);
+        // another hit on that same line stays apart
+        r.push([[0.30, 0.13, 0.32, 0.14], [0.321, 0.13, 0.34, 0.14]]);
+        assert_eq!(r.get(0).unwrap(), &[[0.10, 0.099, 0.128, 0.124], [0.05, 0.126, 0.11, 0.145]]);
+        assert_eq!(r.get(1).unwrap(), &[[0.30, 0.13, 0.34, 0.14]]);
+    }
+
     #[test]
     fn compact_boxes_keep_empty_and_multiline_match_indices() {
         let mut r = super::HitRects::with_capacity(3);
