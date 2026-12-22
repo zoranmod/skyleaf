@@ -1169,13 +1169,16 @@ impl Reader {
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.go_photo(i, cx)));
-            // the photo shown on the quiet in-use plate, the one under the pointer on the hover
-            // tile (as the pages' sheets; narrower here, where rows are 9 px apart)
-            let lit = t.hover_tile(false, true);
+            // the photo shown in the family's ring of a chosen thing (2 px of `lit`, a gap inside):
+            // a plate alone was lost against photos of its own tone, and there is no number here
+            // to mark it; the one under the pointer on the hover tile
+            let (lit, ring) = (t.hover_tile(false, true), t.lit);
             let plate = div()
-                .p(px(4.))
+                .p(px(2.))
+                .border_2()
+                .border_color(gpui::transparent_black())
                 .rounded(px(crate::theme::tokens::radius::CONTROL))
-                .when(current, |d| t.in_use_tile().on(d))
+                .when(current, |d| d.border_color(ring))
                 .when(!current, |d| d.hover(move |s| lit.on(s)))
                 .child(tile);
             rows.push(

@@ -14,8 +14,7 @@ pub(super) enum MenuStep {
 /// What a menu item does (the same for a click and for Enter on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuCmd {
-    Save, SaveAs, Print, RotateRight, RotateLeft, Night, Recent, FastWheel, Clean, CleanImages, CleanPdfs, Pin, Ghost,
-    Thumbnails, Update, UpdateDaily, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
+    Save, SaveAs, Print, RotateRight, RotateLeft, Night, Clean, Pin, Update, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
     SelectAll, Find, GoTo, TextTool, Tab(usize),
 }
 
@@ -47,15 +46,9 @@ impl MenuCmd {
             RotateRight => "rotate-right",
             RotateLeft => "rotate-left",
             Night => "moon",
-            Recent => "history",
-            FastWheel => "scroll",
             Clean => "clean",
-            CleanImages | CleanPdfs => "launch",
             Pin => "pin",
-            Ghost => "fade",
-            Thumbnails => "sidebar",
             Update => "update",
-            UpdateDaily => "daily",
             Settings => "gear",
             Open | Folder => "open",
             FitWindow => "fit-page",
@@ -208,32 +201,16 @@ impl Reader {
                 item(RotateLeft, "Rotate left", "Ctrl+Shift+R", None, has_doc),
                 MenuLine::Sep,
             ]);
-            // A photo uses the wheel for zoom, and its pixels never take
-            // the PDF night palette. Keep those options on the PDF menu.
+            // What is done to this window or file now. Lasting preferences are in Settings.
+            // (night pages: PDFs only, a photo's pixels never take that palette)
             if self.t.photo.is_none() {
-                l.extend([
-                    item(Night, "Night pages", "Ctrl+I", Some(self.settings.night), true),
-                    item(FastWheel, "Faster long scrolls", "", Some(self.settings.fast_wheel), true),
-                    MenuLine::Sep,
-                ]);
+                l.push(item(Night, "Night pages", "Ctrl+I", Some(self.settings.night), true));
             }
             l.extend([
-                item(Recent, "Show recent files", "", Some(self.settings.recent), true),
                 item(Clean, "Clean view", "Ctrl+Shift+F", Some(self.clean), true),
-            ]);
-            if self.t.doc.is_none() {
-                l.push(item(CleanImages, "Open images in clean view", "", Some(self.settings.clean_images), true));
-            }
-            if self.t.photo.is_none() {
-                l.push(item(CleanPdfs, "Open PDFs in clean view", "", Some(self.settings.clean_pdfs), true));
-            }
-            l.extend([
                 item(Pin, "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true),
-                item(Ghost, "Fade when pinned", "", Some(self.settings.ghost), true),
-                item(Thumbnails, if self.t.photo.is_some() { "Show image thumbnails" } else { "Show page thumbnails" }, "", Some(self.sidebar_pref().enabled), true),
                 MenuLine::Sep,
                 item(Update, "Check for updates", "", None, true),
-                item(UpdateDaily, "Check for updates daily", "", Some(self.settings.updates), true),
                 // Always the last keyboard stop, even when pinned below a short list.
                 item(Settings, "Settings…", "Ctrl+,", None, true),
             ]);
@@ -290,16 +267,9 @@ impl Reader {
             RotateRight => self.rotate(1, cx),
             RotateLeft => self.rotate(-1, cx),
             Night => self.toggle_setting(settings_ui::Key::Night, cx),
-            Recent => self.toggle_setting(settings_ui::Key::Recent, cx),
-            FastWheel => self.toggle_setting(settings_ui::Key::FastWheel, cx),
             Clean => self.toggle_clean(cx),
-            CleanImages => self.toggle_setting(settings_ui::Key::CleanImages, cx),
-            CleanPdfs => self.toggle_setting(settings_ui::Key::CleanPdfs, cx),
             Pin => self.toggle_pin(cx),
-            Ghost => self.toggle_setting(settings_ui::Key::Ghost, cx),
-            Thumbnails => self.toggle_setting(settings_ui::Key::Thumbnails, cx),
             Update => self.check_updates(false, cx),
-            UpdateDaily => self.toggle_setting(settings_ui::Key::Daily, cx),
             Settings => self.open_settings(window, cx),
             Open => self.ask_open(window, cx),
             FitWindow => self.set_fit(Fit::Page, cx),
