@@ -25,8 +25,9 @@ The Windows binaries are unsigned. Download them from this project's GitHub Rele
 
 **Updating Skyleaf** — Choose **More → Check for updates → Install and restart**.
 Skyleaf downloads the ZIP, checks it against the SHA-256 file from the same GitHub release
-and reopens your files after installation. It prompts you to save PDF edits first.
-Automatic checks run daily. Change **Check for updates daily** in the More menu.
+and reopens your files after installation. It prompts you to save PDF edits first. With several
+windows open, the new version starts once you have closed them all.
+Automatic checks run daily. Change **Check for updates daily** in Settings → About.
 Installation from the app requires Windows 10 version 1803 or later and a writable folder.
 If the app cannot write to its folder, it offers the download page.
 
@@ -58,7 +59,8 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
 - **Open:** the folder button or Ctrl+O, drop PDFs on the window, or "Open with → Skyleaf"
   (any PDF path on the command line: `skyleaf.exe file.pdf`). Images and PDFs open in separate windows by default.
   In **Settings > General**, choose **New window** or **New tab** independently for each.
-  Multiple files passed together in one command or drop stay together as tabs.
+  Multiple files passed together in one command or drop stay together as tabs. Files opened
+  later get their window from the Skyleaf already running, which is faster and takes less memory.
 - **Tabs:** one open document shows its name in the centre of the title row. A second document
   brings up the tab strip there. Ctrl+Tab / Ctrl+Shift+Tab switch tabs. Ctrl+W, a middle click
   or the × closes a tab. In tab mode, reopening a file in the same window selects its tab.
@@ -72,13 +74,12 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   number in the bottom bar (or Ctrl+G) to type the page to go to. Each PDF reopens where you left
   it (`%APPDATA%\Skyleaf\positions.txt`).
 - **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
-  normal as soon as it pauses or turns the other way; ⋯ → Faster long scrolls turns it off.
+  normal as soon as it pauses or turns the other way. Settings → Reading turns it off.
 - **Clean view** — Press Ctrl+Shift+F or choose **Clean view** from ⋯. The window closes around
   the page. Drag an edge or corner to scale the paper as you resize. A tall page scrolls
   inside the monitor's working height, and you can keep scrolling into the next page.
   Press Esc or Ctrl+Shift+F to return to the previous window. In **Settings > General**, set
-  **Open images in clean view** and **Open PDFs in clean view** independently. The ⋯ menu
-  also has the switch for the current file type. A new file in a free clean window uses the
+  **Open images in clean view** and **Open PDFs in clean view** independently. A new file in a free clean window uses the
   largest complete page or photo that fits above the taskbar. Small photos stay at their native size.
 - **Clean view controls** — Drag the photo to move a non-maximized window, even when zoomed.
   Shift+drag pans the photo. Alt+drag moves a PDF window. Press **F10** for the menu.
@@ -92,7 +93,7 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   or a maximized window, every page fills the width. Scroll through the pages in one
   continuous column. Drag out of the zone or restore the window to return to the paper shape.
 - **Pin on top** — Press Ctrl+Shift+T, click the pin on the grip, or choose **Pin on top**
-  from ⋯. Turn on **Fade when pinned** to fade the paper when the pointer leaves. It returns
+  from ⋯. Turn on **Fade when pinned** in Settings → Appearance to fade the paper when the pointer leaves. It returns
   to full opacity when you point to the paper or thumbnails, move or resize the reader,
   or open a dialog. Set **Pinned opacity** in Settings → Appearance to choose 50–90%.
 - **Thumbnails:** every window starts with its column closed. Move to the left edge to peek.
@@ -126,11 +127,12 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   the theme's own shades; printing is never affected.
 - **Recent files** lists images and PDFs on the start screen. Press Up or Down to select a file,
   Enter to open it, or Delete to remove it from the list without touching the file. Tab moves
-  between the actions. **Clear** empties the list. **Show recent files** in ⋯ turns it on again.
+  between the actions. **Clear** empties the list. **Show recent files** in Settings → General turns it on again.
 - **Size:** Ctrl + wheel zooms around the pointer, a tenth a notch, at once. Ctrl + / Ctrl − and
   the "− 100% +" bar at the bottom glide through the zoom steps (a click on the percentage =
   actual size). Ctrl+0 (or Ctrl+1) actual size, Ctrl+9 (or Ctrl+2) fit page. A window opens as
-  tall as the screen, centred, as wide as the whole first page (or the photo) needs.
+  tall as the screen, centred, as wide as the whole first page (or the photo) needs. Page Up,
+  Page Down and Space go from page to page where a whole page fits.
 - **Default PDF zoom:** choose **Fit page**, **Fit width** or **As last time** in Settings →
   Reading. The first two also apply to the current PDF in normal view.
 - **Find:** the magnifier or Ctrl+F. Results come as you type, all of them highlighted, the current

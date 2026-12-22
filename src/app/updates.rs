@@ -10,6 +10,9 @@ use crate::update::{self, Release};
 const TICK: Duration = Duration::from_secs(60 * 60);
 const DAY: u64 = 24 * 60 * 60;
 
+/// The new version is in place: every window of this Skyleaf still runs the old one.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
 pub(super) enum UpdateState {
     Checking,
     UpToDate,
@@ -91,7 +94,7 @@ impl Reader {
         }
         self.update_seq += 1;
         let seq = self.update_seq;
-        if self.update_installed {
+        if INSTALLED.load(Ordering::Relaxed) {
             if !auto {
                 self.update = Some(UpdateCard::new(UpdateState::Installed, seq));
                 self.focus_update = true;
@@ -254,8 +257,9 @@ impl Reader {
                             Step::Done(Ok(())) => {
                                 u.key = None;
                                 r.installing_update = false;
-                                r.update_installed = true;
-                                if r.printing || r.ask_save.is_some() {
+                                INSTALLED.store(true, Ordering::Relaxed);
+                                // (other windows are left as they are: they may hold unsaved work)
+                                if r.printing || r.ask_save.is_some() || super::readers(cx).len() > 1 {
                                     u.state = UpdateState::Installed;
                                     cx.notify();
                                     return false;
@@ -520,7 +524,7 @@ impl Reader {
             UpdateState::Installed => {
                 card = card
                     .child(title("The update is installed".into()))
-                    .child(line("Close Skyleaf and open it again to use the new version.".into()))
+                    .child(line("Close all Skyleaf windows and open it again to use the new version.".into()))
                     .child(row().justify_end().child(self.card_button("upd-ok", "OK", t, cx, Choice::Close)));
             }
             UpdateState::Restarting => {

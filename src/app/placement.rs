@@ -1,19 +1,20 @@
-//! The last deliberate move is shared by independent viewer processes. Never
+//! The last deliberate move is shared by all windows, also of other processes. Never
 //! learn a position from document fitting, zoom animations or a closing window.
 use super::clean::paper_window::{arranged, client_rect};
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint, MONITOR_DEFAULTTONULL};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, WM_EXITSIZEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, WM_EXITSIZEMOVE, WM_NCDESTROY};
 
 type Origin = (i32, i32);
 
-// One reader per process. A different viewer can update the shared file without
-// affecting this window while browsing its folder.
+// Each window keeps its own corner: moving one can update the shared file without
+// affecting another while it browses its folder.
 thread_local! {
-    static ORIGIN: Cell<Option<Origin>> = const { Cell::new(None) };
+    static ORIGINS: RefCell<HashMap<isize, Origin>> = RefCell::default();
 }
 
 fn parse(s: &str) -> Option<Origin> {
@@ -23,21 +24,19 @@ fn parse(s: &str) -> Option<Origin> {
 }
 
 pub(super) fn load() -> Option<Origin> {
-    let p = crate::profile::path("window.txt")
+    crate::profile::path("window.txt")
         .and_then(|file| std::fs::read_to_string(file).ok())
         .and_then(|s| parse(&s))
-        .filter(|&(x, y)| !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid());
-    ORIGIN.set(p);
-    p
+        .filter(|&(x, y)| !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid())
 }
 
-pub(super) fn origin() -> Option<Origin> {
-    ORIGIN.get()
+pub(super) fn origin(hwnd: isize) -> Option<Origin> {
+    ORIGINS.with(|o| o.borrow().get(&hwnd).copied())
 }
 
 /// Use the same monitor and scale for the opening size and native placement.
-pub(super) fn work() -> Option<((f32, f32, f32, f32), f32)> {
-    let (x, y) = origin()?;
+pub(super) fn work(origin: Option<Origin>) -> Option<((f32, f32, f32, f32), f32)> {
+    let (x, y) = origin?;
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return None; }
@@ -49,7 +48,11 @@ pub(super) fn work() -> Option<((f32, f32, f32, f32), f32)> {
     Some(((r.left as f32 / s, r.top as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s), s))
 }
 
-pub(super) fn watch(hwnd: HWND) {
+/// Follows a window from the corner it opened at.
+pub(super) fn watch(hwnd: HWND, origin: Option<Origin>) {
+    if let Some(origin) = origin {
+        ORIGINS.with(|o| o.borrow_mut().insert(hwnd.0 as isize, origin));
+    }
     // No pointers or borrowed GPUI state. Windows removes the subclass with its HWND.
     unsafe { let _ = SetWindowSubclass(hwnd, Some(moved), 1, 0); }
 }
@@ -58,10 +61,13 @@ unsafe extern "system" fn moved(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: u
     if msg == WM_EXITSIZEMOVE && !unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() }
         && !arranged(hwnd) && let Some(r) = client_rect(hwnd)
         && r.right > r.left && r.bottom > r.top {
-        ORIGIN.set(Some((r.left, r.top)));
+        ORIGINS.with(|o| o.borrow_mut().insert(hwnd.0 as isize, (r.left, r.top)));
         if let Some(file) = crate::profile::path("window.txt") {
             let _ = crate::profile::update(&file, |_| (format!("{} {}\n", r.left, r.top), ()));
         }
+    }
+    if msg == WM_NCDESTROY {
+        ORIGINS.with(|o| o.borrow_mut().remove(&(hwnd.0 as isize)));
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }

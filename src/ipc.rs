@@ -1,5 +1,4 @@
-//! The first reader accepts files configured to open as tabs. Other file types
-//! keep their own process and window.
+//! The first reader takes the files opened later, for a window or a tab of its own.
 //!
 //! The running copy owns a hidden message-only window; a new copy finds it, hands over the
 //! path with WM_COPYDATA, lets it come to the front and exits. A named mutex settles two copies
@@ -10,6 +9,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
@@ -36,6 +36,12 @@ const MAX_UNITS: usize = 32_767;
 pub type Request = Option<PathBuf>;
 
 static SENDER: OnceLock<flume::Sender<Request>> = OnceLock::new();
+static ACCEPTING: AtomicBool = AtomicBool::new(true);
+
+/// Refuse files while closing: whoever sends one then shows it.
+pub fn accept(on: bool) {
+    ACCEPTING.store(on, Ordering::SeqCst);
+}
 
 fn skipped() -> bool {
     // An explicitly named test channel stays isolated from the normal reader even when the
@@ -214,7 +220,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe { std::slice::from_raw_parts(ptr, data.cbData as usize / 2) }
         };
         let Some(path) = request(units) else { return LRESULT(0) };
-        let taken = SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
+        let taken = ACCEPTING.load(Ordering::SeqCst) && SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
         return LRESULT(taken as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

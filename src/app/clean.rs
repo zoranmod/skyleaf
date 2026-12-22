@@ -28,7 +28,7 @@ const GRIP_ZONE: f32 = 56.0;
 const BAR_SHOWS: Duration = Duration::from_millis(1200);
 /// The scroll bar fades out over the last part of that (Preview's, about a second in all).
 pub(super) const BAR_FADE: Duration = Duration::from_millis(240);
-fn work_area(hwnd: HWND) -> Option<RECT> {
+pub(super) fn work_area(hwnd: HWND) -> Option<RECT> {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -216,7 +216,7 @@ impl Reader {
         let to = if animate || docked {
             sheet.at(paper.0, paper.1, pb.w, work)
         } else {
-            sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin())
+            sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin(self.hwnd))
         };
         self.clean_float_width = width(to) as f32 / self.scale;
         self.clean_undocking = false;
@@ -279,7 +279,7 @@ impl Reader {
             && self.t.doc_id != before.doc && !before.arranged
             && before.placement.showCmd != SW_MAXIMIZE.0 as u32
             && self.paper_window.as_ref().is_some_and(|w| !w.shell_owns())
-            && let Some((x, y)) = super::placement::origin() {
+            && let Some((x, y)) = super::placement::origin(self.hwnd) {
             let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool() {
                 let work = m.rcWork;
@@ -518,7 +518,7 @@ impl Reader {
                 .or_else(|| self.t.layout.as_ref().map(|(_, l)| l.page_at(self.t.scroll.1.floor() as i32))).unwrap_or(0);
             if let (Some((_, sheet)), Some(work)) = (self.paper_geometry(page), work_area(hwnd)) {
                 self.clean_padding = (0, 0);
-                let target = sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin());
+                let target = sheet.opening(work, self.photo_native_size().map(|(w, _)| w as i32), super::placement::origin(self.hwnd));
                 self.clean_float_width = width(target) as f32 / self.scale;
                 native.paper(Some(sheet));
                 self.opening_paper = Some(OpeningPaper { doc: self.t.doc_id, target,

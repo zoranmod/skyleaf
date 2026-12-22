@@ -10,6 +10,10 @@ use windows::core::{HSTRING, s};
 
 pub(super) type FAnnot = *mut c_void;
 
+/// How many windows' PDF threads use PDFium. It is one library with one state in the process:
+/// set up with the first of them, and taken down only with the last.
+static USERS: Mutex<usize> = Mutex::new(0);
+
 // If even one symbol is missing, drop the module without initialising PDFium.
 struct Module(HMODULE);
 
@@ -50,7 +54,11 @@ macro_rules! pdfium_api {
                     $($field: resolve!(module, $symbol, $signature),)+
                     _module: module,
                 };
-                unsafe { init() };
+                let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
+                if *users == 0 {
+                    unsafe { init() };
+                }
+                *users += 1;
                 Ok(api)
             }
         }
@@ -152,6 +160,10 @@ pdfium_api! {
 
 impl Drop for Api {
     fn drop(&mut self) {
-        unsafe { (self.destroy)() };
+        let mut users = USERS.lock().unwrap_or_else(|e| e.into_inner());
+        *users -= 1;
+        if *users == 0 {
+            unsafe { (self.destroy)() };
+        }
     }
 }

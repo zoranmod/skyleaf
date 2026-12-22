@@ -1613,6 +1613,7 @@ impl Drop for Worker {
 }
 
 enum Task {
+    Quit,
     BatchPrint(Box<dyn FnOnce(Option<&Api>) + Send>),
     Close(u64),
     Release(u64),
@@ -1652,6 +1653,52 @@ fn send_form(tx: &flume::Sender<Msg>, doc: u64, out: FormOut, recent: &mut VecDe
     }
 }
 
+/// PDFium may be in use by one thread at a time in the whole process, and every window has a PDF
+/// thread of its own. They take turns, a task each, in the order they came: a window drawing
+/// many tiles must not keep another one waiting (a plain mutex would let it).
+#[derive(Default)]
+struct Turns {
+    /// (the next ticket to hand out, the ticket whose turn it is)
+    state: Mutex<(u64, u64)>,
+    moved: Condvar,
+}
+
+static ENGINE: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(Turns::default);
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn take(&self) -> Turn<'_> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = s.0;
+        s.0 += 1;
+        while s.1 != ticket {
+            s = self.moved.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+        self.0.moved.notify_all();
+    }
+}
+
+/// A file still in the cloud (iCloud, OneDrive) comes down as it is read. That is done before
+/// taking the turn, so the other windows go on meanwhile.
+fn fetch(path: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
+    let cloud = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+    if std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & cloud != 0)
+        && let Ok(file) = File::open(path)
+    {
+        let _ = std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, file), &mut std::io::sink());
+    }
+}
+
 fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
     let api = Api::load(&dll_dir);
     trace::mark("pdfium loaded");
@@ -1670,7 +1717,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 for k in std::mem::take(&mut s.forget) {
                     recent.retain(|(r, _)| *r != k);
                 }
-                if s.quit { return; }
+                if s.quit { break Task::Quit; }
                 // edits and saves first, in order (a document closing keeps its last save)
                 if let Some((d, op)) = s.forms.pop_front() {
                     break match op {
@@ -1723,7 +1770,16 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 };
             }
         };
+        if let Task::Open(_, path, _) = &task {
+            fetch(path);
+        }
+        let _turn = ENGINE.take();
         match task {
+            // (the documents close within this window's turn, then its hold on PDFium)
+            Task::Quit => {
+                docs.clear();
+                return;
+            }
             Task::BatchPrint(task) => task(api.as_ref().ok()),
             Task::Close(id) => {
                 docs.remove(&id);
@@ -1969,6 +2025,41 @@ pub(crate) mod tests {
             .current_dir(&root)
             .status();
         assert!(path.exists(), "{} is missing and `python tools/make_test_pdf.py target/testpdf` didn't make it ({status:?})", path.display());
+    }
+
+    /// Every window has a PDF thread; PDFium must see them one at a time, and stay set up while
+    /// any of them is left.
+    #[test]
+    fn windows_share_pdfium_without_disturbing_each_other() {
+        let _one = PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let file = root.join("target/testpdf/text.pdf");
+        fixtures(&file);
+        let window = |pages: std::ops::Range<u32>| {
+            let w = Worker::start(root.join("vendor/pdfium"), false);
+            w.open(1, file.clone(), None);
+            w.with(|s| s.thumbs.extend(pages.map(|p| (1, p, 140, 198, 0))));
+            w
+        };
+        let next = |w: &Worker| loop {
+            match w.rx.recv_timeout(Duration::from_secs(20)).expect("no answer") {
+                Msg::Thumb { page, image, .. } => return (page, image.as_bytes(0).unwrap().to_vec()),
+                Msg::ThumbFailed { page, .. } => panic!("page {page} failed"),
+                _ => {}
+            }
+        };
+        let alone = window(0..30);
+        let expected: HashMap<_, _> = (0..30).map(|_| next(&alone)).collect();
+        drop(alone);
+        let mut windows: Vec<_> = (0..5).map(|_| window(0..30)).collect();
+        for i in 0..30 {
+            // Windows close in the middle of it, their threads still at work.
+            if i % 10 == 5 { windows.pop(); }
+            for w in &windows {
+                let (page, bytes) = next(w);
+                assert!(expected[&page] == bytes, "page {page} differs");
+            }
+        }
     }
 
     /// A one-page PDF (200 × 100 pt) with a black square at (20, 20)–(70, 70) in PDF coordinates.

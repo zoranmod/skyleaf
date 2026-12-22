@@ -98,11 +98,12 @@ pub struct Settings {
     pub update_checked: u64,
     /// A version the user chose to skip (not offered by the daily check).
     pub update_skip: String,
+    saved: Saved,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new() }
+        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new(), saved: Saved::default() }
     }
 }
 
@@ -110,10 +111,15 @@ fn file() -> Option<PathBuf> {
     crate::profile::path("settings.txt")
 }
 
-// Each process owns one reader. Keep its last local values so closing an older
-// window cannot undo preferences edited in another process.
-thread_local! {
-    static LOCAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+/// What this window last read or wrote. Each window has its own settings, so that closing an
+/// older one cannot undo preferences changed in another.
+#[derive(Clone, Debug, Default)]
+pub struct Saved(std::cell::RefCell<Option<String>>);
+
+impl PartialEq for Saved {
+    fn eq(&self, _: &Self) -> bool {
+        true // (not a preference)
+    }
 }
 
 fn merge_settings(previous: &str, local: &str, disk: &str) -> String {
@@ -159,14 +165,11 @@ impl Settings {
     /// adopted value, so toggling it back in this window can still be saved.
     pub fn refresh_opening(&mut self) {
         let Some(text) = file().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
-        LOCAL.with(|local| {
-            let mut saved = local.borrow_mut();
-            let Some(last) = saved.as_mut() else { return };
-            if *last == text { return; }
-            let mut previous = Settings::parse(last);
-            self.sync_opening(&mut previous, &Settings::parse(&text));
-            *last = previous.text();
-        });
+        let Some(last) = self.saved.0.borrow().clone() else { return };
+        if last == text { return; }
+        let mut previous = Settings::parse(&last);
+        self.sync_opening(&mut previous, &Settings::parse(&text));
+        self.saved.0.replace(Some(previous.text()));
     }
 
     fn sync_opening(&mut self, last: &mut Self, disk: &Self) {
@@ -272,7 +275,7 @@ impl Settings {
 
     pub fn load() -> Settings {
         let s = file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| Settings::parse(&t)).unwrap_or_default();
-        LOCAL.with(|last| last.replace(Some(s.text())));
+        s.saved.0.replace(Some(s.text()));
         s
     }
 
@@ -280,14 +283,14 @@ impl Settings {
     pub fn save(&self) -> bool {
         let Some(f) = file() else { return false };
         let local = self.text();
-        if LOCAL.with(|last| last.borrow().as_ref() == Some(&local)) { return true; }
+        if self.saved.0.borrow().as_ref() == Some(&local) { return true; }
         if crate::profile::update(&f, |disk| {
-            let merged = LOCAL.with(|last| merge_settings(last.borrow().as_deref().unwrap_or(""), &local, disk));
+            let merged = merge_settings(self.saved.0.borrow().as_deref().unwrap_or(""), &local, disk);
             (merged, ())
         }).is_err() {
             return false;
         }
-        LOCAL.with(|last| last.replace(Some(local)));
+        self.saved.0.replace(Some(local));
         true
     }
 }
@@ -417,7 +420,7 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into() };
+            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into(), saved: Saved::default() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");

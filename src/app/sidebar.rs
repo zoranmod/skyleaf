@@ -147,10 +147,15 @@ impl Reader {
             return;
         }
         let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
-        let (w0, h) = self.opened_size;
+        let (w0, h0) = self.opened_size;
+        // (a start window, or one that asked for a password, grows to the screen's height)
+        let h = match super::clean::work_area(windows::Win32::Foundation::HWND(self.hwnd as *mut _)) {
+            Some(work) if self.compact => (work.bottom - work.top) as f32 / scale,
+            _ => h0,
+        };
         // (clean view shapes the window itself; a window sized by hand meanwhile stays as it is)
         let client = (self.win.0, self.win.1 + self.top_h());
-        if self.clean || (client.0 - w0).abs() > 4.0 || (client.1 - h).abs() > 4.0 {
+        if self.clean || (client.0 - w0).abs() > 4.0 || (client.1 - h0).abs() > 4.0 {
             self.size_to_doc = false;
             return;
         }
@@ -163,7 +168,7 @@ impl Reader {
         let Some(OpeningSize { width: w, short_height: client_h }) =
             content.opening_size(h, scale, self.t.rot, self.normal_title_h(), column) else { return };
         self.size_to_doc = false;
-        if (w - w0).abs() < 8.0 && client_h.is_none_or(|ch| (ch - h).abs() < 8.0) {
+        if !std::mem::take(&mut self.compact) && (w - w0).abs() < 8.0 && client_h.is_none_or(|ch| (ch - h).abs() < 8.0) {
             return;
         }
         // The size the window really gets comes back (see `fit_reported`): it is the size it
@@ -172,7 +177,7 @@ impl Reader {
         self.fitted = Some(rx);
         let (hwnd, client_w) = (self.hwnd, (w * scale).round() as i32);
         let client_h = client_h.map(|ch| (ch * scale).round() as i32);
-        let origin = super::placement::origin();
+        let origin = super::placement::origin(self.hwnd);
         // (from a thread of its own: sized from inside GPUI's handling, the new size is lost)
         std::thread::spawn(move || unsafe {
             use windows::Win32::Foundation::{HWND, RECT};

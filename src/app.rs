@@ -634,6 +634,12 @@ pub struct Reader {
     print_shown: bool,
     /// The window has not yet been fitted to the first document's page (once, until sized by the user).
     size_to_doc: bool,
+    /// The window opened small (the start screen, or a password to ask for): its first document
+    /// takes the screen's height.
+    compact: bool,
+    /// The corner it opened at (where a window was last put), and when it was last in front.
+    first_origin: Option<(i32, i32)>,
+    last_active: Instant,
     /// The fitted window's real size, on its way back from the thread that sized it.
     fitted: Option<flume::Receiver<(i32, i32)>>,
     focus: FocusHandle,
@@ -771,8 +777,6 @@ pub struct Reader {
     restart_paths: Vec<PathBuf>,
     /// The update's files are being swapped: the window can't close and the card can't cancel.
     installing_update: bool,
-    /// An update was installed while this copy runs (it starts with the next start).
-    update_installed: bool,
     update_focus: FocusHandle,
     focus_update: bool,
     pending_opens: Vec<PathBuf>,
@@ -831,11 +835,13 @@ struct Opening {
     positions: Positions,
     first_pdf: Option<Msg>,
     sized: bool,
+    compact: bool,
+    origin: Option<(i32, i32)>,
 }
 
 impl Reader {
     fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, opening: Opening) -> Self {
-        let Opening { path, settings, print_paths, positions, first_pdf, sized } = opening;
+        let Opening { path, settings, print_paths, positions, first_pdf, sized, compact, origin } = opening;
         let print_only = print_paths.is_some();
         let clean_start = !print_only && settings.start_clean(path.as_deref());
         let focus = cx.focus_handle();
@@ -875,6 +881,9 @@ impl Reader {
             }
         }).detach();
         cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.last_active = Instant::now();
+            }
             if window.is_window_active() && this.t.photo.is_some() && this.t.opening.is_none()
                 && let Some(worker) = &this.photo_worker {
                 worker.refresh_folder(this.t.doc_id);
@@ -925,6 +934,9 @@ impl Reader {
             opened_size: (initial.width.into(), initial.height.into()),
             print_shown: false,
             size_to_doc: !print_only && !sized,
+            compact,
+            first_origin: origin,
+            last_active: Instant::now(),
             fitted: None,
             focus,
             worker,
@@ -1018,7 +1030,6 @@ impl Reader {
             restart_after_close: false,
             restart_paths: vec![],
             installing_update: false,
-            update_installed: false,
             update_focus: cx.focus_handle(),
             focus_update: false,
             pending_opens: vec![],
@@ -1228,16 +1239,18 @@ impl Reader {
 
     // ---- documents -------------------------------------------------------------------------
 
-    pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Opens a file in a tab here, or in a window of its own (then true), as Settings say.
+    pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         self.refresh_opening();
         let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
         if occupied && self.settings.separate_window(&path) {
-            let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
-                .arg("--new-window").arg(&path).spawn());
-            if result.is_ok() { return; }
-            self.show_toast("Couldn't open a new window. Opening a tab instead.".into(), cx);
+            let from = cx.weak_entity();
+            // (once this window's own update is over)
+            cx.defer(move |cx| open_window(Some(path), Some(from), cx));
+            return true;
         }
         self.open_tab(path, cx);
+        false
     }
 
     fn modal_open(&self) -> bool {
@@ -4465,7 +4478,7 @@ impl Render for Reader {
         }
         if self.hwnd == 0 && let Some(hwnd) = backdrop::hwnd(window) {
             self.hwnd = hwnd.0 as isize;
-            placement::watch(hwnd);
+            placement::watch(hwnd, self.first_origin);
         }
         if self.focus_save {
             self.focus_save = false;
@@ -5107,27 +5120,95 @@ impl Reader {
     }
 }
 
-/// Files handed over by another Skyleaf (opened from Explorer while this one runs) open in tabs
-/// here, and the window comes to the front.
-pub fn listen(window: gpui::WindowHandle<Reader>, inbox: flume::Receiver<crate::ipc::Request>, cx: &mut App) {
+// ---- several windows in one Skyleaf --------------------------------------------------------
+//
+// Starting the graphics driver takes most of a start (about 0.2 s) and of the memory. A file
+// opened while Skyleaf runs is therefore handed to it and gets a window there.
+
+thread_local! {
+    /// Windows on their way (their file's size is being read): Skyleaf stays for them.
+    static COMING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How long a new window waits for its file's dimensions, to open at the right size at once.
+const SIZE_WAIT: Duration = Duration::from_millis(120);
+
+fn readers(cx: &App) -> Vec<gpui::WindowHandle<Reader>> {
+    cx.windows().iter().filter_map(|w| w.downcast::<Reader>()).collect()
+}
+
+/// The reader window used last.
+fn front(cx: &App) -> Option<gpui::WindowHandle<Reader>> {
+    readers(cx).into_iter().max_by_key(|w| w.read(cx).ok().map(|r| r.last_active))
+}
+
+/// Files handed over by another Skyleaf (opened from Explorer while this one runs) open in a
+/// window or a tab here, as Settings say, and it comes to the front.
+pub fn listen(inbox: flume::Receiver<crate::ipc::Request>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        while let Ok(first) = inbox.recv_async().await {
-            let mut batch = vec![first];
-            while let Ok(m) = inbox.try_recv() {
-                batch.push(m);
-            }
-            let alive = window.update(cx, |r, window, cx| {
-                r.refresh_opening();
-                for p in batch.into_iter().flatten() {
-                    r.open_tab(p, cx);
-                }
-                window.activate_window();
-                cx.notify();
-            });
-            if alive.is_err() {
+        while let Ok(request) = inbox.recv_async().await {
+            if cx.update(|cx| take_request(request, cx)).is_err() {
                 break;
             }
         }
+    })
+    .detach();
+}
+
+pub fn take_request(path: crate::ipc::Request, cx: &mut App) {
+    let Some(window) = front(cx) else {
+        open_window(path, None, cx);
+        return;
+    };
+    let _ = window.update(cx, |r, window, cx| {
+        if !path.is_some_and(|p| r.open(p, cx)) {
+            window.activate_window();
+        }
+        cx.notify();
+    });
+}
+
+/// Whether Skyleaf has nothing left to show: no window, and none coming.
+pub fn finished(cx: &App) -> bool {
+    cx.windows().is_empty() && COMING.get() == 0
+}
+
+/// A window of its own for `path` in this process. If Windows refuses it, the file opens in a
+/// tab of `from`.
+fn open_window(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reader>>, cx: &mut App) {
+    COMING.set(COMING.get() + 1);
+    let settings = Settings::load();
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
+    let photo = path.as_deref().is_some_and(crate::photo::is_photo);
+    let worker = Worker::start(exe_dir, photo);
+    if let Some(p) = path.as_ref().filter(|_| !photo) {
+        worker.open(1, p.clone(), None);
+    }
+    let first_photo = path.as_deref().filter(|_| photo).map(|p| Reader::first_photo(p, &settings));
+    cx.spawn(async move |cx| {
+        let until = Instant::now() + SIZE_WAIT;
+        while path.is_some() && Instant::now() < until
+            && first_photo.as_ref().map_or(worker.rx.is_empty(), |p| p.first_size().is_none())
+        {
+            cx.background_executor().timer(Duration::from_millis(3)).await;
+        }
+        let _ = cx.update(|cx| {
+            COMING.set(COMING.get().saturating_sub(1));
+            match new_window(cx, worker, first_photo, path.clone(), settings, None) {
+                Some(window) => {
+                    let _ = window.update(cx, |_, w, _| w.activate_window());
+                }
+                None => {
+                    let shown = from.zip(path).and_then(|(r, p)| r.update(cx, |r, cx| {
+                        r.show_toast("Couldn't open a new window. Opening a tab instead.".into(), cx);
+                        r.open_tab(p, cx);
+                    }).ok());
+                    if shown.is_none() && finished(cx) {
+                        cx.quit();
+                    }
+                }
+            }
+        });
     })
     .detach();
 }
@@ -5157,6 +5238,9 @@ pub(crate) fn work_area() -> Option<(f32, f32, f32, f32)> {
     (w > 0.0 && h > 0.0).then(|| (r.left as f32 / scale, r.top as f32 / scale, w / scale, h / scale))
 }
 
+/// The start screen's window (logical px): room for its recent files.
+const START: (f32, f32) = (920.0, 720.0);
+
 pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let print_only = print_paths.is_some();
@@ -5165,11 +5249,12 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     let positions = if print_only { Positions::default() } else { Positions::load() };
     let mut settings = settings;
     let client_origin = if print_only { None } else { placement::load() };
-    let monitor = placement::work();
+    let monitor = placement::work(client_origin);
     let work = monitor.map(|m| m.0).or_else(work_area);
     let mut first_pdf = None;
     let mut sized = false;
     let mut short = false;
+    let mut compact = false;
     let start_clean = !print_only && settings.start_clean(path.as_deref());
     if !print_only && let Some((_, _, ww, wh)) = work {
         let h = wh.round().max(320.0);
@@ -5197,6 +5282,11 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
                 sized = true;
             }
         }
+        // nothing to show yet but a few lines: not a window of the screen's whole height
+        if path.is_none() || matches!(first_pdf, Some(Msg::OpenFailed { .. })) {
+            (settings.width, settings.height) = (START.0.min(ww * 0.92), START.1.min(h));
+            (short, compact) = (true, true);
+        }
     }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
     let bounds = match work {
@@ -5206,7 +5296,7 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     // (it opens as a window, never maximized: a maximized window showed pages full-screen and
     // enlarged; the user maximizes it when they want to)
     let wait_for_content = start_clean && path.is_some();
-    let opening = Opening { path, settings, print_paths, positions, first_pdf, sized };
+    let opening = Opening { path, settings, print_paths, positions, first_pdf, sized, compact, origin: client_origin };
     let handle = cx
         .open_window(
             WindowOptions {

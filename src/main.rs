@@ -77,10 +77,10 @@ fn main() {
     let mut paths: Vec<PathBuf> = files.into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
-    // A selection given in one invocation stays together. Independent launches
-    // can have their own process, keeping PDFium on one thread per process.
+    // A file is handed to the Skyleaf that runs, which opens a window or a tab for it. A
+    // selection given in one invocation stays together: where files get windows, in its own.
     let settings = settings::Settings::load();
-    let separate = force_window || paths.first().is_some_and(|p| settings.separate_window(p));
+    let separate = force_window || (paths.len() > 1 && settings.separate_window(&paths[0]));
     let inbox = if print_only { None } else { match ipc::start(&mut paths, separate) {
         ipc::Start::Forwarded => return,
         ipc::Start::First(rx) => Some(rx),
@@ -103,8 +103,17 @@ fn main() {
     application.run(move |cx: &mut App| {
         trace::mark("gpui running");
         app::bind_keys(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+        let late = inbox.clone();
+        cx.on_window_closed(move |cx| {
+            if !app::finished(cx) {
+                return;
+            }
+            // (from here on a new file starts its own Skyleaf; one just taken is still shown)
+            ipc::accept(false);
+            if let Some(request) = late.as_ref().and_then(|inbox| inbox.try_recv().ok()) {
+                ipc::accept(true);
+                app::take_request(request, cx);
+            } else {
                 cx.quit();
             }
         })
@@ -114,8 +123,8 @@ fn main() {
         if let Some(window) = window {
             app::open_more(window, paths, cx);
         }
-        if let (Some(window), Some(inbox)) = (window, inbox) {
-            app::listen(window, inbox, cx);
+        if let Some(inbox) = inbox {
+            app::listen(inbox, cx);
         }
         cx.activate(true);
         trace::mark("window created");
