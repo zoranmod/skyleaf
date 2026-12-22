@@ -1,6 +1,6 @@
 """Build the updater's ZIP and checksum from dist/stage/Skyleaf.
 
-    python tools/package.py 0.13.2
+    python tools/package.py 0.14.0
 
 Run on Windows and use the same release build for all binaries. Stage the paths listed in
 tools/package-files.txt and the notices in vendor/pdfium/licenses. Requires Python 3.11+.
