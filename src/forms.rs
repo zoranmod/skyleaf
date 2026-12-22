@@ -12,16 +12,10 @@ use std::time::{Duration, Instant};
 pub type FPage = *mut c_void;
 pub type FDoc = *mut c_void;
 
-// (all the kinds, as PDFium numbers them; not every one is named in the code)
-#[allow(dead_code)]
-pub const FIELD_PUSHBUTTON: u8 = 1;
-#[allow(dead_code)]
+// (the kinds of field, as PDFium numbers them; 1 is a button)
 pub const FIELD_CHECKBOX: u8 = 2;
-#[allow(dead_code)]
 pub const FIELD_RADIO: u8 = 3;
-#[allow(dead_code)]
 pub const FIELD_COMBO: u8 = 4;
-#[allow(dead_code)]
 pub const FIELD_LIST: u8 = 5;
 pub const FIELD_TEXT: u8 = 6;
 
@@ -361,11 +355,29 @@ impl FileStamp {
         self.volume == other.volume && self.index == other.index
     }
 
+    /// Whether this is `other` after a move. Memory cards (FAT, exFAT) number a file by its
+    /// place in the folder, so there the size and time have to do.
+    fn moved_from(self, other: Self, stable_ids: bool) -> bool {
+        if stable_ids { self == other } else { (self.volume, self.modified, self.len) == (other.volume, other.modified, other.len) }
+    }
+
     /// A view-only rotation belongs to this version, not a future photo with
     /// the same path. The token is local to the reader's position history.
     pub(crate) fn version_tag(self) -> String {
         format!("{:x}.{:x}.{:x}.{:x}", self.volume, self.index, self.modified, self.len)
     }
+}
+
+/// Whether the disk `file` is on keeps a file's number when it is moved or renamed.
+fn stable_ids(file: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+    use windows::Win32::System::SystemServices::FILE_SUPPORTS_OPEN_BY_FILE_ID;
+    let Ok(file) = std::fs::File::open(file) else { return true };
+    let mut flags = 0;
+    let known = unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, Some(&mut flags), None) }.is_ok();
+    !known || flags & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0
 }
 
 pub fn file_stamp(file: &std::fs::File) -> Option<FileStamp> {
@@ -458,6 +470,8 @@ pub(crate) fn replace_checked(
     // writer replaces it immediately after this save.
     let written = stamp(tmp).ok_or(SaveError::Changed).inspect_err(discard)?;
     if verified.is_some_and(|v| v != written) { return Err(SaveError::Changed); }
+    let stable = stable_ids(tmp);
+    let moved = |now: Option<FileStamp>, before: FileStamp| now.is_some_and(|now| now.moved_from(before, stable));
     let _guard = expected.map(SaveGuard::acquire).transpose().inspect_err(discard)?;
     let current = destination_stamp(path).inspect_err(discard)?;
     if current != expected {
@@ -484,11 +498,11 @@ pub(crate) fn replace_checked(
         if result.is_ok() {
             // External editors do not take our guard. If one won the last
             // instant before ReplaceFile, keep its version and report both.
-            if verified.is_some() && stamp(path) != Some(written) {
+            if verified.is_some() && !moved(stamp(path), written) {
                 return Err(SaveError::Other(format!(
                     "The new file changed during saving. The original is at {}.", backup.display())));
             }
-            if stamp(&backup) != expected {
+            if !expected.is_some_and(|before| moved(stamp(&backup), before)) {
                 return Err(SaveError::Other(format!(
                     "The original changed during saving. Its copy is at {}. Your edits are at {}.",
                     backup.display(), path.display())));
@@ -501,7 +515,9 @@ pub(crate) fn replace_checked(
         }
         let _ = std::fs::remove_dir(&recovery);
     }
-    result.map(|_| written).map_err(|err| {
+    // (the number it has in its new place)
+    let settled = || if stable { written } else { stamp(path).unwrap_or(written) };
+    result.map(|_| settled()).map_err(|err| {
         let e = std::io::Error::from_raw_os_error(err.code().0 & 0xffff);
         if backup.exists() {
             return SaveError::Other(format!("Windows interrupted the save. Original: {}. Edited copy: {}", backup.display(), tmp.display()));

@@ -112,7 +112,7 @@ impl Reader {
                 if file.path.to_string_lossy().starts_with("\\\\") || file.path.exists() {
                     self.open(file.path, cx);
                 } else {
-                    let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                    let name = file_name(&file.path);
                     self.show_toast(format!("{name} isn't there any more"), cx);
                     self.forget_recent(&file.key, cx);
                 }
@@ -130,9 +130,8 @@ impl Reader {
             }
             StartItem::Hide if self.visible_recent() > 0 => {
                 self.settings.recent = false;
-                self.settings.zoom = self.zoom_setting();
-                if self.settings.save() {
-                    self.show_toast("Show recent files again from the More menu".into(), cx);
+                if self.save_settings(cx) {
+                    self.show_toast("Show recent files again in Settings".into(), cx);
                 } else {
                     self.show_error("Recent files are hidden for now. Couldn’t save this setting.".into(), cx);
                 }
@@ -363,10 +362,10 @@ impl Reader {
                     .child(link("recent-hide", "Hide", "Hide recent files", Hide)),
             );
         let rows = self.recent.iter().take(n).enumerate().map(|(i, f)| {
-            let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = file_name(&f.path);
             let folder = match f.path.parent() {
                 Some(p) if p.parent().is_none() => p.to_string_lossy().into_owned(),
-                Some(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                Some(p) => file_name(p),
                 None => String::new(),
             };
             let photo = crate::photo::is_photo(&f.path);

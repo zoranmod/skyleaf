@@ -78,6 +78,25 @@ fn mixed_print_selection_sorts_by_filename_and_keeps_ties_in_shell_order() {
     assert_eq!(sort_print_paths(paths.to_vec()), [paths[1].clone(), paths[3].clone(), paths[2].clone(), paths[0].clone()]);
 }
 
+/// Windows orders "2²" and "10" in a circle. The standard sort may panic on that.
+#[test]
+fn names_that_windows_orders_in_a_circle_are_only_sorted() {
+    let mut paths: Vec<_> = (1..=40).map(|i| PathBuf::from(format!("x{i}.png"))).collect();
+    paths.extend(["x².png", "x2².png", "x①.png", "x½.png"].map(PathBuf::from));
+    let mut seed = 11u64;
+    for _ in 0..400 {
+        for i in (1..paths.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            paths.swap(i, (seed >> 33) as usize % (i + 1));
+        }
+        let mut sorted = sort_print_paths(paths.clone());
+        assert_eq!(sorted.len(), paths.len());
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), paths.len());
+    }
+}
+
 fn tiff(tag: u16) -> Vec<u8> {
     tiff_size(tag, 3, 2)
 }
@@ -183,7 +202,7 @@ fn native_decode_speed() {
     let path = PathBuf::from(std::env::var_os("SKYLEAF_BENCH_PHOTO").expect("SKYLEAF_BENCH_PHOTO"));
     let codec = wic::Codec::new().unwrap();
     let started = std::time::Instant::now();
-    let (frame, buffered) = stream::open(&codec, &path).unwrap();
+    let (frame, buffered) = stream::open_noting(&codec, &path, std::fs::File::open(&path).unwrap()).unwrap();
     let interleaved = frame.interleaved_jpeg();
     assert!(whole_fits(frame.size()));
     let pixels = codec.native(&frame, 0, || true).unwrap();
@@ -198,7 +217,7 @@ fn native_decode_speed() {
     drop(frame);
     for max in [(3533, 2112), (1920, 1080)] {
         let direct = codec.decode(&codec.open(&path).unwrap(), None, Some(max), 0).unwrap();
-        let (f, _) = stream::open(&codec, &path).unwrap();
+        let (f, _) = stream::open_noting(&codec, &path, std::fs::File::open(&path).unwrap()).unwrap();
         let actual = codec.decode(&f, None, Some(max), 0).unwrap();
         assert_eq!((actual.width, actual.height), (direct.width, direct.height));
         assert!(actual.bytes == direct.bytes, "preview differs at {max:?}");
@@ -276,7 +295,7 @@ fn buffered_jpeg_matches_wic_and_misnamed_files_still_open() {
     let mut renamed = tiff(1);
     renamed.resize(2 * 1024 * 1024, 0);
     fs::write(&path, renamed).unwrap();
-    let (frame, fast) = stream::open(&codec, &path).unwrap();
+    let (frame, fast) = stream::open_noting(&codec, &path, std::fs::File::open(&path).unwrap()).unwrap();
     assert!(!fast);
     assert_eq!(frame.size(), (3, 2));
     assert_eq!(codec.decode(&frame, None, None, 0).unwrap().bytes.len(), 24);
@@ -287,7 +306,7 @@ fn buffered_jpeg_matches_wic_and_misnamed_files_still_open() {
 fn check_streamed_image(path: &Path, size: (u32, u32), png: bool) {
     let codec = wic::Codec::new().unwrap();
     let direct = codec.open(path).unwrap();
-    let (buffered, fast) = stream::open(&codec, path).unwrap();
+    let (buffered, fast) = stream::open_noting(&codec, path, std::fs::File::open(path).unwrap()).unwrap();
     assert!(fast);
     assert_eq!(buffered.sequential_png, png);
     assert_eq!(buffered.interleaved_jpeg(), !png);

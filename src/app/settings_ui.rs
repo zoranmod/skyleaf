@@ -1,7 +1,6 @@
 //! Settings uses one stable frame across sections. The header, navigation and
 //! Done button stay put while the cards change. Preferences apply immediately.
 
-
 use gpui::{KeyDownEvent, TitlebarOptions, WeakEntity, WindowOptions};
 
 use super::*;
@@ -28,7 +27,6 @@ const TABS: [(&str, &str); 5] = [("General", "gear"), ("Reading", "book"), ("App
 pub(super) enum Key {
     Recent,
     FastWheel,
-    Thumbnails,
     CleanImages,
     CleanPdfs,
     Ghost,
@@ -107,7 +105,6 @@ fn item_icon(item: Item) -> &'static str {
             Key::CleanImages | Key::CleanPdfs => "clean",
             Key::Recent => "history",
             Key::FastWheel => "scroll",
-            Key::Thumbnails => "sidebar",
             Key::Night => "moon",
             Key::Ghost => "fade",
             Key::Daily => "daily",
@@ -246,7 +243,6 @@ const DESCRIPTIONS: [&str; 5] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Snap {
     kind: theme::Kind,
-    glass: bool,
     choice: Choice,
     windows: bool,
     images: bool,
@@ -257,7 +253,7 @@ struct Snap {
     opacity: u8,
     size: u8,
     last_check: u64,
-    flags: [(Key, bool); 8],
+    flags: [(Key, bool); 7],
 }
 
 pub(super) struct SettingsWindow {
@@ -286,7 +282,7 @@ impl Reader {
     /// Opens Settings (or brings it to the front): centred on this window, on glass taken
     /// before it shows.
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_opening();
+        self.refresh_settings(cx);
         self.close_menus();
         if let Some(h) = self.settings_window
             && h.update(cx, |_, w, _| w.activate_window()).is_ok()
@@ -334,14 +330,10 @@ impl Reader {
         }
         let on = self.setting_on(key);
         let label = match key {
-            Key::CleanImages => if on { "Images open in clean view" } else { "Images open with the title bar" },
-            Key::CleanPdfs => if on { "PDFs open in clean view" } else { "PDFs open with the title bar" },
-            Key::Thumbnails => if on { "Thumbnails on" } else { "Thumbnails off" },
-            Key::Recent => if on { "Recent files on" } else { "Recent files off" },
-            Key::FastWheel => if on { "Faster long scrolls enabled" } else { "Faster long scrolls disabled" },
             Key::Night => if on { "Night pages on" } else { "Night pages off" },
             Key::Ghost => if on { "Pinned window fades" } else { "Pinned window stays opaque" },
-            Key::Daily => if on { "Daily update checks enabled" } else { "Daily update checks disabled" },
+            // (the others are only in Settings, which says "Saved" itself)
+            _ => return,
         };
         self.show_toast(label.into(), cx);
     }
@@ -356,11 +348,6 @@ impl Reader {
             }
             Item::Switch(Key::FastWheel) => {
                 self.settings.fast_wheel = !self.settings.fast_wheel;
-            }
-            Item::Switch(Key::Thumbnails) => {
-                let mut pref = self.sidebar_pref();
-                pref.enabled = !pref.enabled;
-                self.set_sidebar_pref(self.t.photo.is_some(), pref);
             }
             Item::Switch(Key::CleanImages) => self.settings.clean_images = !self.settings.clean_images,
             Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
@@ -407,13 +394,12 @@ impl Reader {
             _ => return true,
         }
         cx.notify();
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save()
+        self.save_settings(cx)
     }
 
     fn settings_snap(&self) -> Snap {
-        let keys = [Key::Recent, Key::FastWheel, Key::Thumbnails, Key::CleanImages, Key::CleanPdfs, Key::Ghost, Key::Night, Key::Daily];
-        Snap { kind: theme::kind_for(self.settings.theme, self.system_light), glass: self.glass, choice: self.settings.theme,
+        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::Ghost, Key::Night, Key::Daily];
+        Snap { kind: theme::kind_for(self.settings.theme, self.system_light), choice: self.settings.theme,
             windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
             zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
             opacity: self.settings.pin_opacity, size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
@@ -423,7 +409,6 @@ impl Reader {
         match key {
             Key::Recent => self.settings.recent,
             Key::FastWheel => self.settings.fast_wheel,
-            Key::Thumbnails => self.sidebar_pref().enabled,
             Key::CleanImages => self.settings.clean_images,
             Key::CleanPdfs => self.settings.clean_pdfs,
             Key::Ghost => self.settings.ghost,
@@ -658,15 +643,15 @@ impl Render for SettingsWindow {
         if self.reader.upgrade().is_none() {
             return div().into_any_element();
         }
-        let Snap { kind, glass, size: ui_size, last_check, flags, .. } = self.snap;
-        let t = theme::theme(kind, glass);
+        let Snap { kind, size: ui_size, last_check, flags, .. } = self.snap;
+        let t = theme::theme(kind);
         t.use_for_icons();
         // (the keys come to Settings whatever was clicked in it last)
         if window.focused(cx).is_none() {
             window.focus(&self.focus);
         }
         if self.applied_dark != Some(t.dark()) {
-            backdrop::apply(window, t.dark(), false);
+            backdrop::apply(window, t.dark());
             self.applied_dark = Some(t.dark());
         }
         // (a theme changed here: the glass is tinted again for it; transparency off: solid)
@@ -907,7 +892,6 @@ impl Render for SettingsWindow {
                             let (title, sub): (&str, &str) = match key {
                                 Key::Recent => ("Show recent files", "Keep a list on the start screen"),
                                 Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
-                                Key::Thumbnails => ("Show thumbnails", "Press F9 to show or hide the sidebar"),
                                 Key::CleanImages => ("Open images in clean view", "Show just the photo, without the title bar"),
                                 Key::CleanPdfs => ("Open PDFs in clean view", "Show just the pages, without the title bar"),
                                 Key::Ghost => ("Fade when pinned", "Lower opacity when the pointer leaves"),
@@ -1055,7 +1039,7 @@ impl Render for SettingsWindow {
             .font_family(UI_FONT)
             .text_size(px(14.0))
             .text_color(t.text)
-            .bg(if t.dark() { t.pill } else { theme::theme(kind, false).bg })
+            .bg(if t.dark() { t.pill } else { theme::theme(kind).bg })
             .when_some(self.backdrop.as_ref(), |d, b| d.child(img(b.image.clone()).absolute().top_0().left_0().w(px(b.size.0)).h(px(b.size.1.max(height)))))
             .child(column)
             // the header moves the window (not over the ×)

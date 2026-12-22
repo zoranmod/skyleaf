@@ -263,7 +263,7 @@ impl Reader {
             TextTool => self.begin_note(at, window, cx),
             Save => self.save(false, window, cx),
             SaveAs => self.save(true, window, cx),
-            Print => self.ask_print(window, cx),
+            Print => self.ask_print(cx),
             RotateRight => self.rotate(1, cx),
             RotateLeft => self.rotate(-1, cx),
             Night => self.toggle_setting(settings_ui::Key::Night, cx),
@@ -287,8 +287,8 @@ impl Reader {
     }
 
     /// Opens a menu so the keyboard is in it (`keyboard`: on its first item, as F10 does).
-    pub(super) fn focus_menu(&mut self, keyboard: bool, window: &mut Window) {
-        if self.more { self.refresh_opening(); }
+    pub(super) fn focus_menu(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.more { self.refresh_settings(cx); }
         self.menu_scroll = gpui::ScrollHandle::new();
         window.focus(&self.menu_focus);
         self.menu_key = None;

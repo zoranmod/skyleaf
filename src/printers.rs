@@ -199,8 +199,13 @@ impl Setup {
         let dm = unsafe { &*(self.mode.as_ptr() as *const DEVMODEW) };
         let end = dm.dmFormName.iter().position(|&c| c == 0).unwrap_or(dm.dmFormName.len());
         let form = String::from_utf16_lossy(&dm.dmFormName[..end]).trim().to_string();
-        let two_sided = dm.dmFields.0 & DM_DUPLEX.0 != 0 && dm.dmDuplex.0 > 1;
-        (form, two_sided)
+        (form, self.two_sided())
+    }
+
+    /// Whether it prints on both sides of the paper.
+    pub fn two_sided(&self) -> bool {
+        let dm = unsafe { &*(self.mode.as_ptr() as *const DEVMODEW) };
+        self.public_size() >= 104 && dm.dmFields.0 & DM_DUPLEX.0 != 0 && dm.dmDuplex.0 > 1
     }
 
     /// How much of the public DEVMODE the driver filled in (bytes): fields past it belong to the

@@ -1,10 +1,11 @@
-//! PDFium, loaded at run time from the pdfium.dll next to the exe, and the one thread that uses it
-//! (PDFium is not thread-safe). The window asks for tiles; this thread renders the newest wishes
-//! first, opens documents and prints, and sends the results back over a channel.
+//! PDFium, loaded at run time from the pdfium.dll next to the exe, and what Skyleaf does with a
+//! document through it. Each window has a thread of its own for this (see `worker`); PDFium is
+//! not thread-safe, so they take turns.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
+use std::cell::RefCell;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,11 +14,12 @@ use std::time::{Duration, Instant};
 use gpui::RenderImage;
 
 mod api;
+mod blocks;
 mod lettering;
 pub mod notes;
 pub use api::Api;
 
-use crate::forms::{FormInfo, MemWriter, SaveError, SaveTarget, Writer};
+use crate::forms::{FIELD_CHECKBOX, FIELD_COMBO, FIELD_LIST, FIELD_RADIO, FIELD_TEXT, FormInfo, MemWriter, SaveError, SaveTarget, Writer};
 use crate::search::{HitRects, PageHits};
 use crate::trace;
 
@@ -96,24 +98,28 @@ impl OpenError {
 struct Reader {
     file: File,
     len: u32,
+    blocks: RefCell<blocks::Blocks>,
 }
 
 unsafe extern "C" fn get_block(param: *mut c_void, pos: u32, buf: *mut u8, size: u32) -> i32 {
     if size == 0 { return 1; }
     if param.is_null() || buf.is_null() { return 0; }
     let reader = unsafe { &*(param as *const Reader) };
-    if size > reader.len.saturating_sub(pos) { return 0; }
     let out = unsafe { std::slice::from_raw_parts_mut(buf, size as usize) };
+    reader.blocks.borrow_mut().read(u64::from(reader.len), u64::from(pos), out, |at, out| read_at(&reader.file, at, out)) as i32
+}
+
+fn read_at(file: &File, pos: u64, out: &mut [u8]) -> bool {
     let mut done = 0usize;
     while done < out.len() {
-        match reader.file.seek_read(&mut out[done..], pos as u64 + done as u64) {
-            Ok(0) => return 0,
+        match file.seek_read(&mut out[done..], pos + done as u64) {
+            Ok(0) => return false,
             Ok(n) => done += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return 0,
+            Err(_) => return false,
         }
     }
-    1
+    true
 }
 
 /// PDFium keeps the input pointers until FPDF_CloseDocument. Own them from
@@ -177,7 +183,26 @@ pub struct Document<'api> {
     /// A print job is under way from `print_copy`: edits made meanwhile wait for the next job
     /// (every page and copy of one job comes from the same filled-in form).
     print_frozen: bool,
-    flattened: std::collections::HashSet<u32>,
+    flattened: HashSet<u32>,
+    geo: DestGeo,
+}
+
+/// A file opened to be read as a PDF. Opening it needs no PDFium, and can take a while on a
+/// network drive.
+pub struct Source {
+    file: File,
+    len: u32,
+    stamp: Option<crate::forms::FileStamp>,
+}
+
+impl Source {
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
+        let failed = |e: std::io::Error| OpenError::File(e.to_string());
+        let file = File::open(path).map_err(failed)?;
+        let len = u32::try_from(file.metadata().map_err(failed)?.len()).map_err(|_| OpenError::TooLarge)?;
+        let stamp = crate::forms::file_stamp(&file);
+        Ok(Self { file, len, stamp })
+    }
 }
 
 const OPEN_PAGES: usize = 12;
@@ -202,14 +227,14 @@ fn white_bitmap(w: i32, h: i32) -> Option<Vec<u8>> {
 
 impl<'api> Document<'api> {
     pub fn open(api: &'api Api, path: &Path, password: Option<&str>) -> Result<Self, OpenError> {
-        let file = File::open(path).map_err(|e| OpenError::File(e.to_string()))?;
-        let len = file.metadata().map_err(|e| OpenError::File(e.to_string()))?.len();
-        if len > u32::MAX as u64 {
-            return Err(OpenError::TooLarge);
-        }
-        let stamp = crate::forms::file_stamp(&file);
-        let reader = Box::into_raw(Box::new(Reader { file, len: len as u32 }));
-        let access = Box::into_raw(Box::new(FileAccess { len: len as u32, get_block, param: reader as *mut c_void }));
+        Self::load(api, path, Source::open(path)?, password)
+    }
+
+    /// `path`, already opened as `source`.
+    pub fn load(api: &'api Api, path: &Path, source: Source, password: Option<&str>) -> Result<Self, OpenError> {
+        let Source { file, len, stamp } = source;
+        let reader = Box::into_raw(Box::new(Reader { file, len, blocks: RefCell::default() }));
+        let access = Box::into_raw(Box::new(FileAccess { len, get_block, param: reader as *mut c_void }));
         let input = Input::File { reader, access };
         let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
         let raw = unsafe { (api.load_custom)(access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
@@ -288,6 +313,7 @@ impl<'api> Document<'api> {
             copy_stale: false,
             print_frozen: false,
             flattened: Default::default(),
+            geo: DestGeo::default(),
         }
     }
 
@@ -568,7 +594,9 @@ impl<'api> Document<'api> {
         let form = self.form;
         let notes_allowed = self.can_annotate && self.forms != 2;
         let sizes = self.pages.clone();
-        self.with_page(index, |p| unsafe {
+        // (where links point stays known: a page of contents often shares its targets)
+        let mut geo = std::mem::take(&mut self.geo);
+        let layer = self.with_page(index, |p| unsafe {
             let to = |x: f64, y: f64| {
                 let (mut dx, mut dy) = (0, 0);
                 (api.page_to_device)(p, 0, 0, sx, sy, 0, x, y, &mut dx, &mut dy);
@@ -581,7 +609,6 @@ impl<'api> Document<'api> {
             };
             let mut layer = Layer::default();
             // where a destination points: its page and how far down
-            let mut geo = DestGeo::default();
             let mut dest_target = |dest: FDest| -> Option<Target> { dest_target(api, raw, &sizes, dest, &mut geo) };
             // link annotations
             let mut pos = 0i32;
@@ -684,19 +711,21 @@ impl<'api> Document<'api> {
             }
             (api.text_close)(tp);
             layer
-        })
-        .unwrap_or_default()
+        });
+        self.geo = geo;
+        layer.unwrap_or_default()
     }
 
     /// The document's outline (its bookmarks, "Contents"), flattened in reading order with each
     /// entry's depth. Bounded (depth 8, 5000 entries, each bookmark once) against odd files.
-    pub fn outline(&self) -> Vec<OutlineItem> {
+    /// Where on its page an entry points is only estimated: see `outline_step`.
+    pub fn outline(&self, doc: u64) -> OutlineJob {
         let api = self.api;
         let mut out = vec![];
-        let mut seen = std::collections::HashSet::new();
+        let mut heights = vec![];
+        let mut seen = HashSet::new();
         // (bookmark, depth): a stack of next siblings to visit, deepest first
         let mut stack = vec![(unsafe { (api.bm_first)(self.raw, std::ptr::null_mut()) }, 0u8)];
-        let mut geo = DestGeo::default();
         let mut visited = 0;
         while let Some((bm, depth)) = stack.pop() {
             if bm.is_null() || !seen.insert(bm as usize) || out.len() >= 5000 {
@@ -729,13 +758,34 @@ impl<'api> Document<'api> {
                         dest = (api.action_dest)(self.raw, action);
                     }
                 }
-                let target = dest_target(api, self.raw, &self.pages, dest, &mut geo);
                 if !title.is_empty() {
+                    let place = dest_place(api, self.raw, &self.pages, dest);
+                    if let Some((page, Some(y))) = place {
+                        heights.push((out.len(), page, y));
+                    }
+                    let target = place.map(|(page, y)| crate::select::Target::Page { page, y: y.map(|y| plain_frac(y, self.height(page))) });
                     out.push(OutlineItem { title, depth, target });
                 }
             }
         }
-        out
+        OutlineJob { doc, items: out, heights, next: 0 }
+    }
+
+    /// Works out more of the exact places of an outline (each new page is loaded for it), for
+    /// about 10 ms. True when all are known.
+    pub fn outline_step(&mut self, job: &mut OutlineJob) -> bool {
+        let started = Instant::now();
+        while let Some(&(item, page, y)) = job.heights.get(job.next) {
+            if started.elapsed() >= Duration::from_millis(10) { return false; }
+            let y = self.geo.y_frac(self.api, self.raw, page, y, self.pages[page as usize].1.max(1.0));
+            job.items[item].target = Some(crate::select::Target::Page { page, y: Some(y) });
+            job.next += 1;
+        }
+        true
+    }
+
+    fn height(&self, page: u32) -> f32 {
+        self.pages.get(page as usize).map_or(1.0, |p| p.1.max(1.0))
     }
 
     /// The text between two carets, as it goes to the clipboard (pages joined by line breaks).
@@ -842,7 +892,7 @@ impl<'api> Document<'api> {
             }
             let kind = unsafe { (api.annot_field_type)(form, annot) };
             unsafe { (api.annot_close)(annot) };
-            if !(4..=6).contains(&kind) {
+            if !(FIELD_COMBO as i32..=FIELD_TEXT as i32).contains(&kind) {
                 return None;
             }
             let p = d.page(page)?;
@@ -876,7 +926,6 @@ impl<'api> Document<'api> {
                 use crate::forms::MOD_LBUTTON;
                 unsafe {
                     match kind {
-                        MouseKind::Move => (api.form_mouse_move)(form, p, mods, x, y),
                         MouseKind::Drag => (api.form_mouse_move)(form, p, mods | MOD_LBUTTON, x, y),
                         MouseKind::Down => {
                             (api.form_mouse_move)(form, p, mods, x, y);
@@ -885,7 +934,7 @@ impl<'api> Document<'api> {
                         MouseKind::Up => (api.form_mouse_up)(form, p, mods, x, y),
                     }
                 };
-                report_focus = kind != MouseKind::Move;
+                report_focus = true;
             }
             FormEvent::Key { vk, ch, mods } => {
                 if let Some(p) = focused_page(self) {
@@ -969,10 +1018,10 @@ impl<'api> Document<'api> {
             // a text field: changed only if its text did
             EvKind::Edit => before.is_none() || before != text_now(self),
             // a click that switched a check box or a radio button
-            EvKind::Click if matches!(out.focus, Some(Some((_, 2 | 3, _)))) => true,
+            EvKind::Click if matches!(out.focus, Some(Some((_, FIELD_CHECKBOX | FIELD_RADIO, _)))) => true,
             // a combo or list box: changed only when its choice did (opening one isn't a change)
             EvKind::Click | EvKind::Nav => {
-                matches!(out.focus, Some(Some((_, 4 | 5, _)))) && before.is_some() && before != text_now(self)
+                matches!(out.focus, Some(Some((_, FIELD_COMBO | FIELD_LIST, _)))) && before.is_some() && before != text_now(self)
             }
             EvKind::Other => false,
         };
@@ -1012,9 +1061,15 @@ impl<'api> Document<'api> {
         unsafe { FormInfo::next_timer(self.form_info?) }
     }
 
-    /// The document as it is now (the form as filled), written to `path`: into a temporary file
-    /// beside it, synced, then put in its place.
+    #[cfg(test)]
     pub fn save(&mut self, target: &SaveTarget) -> Result<(), SaveError> {
+        let written = self.write_copy(target)?;
+        self.commit(written)
+    }
+
+    /// The document as it is now (the form as filled), written into a temporary file beside its
+    /// destination. `commit` puts it there.
+    pub fn write_copy(&mut self, target: &SaveTarget) -> Result<WrittenCopy, SaveError> {
         let path = target.path(&self.path);
         let api = self.api;
         if !self.form.is_null() {
@@ -1037,20 +1092,26 @@ impl<'api> Document<'api> {
         }
         let (mut w, tmp) = Writer::create(path)?;
         let ok = unsafe { (api.save_copy)(self.raw, &mut w as *mut Writer as *mut c_void, 1) } != 0 && !w.failed && w.written > 0;
-        let done = if ok { w.finish() } else {
+        if !ok {
             drop(w);
-            Err(SaveError::Other("PDFium couldn't write the document".into()))
-        };
-        if let Err(e) = done {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SaveError::Other("PDFium couldn't write the document".into()));
+        }
+        Ok(WrittenCopy { writer: w, tmp, path: path.to_path_buf(), expected })
+    }
+
+    /// Syncs a written copy to the disk and puts it in its place. PDFium has no part in this:
+    /// other windows may use it meanwhile.
+    pub fn commit(&mut self, copy: WrittenCopy) -> Result<(), SaveError> {
+        let WrittenCopy { writer, tmp, path, expected } = copy;
+        if let Err(e) = writer.finish() {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-        let written = crate::forms::replace(&tmp, path, expected)?;
-        self.path = path.to_path_buf();
-        self.stamp = Some(written);
+        self.stamp = Some(crate::forms::replace(&tmp, &path, expected)?);
+        self.path = path;
         Ok(())
     }
-
 
     /// Draws a page into a printer's device context (vector output at the printer's resolution).
     pub fn render_to_dc(&mut self, index: u32, dc: *mut c_void, x: i32, y: i32, w: i32, h: i32, rotate: i32, gray: bool) -> bool {
@@ -1082,8 +1143,24 @@ impl Drop for Document<'_> {
     }
 }
 
+/// An outline on its way: a slice of it at a time.
+pub struct OutlineJob {
+    doc: u64,
+    items: Vec<OutlineItem>,
+    /// The entries whose height on the page the file gives: which, its page and the height.
+    heights: Vec<(usize, u32, f32)>,
+    next: usize,
+}
+
 /// Where a destination points: its page and how far down it (0..1), if the file says.
 fn dest_target(api: &Api, raw: FDoc, sizes: &[(f32, f32)], dest: FDest, geo: &mut DestGeo) -> Option<crate::select::Target> {
+    let (page, y) = dest_place(api, raw, sizes, dest)?;
+    let y = y.map(|y| geo.y_frac(api, raw, page, y, sizes[page as usize].1.max(1.0)));
+    Some(crate::select::Target::Page { page, y })
+}
+
+/// Its page and the height there, in PDF coordinates.
+fn dest_place(api: &Api, raw: FDoc, sizes: &[(f32, f32)], dest: FDest) -> Option<(u32, Option<f32>)> {
     if dest.is_null() {
         return None;
     }
@@ -1094,9 +1171,12 @@ fn dest_target(api: &Api, raw: FDoc, sizes: &[(f32, f32)], dest: FDest, geo: &mu
     let (mut hx, mut hy, mut hz) = (0, 0, 0);
     let (mut x, mut y, mut z) = (0.0f32, 0.0f32, 0.0f32);
     let ok = unsafe { (api.dest_location)(dest, &mut hx, &mut hy, &mut hz, &mut x, &mut y, &mut z) } != 0;
-    let h = sizes[page as usize].1.max(1.0);
-    let y = (ok && hy != 0).then(|| geo.y_frac(api, raw, page, y, h));
-    Some(crate::select::Target::Page { page: page as u32, y })
+    Some((page as u32, (ok && hy != 0).then_some(y)))
+}
+
+/// A height in PDF coordinates as a share of a plain page, from the top.
+fn plain_frac(y: f32, h: f32) -> f32 {
+    1.0 - (y / h).clamp(0.0, 1.0)
 }
 
 /// How far down a page (0..1, the page as shown) a height in its PDF coordinates is: through the
@@ -1104,17 +1184,17 @@ fn dest_target(api: &Api, raw: FDoc, sizes: &[(f32, f32)], dest: FDest, geo: &mu
 /// most; past that the plain proportion).
 #[derive(Default)]
 struct DestGeo {
-    pages: HashMap<i32, Option<(f32, f32)>>,
+    pages: HashMap<u32, Option<(f32, f32)>>,
 }
 
 impl DestGeo {
-    fn y_frac(&mut self, api: &Api, raw: FDoc, page: i32, y: f32, h: f32) -> f32 {
-        let plain = 1.0 - (y / h).clamp(0.0, 1.0);
+    fn y_frac(&mut self, api: &Api, raw: FDoc, page: u32, y: f32, h: f32) -> f32 {
+        let plain = plain_frac(y, h);
         if self.pages.len() >= 300 && !self.pages.contains_key(&page) {
             return plain;
         }
         let m = *self.pages.entry(page).or_insert_with(|| unsafe {
-            let p = (api.load_page)(raw, page);
+            let p = (api.load_page)(raw, page as i32);
             if p.is_null() {
                 return None;
             }
@@ -1133,6 +1213,14 @@ impl DestGeo {
             None => plain,
         }
     }
+}
+
+/// A document written beside its destination, not yet in its place.
+pub struct WrittenCopy {
+    writer: Writer,
+    tmp: PathBuf,
+    path: PathBuf,
+    expected: Option<crate::forms::FileStamp>,
 }
 
 /// One entry of the outline ("Contents").
@@ -1266,7 +1354,6 @@ enum EvKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseKind {
-    Move,
     /// Moved with the button held (selecting text in a field).
     Drag,
     Down,
@@ -1340,11 +1427,15 @@ pub struct RectsJob {
 pub struct PrintJob {
     pub doc: u64,
     pub dc: isize,
-    pub pages: Vec<u32>,
+    /// The sides to print; None is an empty one (a copy then starts on a sheet of its own).
+    pub pages: Vec<Option<u32>>,
     pub name: String,
     pub next: usize,
     pub printed: usize,
+    /// The printer took the document (`print::start`).
     pub started: bool,
+    /// The form's fields are as they were when printing began.
+    pub frozen: bool,
     pub finished: bool,
     /// Black and white (drawn in grey).
     pub gray: bool,
@@ -1399,6 +1490,8 @@ struct State {
     batch_print: VecDeque<Box<dyn FnOnce(Option<&Api>) + Send>>,
     /// Files to open, in the order asked (one per tab).
     open: VecDeque<(u64, PathBuf, Option<String>)>,
+    /// Those whose file is still coming down from the cloud.
+    fetching: HashSet<u64>,
     layers: VecDeque<(u64, u32)>,
     copy: Option<CopyJob>,
     wanted: VecDeque<TileReq>,
@@ -1412,7 +1505,7 @@ struct State {
     forget: Vec<TileKey>,
     /// Small pages wished for by the side panel (doc, page, w, h), most important first.
     thumbs: VecDeque<(u64, u32, i32, i32, u8)>,
-    outline: VecDeque<u64>,
+    outline: VecDeque<Outline>,
     close: Vec<u64>,
     /// Documents whose print dialog closed: their print copy goes.
     release: Vec<u64>,
@@ -1493,11 +1586,12 @@ impl Worker {
         self.with(|s| {
             // (an open still waiting is dropped; one under way is closed right after it)
             s.open.retain(|(id, _, _)| *id != doc);
+            s.fetching.remove(&doc);
             s.close.push(doc);
             s.wanted.retain(|r| r.key.doc != doc);
             s.layers.retain(|(d, _)| *d != doc);
             s.thumbs.retain(|t| t.0 != doc);
-            s.outline.retain(|d| *d != doc);
+            s.outline.retain(|o| o.doc() != doc);
             // Never discard the keystrokes a pending save is supposed to include.
             if !s.forms.iter().any(|(d, op)| *d == doc && matches!(op, FormOp::Save(_))) {
                 s.forms.retain(|(d, _)| *d != doc);
@@ -1553,8 +1647,8 @@ impl Worker {
     /// Asks for the document's outline.
     pub fn outline(&self, doc: u64) {
         self.with(|s| {
-            if !s.outline.contains(&doc) {
-                s.outline.push_back(doc)
+            if !s.outline.iter().any(|o| o.doc() == doc) {
+                s.outline.push_back(Outline::Start(doc))
             }
         });
     }
@@ -1564,11 +1658,12 @@ impl Worker {
         self.with(|s| s.forms.push_back((doc, FormOp::Event(ev))));
     }
 
-    /// Writes document `doc` (as filled in) to `path`.
+    /// Changes a text note of document `doc`.
     pub fn note(&self, doc: u64, change: notes::Change) {
         self.with(|s| s.forms.push_back((doc, FormOp::Note(change))));
     }
 
+    /// Writes document `doc` (as filled in) to `target`.
     pub fn save(&self, doc: u64, target: SaveTarget) {
         self.with(|s| s.forms.push_back((doc, FormOp::Save(target))));
     }
@@ -1612,6 +1707,18 @@ impl Drop for Worker {
     }
 }
 
+/// An outline asked for, or partly worked out.
+enum Outline {
+    Start(u64),
+    Going(OutlineJob),
+}
+
+impl Outline {
+    fn doc(&self) -> u64 {
+        match self { Self::Start(doc) => *doc, Self::Going(job) => job.doc }
+    }
+}
+
 enum Task {
     Quit,
     BatchPrint(Box<dyn FnOnce(Option<&Api>) + Send>),
@@ -1619,7 +1726,7 @@ enum Task {
     Release(u64),
     Open(u64, PathBuf, Option<String>),
     Thumb(u64, u32, i32, i32, u8),
-    Outline(u64),
+    Outline(Outline),
     Layer(u64, u32),
     Copy(CopyJob),
     Preview(PreviewReq),
@@ -1686,17 +1793,31 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// A file still in the cloud (iCloud, OneDrive) comes down as it is read. That is done before
-/// taking the turn, so the other windows go on meanwhile.
-fn fetch(path: &Path) {
+/// Whether a file is still in the cloud (iCloud, OneDrive): it comes down as it is read.
+fn in_cloud(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN};
     let cloud = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
-    if std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & cloud != 0)
-        && let Ok(file) = File::open(path)
-    {
-        let _ = std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, file), &mut std::io::sink());
-    }
+    std::fs::metadata(path).is_ok_and(|m| m.file_attributes() & cloud != 0)
+}
+
+/// Brings a file down from the cloud on a thread of its own, then opens it: neither this
+/// window's other tabs nor the other windows wait for it.
+fn fetch_then_open(shared: &Arc<(Mutex<State>, Condvar)>, id: u64, path: PathBuf, password: Option<String>) {
+    let shared = shared.clone();
+    shared.0.lock().unwrap().fetching.insert(id);
+    std::thread::spawn(move || {
+        if let Ok(file) = File::open(&path) {
+            let _ = std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, file), &mut std::io::sink());
+        }
+        // (its tab may have closed meanwhile)
+        let mut s = shared.0.lock().unwrap();
+        if s.fetching.contains(&id) {
+            s.open.push_back((id, path, password));
+            drop(s);
+            shared.1.notify_one();
+        }
+    });
 }
 
 fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
@@ -1753,7 +1874,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if let Some(tile) = s.wanted.pop_front() { break Task::Tile(tile); }
                 if let Some(job) = s.rects.pop_front() { break Task::Rects(job); }
                 if let Some((d, p)) = s.layers.pop_front() { break Task::Layer(d, p); }
-                if let Some(d) = s.outline.pop_front() { break Task::Outline(d); }
+                if let Some(o) = s.outline.pop_front() { break Task::Outline(o); }
                 if let Some((d, p, w, h, look)) = s.thumbs.pop_front() {
                     break Task::Thumb(d, p, w, h, look);
                 }
@@ -1770,10 +1891,21 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 };
             }
         };
-        if let Task::Open(_, path, _) = &task {
-            fetch(path);
-        }
-        let _turn = ENGINE.take();
+        // (what waits for a disk or a network is done before taking the turn)
+        let mut source = None;
+        let task = match task {
+            Task::Open(id, path, password) => {
+                let fetched = shared.0.lock().unwrap().fetching.remove(&id);
+                if !fetched && in_cloud(&path) {
+                    fetch_then_open(&shared, id, path, password);
+                    continue;
+                }
+                source = Some(Source::open(&path));
+                Task::Open(id, path, password)
+            }
+            task => task,
+        };
+        let turn = ENGINE.take();
         match task {
             // (the documents close within this window's turn, then its hold on PDFium)
             Task::Quit => {
@@ -1798,8 +1930,8 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                         continue;
                     }
                 };
-
-                match Document::open(api, &path, password.as_deref()) {
+                let source = source.expect("opened before the turn");
+                match source.and_then(|source| Document::load(api, &path, source, password.as_deref())) {
                     Ok(d) => {
                         trace::mark("document parsed");
                         let (mut widest, mut tallest) = (1.0_f32, 1.0_f32);
@@ -1888,12 +2020,14 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
             Task::Save(d_id, target) => {
                 let Some(d) = docs.get_mut(&d_id) else { continue };
                 let path = target.path(&d.path).to_owned();
-                let result = d.save(&target);
+                let written = d.write_copy(&target);
                 // (committing the field being typed in may have redrawn it)
                 let mut out = FormOut::default();
                 d.form_collect(&mut out);
                 out.focus = Some(None);
                 send_form(&tx, d_id, out, &mut recent);
+                drop(turn);
+                let result = written.and_then(|copy| d.commit(copy));
                 let _ = tx.send(Msg::Saved { doc: d_id, path, result });
             }
             Task::Preview(req) => {
@@ -1910,10 +2044,14 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let _ = tx.send(Msg::PreviewFailed { req });
                 }
             }
-            Task::Outline(d_id) => {
-                let Some(d) = docs.get(&d_id) else { continue };
-                let items = Arc::new(d.outline());
-                let _ = tx.send(Msg::Outline { doc: d_id, items });
+            Task::Outline(outline) => {
+                let Some(d) = docs.get_mut(&outline.doc()) else { continue };
+                let mut job = match outline { Outline::Start(doc) => d.outline(doc), Outline::Going(job) => job };
+                if d.outline_step(&mut job) {
+                    let _ = tx.send(Msg::Outline { doc: job.doc, items: Arc::new(job.items) });
+                } else {
+                    shared.0.lock().unwrap().outline.push_back(Outline::Going(job));
+                }
             }
             Task::Layer(d_id, page) => {
                 let Some(d) = docs.get_mut(&d_id) else { continue };
@@ -2343,7 +2481,6 @@ mod password_tests {
     }
 }
 
-
 #[cfg(test)]
 mod link_tests {
     use super::*;
@@ -2384,7 +2521,9 @@ mod outline_tests {
         let _one = tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
         let api = Api::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let mut doc = Document::open(&api, &path, None).unwrap();
-        let o = doc.outline();
+        let mut o = doc.outline(1);
+        while !doc.outline_step(&mut o) {}
+        let o = o.items;
         let titles: Vec<(&str, u8)> = o.iter().map(|i| (i.title.as_str(), i.depth)).collect();
         assert_eq!(titles, vec![("Contents", 0), ("Chapter three", 0), ("Section 3.1", 1)]);
         assert!(matches!(o[1].target, Some(Target::Page { page: 2, y: Some(y) }) if y.abs() < 0.001), "{:?}", o[1].target);
@@ -2414,7 +2553,6 @@ mod form_tests {
         assert_eq!(doc.forms, 1);
         let layer = doc.layer(0);
         let kinds: Vec<u8> = layer.fields.iter().map(|f| f.kind).collect();
-        use crate::forms::{FIELD_CHECKBOX, FIELD_COMBO, FIELD_TEXT};
         assert_eq!(kinds, vec![FIELD_TEXT, FIELD_TEXT, FIELD_CHECKBOX, FIELD_COMBO, FIELD_TEXT]);
         let name = layer.fields[0].rect;
         assert!((name[0] - 140.0 / 595.0).abs() < 0.01 && (name[1] - 118.0 / 842.0).abs() < 0.01, "{name:?}");
@@ -2425,7 +2563,7 @@ mod form_tests {
             let out = doc.form_event(FormEvent::Mouse { page: 0, fx: cx, fy: cy, kind, mods: 0 });
             if kind == MouseKind::Up {
                 let focus = out.focus.expect("focus asked").expect("a field has focus");
-                assert_eq!((focus.0, focus.1), (0, crate::forms::FIELD_TEXT));
+                assert_eq!((focus.0, focus.1), (0, FIELD_TEXT));
             }
         }
         let out = doc.form_event(FormEvent::Text("Field Š".into()));

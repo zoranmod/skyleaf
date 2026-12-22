@@ -61,7 +61,6 @@ fn within_limits(value: &str, limits: (usize, usize)) -> bool {
     value.encode_utf16().take(limits.0 + 1).count() <= limits.0 && value.split('\n').count() <= limits.1
 }
 
-
 /// `off` moved back to the start of the character it falls in, and kept within `s` (slicing a
 /// string inside a character would abort the app).
 fn floor_char(s: &str, off: usize) -> usize {
@@ -334,15 +333,7 @@ impl TextInput {
         self.content[offset..].chars().next().map(|c| offset + c.len_utf8()).unwrap_or(self.content.len())
     }
     fn from_utf16(&self, offset: usize) -> usize {
-        let (mut utf8, mut utf16) = (0, 0);
-        for ch in self.content.chars() {
-            if utf16 >= offset {
-                break;
-            }
-            utf16 += ch.len_utf16();
-            utf8 += ch.len_utf8();
-        }
-        utf8
+        utf16_to_utf8(&self.content, offset)
     }
     fn to_utf16(&self, offset: usize) -> usize {
         let (mut utf16, mut utf8) = (0, 0);

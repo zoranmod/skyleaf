@@ -10,7 +10,27 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI2, VT_UI4};
 use windows::core::{Error, Interface, Result, w};
 
-use super::{Pixels, Region};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+impl Region {
+    fn fits(self, (w, h): (u32, u32)) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.x.checked_add(self.width).is_some_and(|r| r <= w)
+            && self.y.checked_add(self.height).is_some_and(|b| b <= h)
+    }
+}
+
+pub struct Pixels {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
 
 // One CPU/GPU image must fit in a WIC CopyPixels slice. Larger originals can still be
 // opened at screen size and explored as native-resolution regions.

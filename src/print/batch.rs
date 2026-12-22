@@ -309,6 +309,15 @@ impl Plan {
         }
     }
 
+    /// Whether sheet `n` begins a copy or a file, so it belongs on the front of the paper.
+    fn starts_anew(&self, n: usize) -> bool {
+        let Some(run) = self.runs.get(self.runs.partition_point(|r| r.end <= n)) else { return false };
+        match &self.files[run.file].kind {
+            Kind::Pdf(pages) => (n - run.start).is_multiple_of(pages.len()),
+            Kind::Photo { .. } => n == run.start,
+        }
+    }
+
     /// The sheet `n` is laid out on: the printer's paper, turned its way.
     pub fn paper_for(&self, n: usize) -> Paper {
         self.paper.oriented(self.landscape_for(n))
@@ -655,10 +664,19 @@ pub fn spool(
     }
     spool.active = true;
     let mut pdf: Option<(usize, Document<'_>)> = None;
+    let two_sided = setup.two_sided();
+    let mut back = false;
     for number in 0..plan.sheets {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Printing was cancelled.".into());
         }
+        if back && plan.starts_anew(number) {
+            if !super::empty_side(spool.dc) {
+                return Err("The printer couldn't start a page.".into());
+            }
+            back = false;
+        }
+        back = two_sided && !back;
         // the printer's sheet turned this sheet's way (between pages), measured as it now is
         let want = plan.landscape_for(number);
         let mut on = Paper::from_dc(spool.dc).ok_or("The printer returned an invalid printable area.")?;

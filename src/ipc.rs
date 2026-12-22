@@ -76,8 +76,8 @@ pub fn start(paths: &mut Vec<PathBuf>, separate: bool) -> Start {
         match CreateMutexW(None, false, &mutex) {
             Ok(handle) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    // A second window must not keep the first reader's marker
-                    // alive after its IPC window has closed.
+                    // A second process must not keep the first one's marker alive after its
+                    // mailbox has closed.
                     let _ = CloseHandle(handle);
                     false
                 } else {
@@ -136,8 +136,19 @@ fn peer_pid(window: HWND) -> Option<u32> {
         let _ = CloseHandle(h);
         result.ok()?;
     }
-    let other = OsString::from_wide(&buf[..len as usize]);
-    (other == me.as_os_str() || other.to_str()?.to_lowercase() == me.to_str()?.to_lowercase()).then_some(pid)
+    same_app(Path::new(&OsString::from_wide(&buf[..len as usize])), &me).then_some(pid)
+}
+
+/// Whether `other` is this program: the same file, or the copy an update put aside while it was
+/// running (Windows then reports the running one under `.skyleaf-maintenance\update-…\previous`).
+fn same_app(other: &Path, me: &Path) -> bool {
+    let same = |a: &Path, b: &Path| a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    same(other, me) || (|| {
+        let previous = other.parent()?;
+        let maintenance = previous.parent()?.parent()?;
+        Some(previous.file_name()? == "previous" && maintenance.file_name()? == crate::update::STAGE
+            && other.file_name() == me.file_name() && same(maintenance.parent()?, me.parent()?))
+    })() == Some(true)
 }
 
 fn send(hwnd: HWND, source: HWND, path: Option<&Path>) -> bool {
@@ -229,6 +240,18 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_copy_that_an_update_put_aside_still_takes_files() {
+        let me = Path::new(r"C:\Apps\Skyleaf\skyleaf.exe");
+        let same = |p| same_app(Path::new(p), me);
+        assert!(same(r"c:\apps\skyleaf\SKYLEAF.exe"));
+        assert!(same(r"C:\Apps\Skyleaf\.skyleaf-maintenance\update-7\previous\skyleaf.exe"));
+        assert!(!same(r"C:\Other\.skyleaf-maintenance\update-7\previous\skyleaf.exe"));
+        assert!(!same(r"C:\Apps\Skyleaf\update-7\previous\skyleaf.exe"));
+        assert!(!same(r"C:\Apps\Skyleaf\.skyleaf-maintenance\update-7\previous\other.exe"));
+        assert!(!same("skyleaf.exe"));
+    }
 
     #[test]
     fn paths_are_copied_without_opening_them_or_losing_unicode() {

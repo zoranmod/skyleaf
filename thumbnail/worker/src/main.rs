@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 //! One document per process. The supervisor assigns an OS memory/process limit
 //! before resuming this executable and closes the job on its wall-clock deadline.
+#[path = "../../../src/pdf/blocks.rs"]
+mod blocks;
 mod pdf;
 #[path = "../../src/protocol.rs"]
 #[allow(dead_code)]
@@ -27,26 +29,8 @@ use windows::{
     core::{Error, PCWSTR, Result},
 };
 
-#[derive(Clone, Copy)]
-struct Region {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-}
-impl Region {
-    fn fits(self, (w, h): (u32, u32)) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.x.checked_add(self.width).is_some_and(|r| r <= w)
-            && self.y.checked_add(self.height).is_some_and(|b| b <= h)
-    }
-}
-struct Pixels {
-    width: u32,
-    height: u32,
-    bytes: Vec<u8>,
-}
+use wic::Pixels;
+
 struct View(HANDLE, MEMORY_MAPPED_VIEW_ADDRESS);
 impl Drop for View {
     fn drop(&mut self) {
@@ -140,6 +124,8 @@ fn render(stream: &IStream, len: u64, edge: u32) -> Result<(Pixels, u32)> {
     read_at(stream, 0, &mut bytes)?;
     let codec = wic::Codec::new()?;
     let frame = codec.open_bytes(&bytes)?;
+    // (its stream has a copy of its own)
+    drop(bytes);
     let (w, h) = frame.size();
     if u64::from(w) * u64::from(h) > 120_000_000 {
         return Err(E_INVALIDARG.into());

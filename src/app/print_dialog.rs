@@ -773,7 +773,8 @@ impl Reader {
             d.submit_error=Some("Choose at most one million printed pages per job.".into());cx.notify();return;
         }
         let once = d.pages();
-        let pages: Vec<u32> = (0..d.copies).flat_map(|_| once.iter().copied()).collect();
+        let printed = once.len() * d.copies as usize;
+        let pages = crate::print::sides(&once, d.copies, setup.two_sided());
         let (doc_id, dialog) = (d.doc_id, d.dialog);
         d.busy = true;
         let name = Self::tab_name(&self.t);
@@ -781,31 +782,34 @@ impl Reader {
         std::thread::spawn(move || {
             // Transfer an owning job, never a bare HDC. Cancellation, a
             // closed window or a dropped receiver all run PrintJob::drop.
-            let job = setup.dc(color).map(|dc| PrintJob {
-                doc: doc_id, dc, pages, name, next: 0, printed: 0,
-                started: false, finished: false, gray: !color,
-                setup: Some(setup), orient: job_orient,
+            let job = setup.dc(color).ok_or_else(|| Some(format!("Couldn't reach {printer}"))).and_then(|dc| {
+                let mut job = PrintJob {
+                    doc: doc_id, dc, pages, name, next: 0, printed: 0,
+                    started: false, frozen: false, finished: false, gray: !color,
+                    setup: Some(setup), orient: job_orient,
+                };
+                crate::print::start(&mut job).map(|()| job)
             });
             let _ = tx.send(job);
         });
         cx.spawn(async move |this, cx| {
-            let job = rx.recv_async().await.ok().flatten();
+            let job = rx.recv_async().await.unwrap_or(Err(None));
             let _ = this.update(cx, |r, cx| {
                 let open = r.print.as_ref().is_some_and(|d| d.dialog == dialog && d.doc_id == doc_id) && r.t.doc_id == doc_id;
                 match job {
-                    Some(job) if open => {
-                        let n = job.pages.len();
+                    Ok(job) if open => {
+                        let n = printed;
                         r.worker.print(job);
                         r.printing = true;
                         r.printing_doc = Some(doc_id);
                         r.close_print(cx);
                         r.show_toast(format!("Printing {n} page{}…", if n == 1 { "" } else { "s" }), cx);
                     }
-                    Some(job) => drop(job),
-                    None => {
+                    Ok(job) => drop(job),
+                    Err(problem) => {
                         if let Some(d) = r.print.as_mut().filter(|d|d.dialog==dialog) {
                             d.busy = false;
-                            d.submit_error=Some(format!("Couldn't reach {printer}"));
+                            d.submit_error = problem;
                         }
                         cx.notify();
                     }

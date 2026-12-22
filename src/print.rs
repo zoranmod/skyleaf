@@ -24,8 +24,39 @@ pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i
     ((paper.0 - w) / 2, (paper.1 - h) / 2, w, h, if rotate { 1 } else { 0 })
 }
 
-/// One step of a print job (on the PDF thread): the first starts the document, then each prints
-/// one page, the last ends the document. `Some(result)` when the job is over.
+/// Hands the document to the printer. On a thread of its own: a printer that makes a file asks
+/// for its name first. The error is None when that was cancelled.
+pub fn start(job: &mut PrintJob) -> Result<(), Option<String>> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_PRINT_CANCELLED, GetLastError};
+    let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
+    let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
+    if unsafe { StartDocW(HDC(job.dc as *mut c_void), &info) } > 0 {
+        job.started = true;
+        return Ok(());
+    }
+    let cancelled = [ERROR_CANCELLED, ERROR_PRINT_CANCELLED].contains(&unsafe { GetLastError() });
+    Err((!cancelled).then(|| "The printer didn't accept the document.".into()))
+}
+
+/// Puts an empty side through the printer; whether it took it.
+fn empty_side(dc: HDC) -> bool {
+    unsafe { StartPage(dc) > 0 && EndPage(dc) > 0 }
+}
+
+/// The sides of `copies` copies of these pages. On both sides of the paper, each copy starts on
+/// a sheet of its own.
+pub fn sides(pages: &[u32], copies: u32, two_sided: bool) -> Vec<Option<u32>> {
+    let fill = two_sided && pages.len() % 2 == 1;
+    let mut out = Vec::with_capacity(copies as usize * (pages.len() + usize::from(fill)));
+    for copy in 0..copies {
+        if fill && copy > 0 { out.push(None); }
+        out.extend(pages.iter().copied().map(Some));
+    }
+    out
+}
+
+/// One step of a started print job (on the PDF thread): each prints one page, the last ends the
+/// document. `Some(result)` when the job is over.
 pub fn step(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
     let r = step_page(doc, job);
     if r.is_some() {
@@ -37,21 +68,15 @@ pub fn step(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, Stri
 
 fn step_page(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, String>> {
     let dc = HDC(job.dc as *mut c_void);
-    if !job.started {
+    if !job.frozen {
         // (a form prints as filled in now: edits during the job wait for the next one)
         if !doc.freeze_print_copy() {
             return Some(Err("Couldn't prepare a copy of the filled form for printing.".into()));
         }
-        let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
-        let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
-        if unsafe { StartDocW(dc, &info) } <= 0 {
-            job.finished = true;
-            return Some(Err("The printer didn't accept the document.".to_string()));
-        }
-        job.started = true;
+        job.frozen = true;
         return None;
     }
-    let Some(&p) = job.pages.get(job.next) else {
+    let Some(&side) = job.pages.get(job.next) else {
         job.finished = true;
         // (the spooler may still refuse the document at its end)
         if unsafe { EndDoc(dc) } <= 0 {
@@ -60,6 +85,10 @@ fn step_page(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, Str
         return Some(Ok(job.printed));
     };
     job.next += 1;
+    let Some(p) = side else {
+        if empty_side(dc) { return None; }
+        return Some(Err("The printer didn't take an empty page.".into()));
+    };
     let Some(&pt) = doc.pages.get(p as usize) else { return None };
     // the sheet turned the page's way (between pages; a driver that won't turns the page instead)
     if let Some(setup) = &job.setup {
@@ -102,7 +131,6 @@ pub fn release(job: &mut PrintJob) {
     }
 }
 
-
 fn white_pixels(pixels: &mut [u8], gray: bool) {
     for p in pixels.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
@@ -119,10 +147,18 @@ fn white_pixels(pixels: &mut [u8], gray: bool) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_copy_starts_on_its_own_sheet() {
+        assert_eq!(sides(&[0, 1, 2], 2, true), [Some(0), Some(1), Some(2), None, Some(0), Some(1), Some(2)]);
+        assert_eq!(sides(&[4], 3, true), [Some(4), None, Some(4), None, Some(4)]);
+        assert_eq!(sides(&[0, 1], 2, true), [Some(0), Some(1), Some(0), Some(1)]);
+        assert_eq!(sides(&[0, 1, 2], 2, false).iter().flatten().count(), 6);
+        assert!(!sides(&[0], 2, false).contains(&None));
+    }
 
     /// Opt in with a fixture PNG and a new output path. Uses only the named virtual printer.
     #[test]

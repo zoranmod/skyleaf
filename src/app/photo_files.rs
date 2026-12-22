@@ -8,14 +8,15 @@ use crate::photo::{self, DetailRequest, Msg, Region};
 #[derive(Default)]
 pub(super) struct PhotoThumbs {
     edge: u32,
-    images: HashMap<PathBuf, Arc<RenderImage>>,
+    /// (each with the version of the file it shows)
+    images: HashMap<PathBuf, (Option<crate::forms::FileStamp>, Arc<RenderImage>)>,
     pending: HashSet<PathBuf>,
     failed: HashSet<PathBuf>,
 }
 
 impl PhotoThumbs {
     pub(super) fn get(&self, path: &std::path::Path) -> Option<Arc<RenderImage>> {
-        self.images.get(path).cloned()
+        self.images.get(path).map(|(_, image)| image.clone())
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -27,7 +28,14 @@ impl PhotoThumbs {
 
     pub(super) fn clear(&mut self, drop: &mut Vec<Arc<RenderImage>>) {
         self.cancel();
-        drop.extend(self.images.drain().map(|(_, im)| im));
+        drop.extend(self.images.drain().map(|(_, (_, im))| im));
+    }
+
+    /// The file is now at this version: a small picture of an earlier one is made again.
+    fn refresh(&mut self, path: &std::path::Path, stamp: Option<crate::forms::FileStamp>, drop: &mut Vec<Arc<RenderImage>>) {
+        if stamp.is_some() && self.images.get(path).is_some_and(|(shown, _)| *shown != stamp) {
+            drop.extend(self.images.remove(path).map(|(_, image)| image));
+        }
     }
 
     /// A virtual list can request a single measurement row and several real
@@ -46,7 +54,7 @@ impl PhotoThumbs {
             let keep: HashSet<_> = rows.iter().flat_map(|&i| {
                 i.saturating_sub(8)..i.saturating_add(9).min(folder.len())
             }).filter_map(|i| folder.get(i)).collect();
-            self.images.retain(|path, image| {
+            self.images.retain(|path, (_, image)| {
                 if keep.contains(path) { return true; }
                 drop.push(image.clone());
                 false
@@ -63,10 +71,10 @@ impl PhotoThumbs {
         Some(paths)
     }
 
-    fn finish(&mut self, path: PathBuf, edge: u32, image: Option<Arc<RenderImage>>) {
+    fn finish(&mut self, path: PathBuf, edge: u32, stamp: Option<crate::forms::FileStamp>, image: Option<Arc<RenderImage>>) {
         if edge != self.edge || !self.pending.remove(&path) { return; }
         if let Some(image) = image {
-            self.images.insert(path, image);
+            self.images.insert(path, (stamp, image));
         } else {
             self.failed.insert(path);
         }
@@ -129,14 +137,13 @@ impl PhotoTab {
 impl Reader {
     /// Begin WIC decoding while GPUI creates the device and window. The view refines
     /// this preview to its actual viewport if Windows chooses another monitor or size.
-    pub(crate) fn first_photo(path: &std::path::Path, settings: &Settings) -> photo::Worker {
+    pub(crate) fn first_photo(path: &std::path::Path) -> photo::Worker {
         use windows::Win32::UI::HiDpi::GetDpiForSystem;
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
         let viewport = unsafe {
             let scale = GetDpiForSystem() as f32 / 96.;
             // (as `new_window` and `fit_window_to_doc` will size it: the screen's full height
             // above the taskbar, and as wide as the photo asks, to 1.8 times that)
-            let _ = settings;
             let h = match super::work_area() {
                 Some((_, _, _, wh)) => wh * scale,
                 None => GetSystemMetrics(SM_CYSCREEN).max(1) as f32,
@@ -270,9 +277,9 @@ impl Reader {
                         worker.detail(id, Some(request));
                     }
                 }
-                Msg::Thumb { path, edge, image, .. } => {
+                Msg::Thumb { path, edge, stamp, image, .. } => {
                     if let Some(p) = &mut r.t.photo {
-                        p.thumbs.finish(path, edge, image);
+                        p.thumbs.finish(path, edge, stamp, image);
                     }
                 }
             }
@@ -317,6 +324,7 @@ impl Reader {
             p.folder = Arc::new(vec![path.clone()]);
             p.index = 0;
         }
+        p.thumbs.refresh(&path, stamp, &mut self.to_drop);
         p.path = path;
         p.stamp = stamp;
         p.size = size;
@@ -372,14 +380,14 @@ mod tests {
         let mut retired = vec![];
         assert_eq!(cache.requests(&folder, vec![1, 0, 1], 96, &mut retired), Some(folder.clone()));
         assert_eq!(cache.requests(&folder, vec![0, 1], 144, &mut retired), Some(folder.clone()));
-        cache.finish(folder[0].clone(), 96, None);
+        cache.finish(folder[0].clone(), 96, None, None);
         assert_eq!(cache.pending.len(), 2);
-        cache.finish(folder[0].clone(), 144, None);
+        cache.finish(folder[0].clone(), 144, None, None);
         assert!(cache.requests(&folder, vec![0, 1], 144, &mut retired).is_none());
         assert!(cache.requests(&folder, vec![1], 144, &mut retired).is_none());
         assert_eq!(cache.requests(&folder, vec![0], 144, &mut retired), Some(vec![folder[0].clone()]));
         assert!(cache.cancel());
-        cache.finish(folder[0].clone(), 144, None);
+        cache.finish(folder[0].clone(), 144, None, None);
         assert!(cache.pending.is_empty() && cache.failed.is_empty());
     }
 
@@ -391,7 +399,7 @@ mod tests {
         let mut retired = vec![];
         for (i, path) in folder.iter().enumerate() {
             assert!(cache.requests(&folder, vec![i], 100, &mut retired).is_some());
-            cache.finish(path.clone(), 100, Some(image.clone()));
+            cache.finish(path.clone(), 100, None, Some(image.clone()));
             assert!(cache.get(path).is_some());
             assert!(cache.images.len() <= 49);
         }

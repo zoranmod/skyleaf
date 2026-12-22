@@ -35,10 +35,6 @@ fn mods(m: &gpui::Modifiers) -> i32 {
     (if m.shift { MOD_SHIFT } else { 0 }) | (if m.control { MOD_CTRL } else { 0 }) | (if m.alt { MOD_ALT } else { 0 })
 }
 
-fn file_name(p: &std::path::Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 impl Reader {
     /// An edit for the form engine; counted until the PDF thread says it's done (closing and
     /// saving wait for what was typed to arrive).
@@ -70,6 +66,11 @@ impl Reader {
     fn tab_has_pending_writes(&self, i: usize) -> bool {
         let tab = if i == self.cur { &self.t } else { &self.tabs[i] };
         tab.inflight > 0 || tab.saving
+    }
+
+    /// Changes that closing the tab now would lose.
+    pub(super) fn tab_has_changes(&self, i: usize) -> bool {
+        self.tab_has_pending_writes(i) || if i == self.cur { self.t.dirty } else { self.tabs[i].dirty }
     }
 
     fn fillable(&self) -> bool {
@@ -364,7 +365,7 @@ impl Reader {
     }
 
     /// Closing the window: asks about each tab with changes first; true when it may close now.
-    pub(super) fn request_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) -> bool {
         // Explorer print sessions never save reader settings or interrupt a spooler job.
         if self.print_only { return !self.printing }
         if self.ask_save.is_some() {
@@ -404,7 +405,7 @@ impl Reader {
                 false
             }
             None => {
-                self.save_window(window);
+                self.save_places();
                 self.restart_if_updated(cx)
             }
         }

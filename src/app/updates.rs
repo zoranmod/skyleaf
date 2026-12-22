@@ -1,7 +1,7 @@
 //! New versions: a check once a day (and from the More menu), the card that offers the update,
 //! and installing it (see crate::update for the work itself).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use crate::update::{self, Release};
@@ -12,6 +12,8 @@ const DAY: u64 = 24 * 60 * 60;
 
 /// The new version is in place: every window of this Skyleaf still runs the old one.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+/// When a daily check last began, in any window (seconds since 1970).
+static ASKED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) enum UpdateState {
     Checking,
@@ -73,7 +75,10 @@ impl Reader {
             loop {
                 let alive = this.update(cx, |r, cx| {
                     let due = now().saturating_sub(r.settings.update_checked) >= DAY;
-                    if r.settings.updates && due && r.update.is_none() {
+                    // (one window asks, for all of them)
+                    let asked = now().saturating_sub(ASKED.load(Ordering::Relaxed)) < TICK.as_secs();
+                    if r.settings.updates && due && !asked && r.update.is_none() {
+                        ASKED.store(now(), Ordering::Relaxed);
                         r.check_updates(true, cx);
                     }
                 });
@@ -128,8 +133,7 @@ impl Reader {
         }
         if answer.is_ok() || !auto {
             self.settings.update_checked = now();
-            self.settings.zoom = self.zoom_setting();
-            self.settings.save();
+            self.save_settings(cx);
         }
         let card = |state| Some(UpdateCard::new(state, seq));
         self.update = match answer {
@@ -174,8 +178,7 @@ impl Reader {
     fn skip_update(&mut self, cx: &mut Context<Self>) {
         if let Some(UpdateCard { state: UpdateState::Available { rel, .. }, .. }) = &self.update {
             self.settings.update_skip = rel.version.clone();
-            self.settings.zoom = self.zoom_setting();
-            self.settings.save();
+            self.save_settings(cx);
         }
         self.close_update(cx);
     }
@@ -259,7 +262,7 @@ impl Reader {
                                 r.installing_update = false;
                                 INSTALLED.store(true, Ordering::Relaxed);
                                 // (other windows are left as they are: they may hold unsaved work)
-                                if r.printing || r.ask_save.is_some() || super::readers(cx).len() > 1 {
+                                if r.printing || r.ask_save.is_some() || super::other_windows(cx) {
                                     u.state = UpdateState::Installed;
                                     cx.notify();
                                     return false;
@@ -301,6 +304,11 @@ impl Reader {
     /// the launch, for example when the combined paths exceed its command line.
     pub(super) fn restart_if_updated(&mut self, cx: &mut Context<Self>) -> bool {
         if !std::mem::take(&mut self.restart_after_close) { return true; }
+        // (a window opened meanwhile keeps this Skyleaf running: the new version starts next time)
+        if super::other_windows(cx) {
+            self.restart_paths.clear();
+            return true;
+        }
         let mut paths = std::mem::take(&mut self.restart_paths);
         if paths.is_empty() {
             paths = self.open_paths();

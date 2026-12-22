@@ -1,4 +1,4 @@
-//! The few things Skyleaf remembers: the theme, the window's size and the last zoom, in
+//! The few things Skyleaf remembers, such as the theme and the last zoom, in
 //! %APPDATA%\Skyleaf\settings.txt (plain "key=value" lines).
 
 use std::path::PathBuf;
@@ -66,9 +66,6 @@ impl Sidebar {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: Choice,
-    pub width: f32,
-    pub height: f32,
-    pub maximized: bool,
     pub zoom: Zoom,
     /// Pages drawn dark.
     pub night: bool,
@@ -91,9 +88,6 @@ pub struct Settings {
     pub ghost: bool,
     /// Look for a new version once a day.
     pub updates: bool,
-    /// The window size is one the user chose (resized it); until then Skyleaf picks one from
-    /// the screen.
-    pub sized: bool,
     /// When that was last done (seconds since 1970).
     pub update_checked: u64,
     /// A version the user chose to skip (not offered by the daily check).
@@ -103,7 +97,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, width: 980.0, height: 1000.0, maximized: false, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, sized: false, update_checked: 0, update_skip: String::new(), saved: Saved::default() }
+        Settings { theme: Choice::System, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, ghost: true, updates: true, update_checked: 0, update_skip: String::new(), saved: Saved::default() }
     }
 }
 
@@ -159,34 +153,30 @@ impl Settings {
         }
     }
 
-    /// The IPC receiver may predate a different window's Settings panel.
-    /// Refresh only on an open request or when showing the corresponding controls.
-    /// Leave failed local writes intact and update the merge baseline with each
-    /// adopted value, so toggling it back in this window can still be saved.
-    pub fn refresh_opening(&mut self) {
+    /// Takes over what other windows have saved since. A local change that couldn't be written
+    /// stays, and the merge baseline follows each adopted value, so changing it back in this
+    /// window is saved too.
+    pub fn refresh(&mut self) {
         let Some(text) = file().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
         let Some(last) = self.saved.0.borrow().clone() else { return };
         if last == text { return; }
         let mut previous = Settings::parse(&last);
-        self.sync_opening(&mut previous, &Settings::parse(&text));
+        self.adopt(&mut previous, &Settings::parse(&text));
         self.saved.0.replace(Some(previous.text()));
     }
 
-    fn sync_opening(&mut self, last: &mut Self, disk: &Self) {
-        for (current, saved, value) in [
-            (&mut self.pdf_side, &mut last.pdf_side, disk.pdf_side),
-            (&mut self.image_side, &mut last.image_side, disk.image_side),
-        ] {
-            if *current == *saved { *current = value; *saved = value; }
+    fn adopt(&mut self, last: &mut Self, disk: &Self) {
+        macro_rules! adopt {
+            ($($field:ident)*) => { $(
+                if self.$field == last.$field && last.$field != disk.$field {
+                    self.$field = disk.$field.clone();
+                    last.$field = disk.$field.clone();
+                }
+            )* };
         }
-        for (current, saved, value) in [
-            (&mut self.clean_images, &mut last.clean_images, disk.clean_images),
-            (&mut self.clean_pdfs, &mut last.clean_pdfs, disk.clean_pdfs),
-            (&mut self.image_windows, &mut last.image_windows, disk.image_windows),
-            (&mut self.new_windows, &mut last.new_windows, disk.new_windows),
-        ] {
-            if *current == *saved { *current = value; *saved = value; }
-        }
+        // (the zoom and night pages belong to what each window shows)
+        adopt!(theme recent pdf_side image_side new_windows image_windows clean_toolbar default_zoom pin_opacity
+            ui_size fast_wheel clean_images clean_pdfs ghost updates update_checked update_skip);
     }
 
     pub fn parse(text: &str) -> Settings {
@@ -198,9 +188,6 @@ impl Settings {
             let v = v.trim();
             match k.trim() {
                 "theme" => s.theme = Choice::from_key(v),
-                "width" => s.width = v.parse().unwrap_or(s.width),
-                "height" => s.height = v.parse().unwrap_or(s.height),
-                "maximized" => s.maximized = v == "1",
                 "zoom" => s.zoom = Zoom::from_key(v),
                 "night" => s.night = v == "1",
                 "recent" => s.recent = v != "0",
@@ -217,7 +204,6 @@ impl Settings {
                 "pin_opacity" => if let Ok(n) = v.parse() { s.pin_opacity = ((i32::clamp(n, 50, 90) + 5) / 10 * 10) as u8; },
                 "ui_size" => if let Ok(n) = v.parse() { s.ui_size = stepped(n, 50, 150); },
                 "updates" => s.updates = v != "0",
-                "sized" => s.sized = v == "1",
                 "fast_wheel" => s.fast_wheel = v != "0",
                 "clean_start" => legacy = v == "1",
                 "clean_images" => images = Some(v == "1"),
@@ -236,19 +222,13 @@ impl Settings {
         };
         s.clean_images = images.unwrap_or(legacy);
         s.clean_pdfs = pdfs.unwrap_or(legacy);
-        let d = Settings::default();
-        s.width = if s.width.is_finite() { s.width.clamp(360.0, 10000.0) } else { d.width };
-        s.height = if s.height.is_finite() { s.height.clamp(300.0, 10000.0) } else { d.height };
         s
     }
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nwidth={:.0}\nheight={:.0}\nmaximized={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nimage_thumbnails={}\nimage_edge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nghost={}\nupdates={}\nsized={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nimage_thumbnails={}\nimage_edge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nghost={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
-            self.width,
-            self.height,
-            self.maximized as u8,
             self.zoom.key(),
             self.night as u8,
             self.recent as u8,
@@ -267,7 +247,6 @@ impl Settings {
             self.clean_pdfs as u8,
             self.ghost as u8,
             self.updates as u8,
-            self.sized as u8,
             self.update_checked,
             self.update_skip
         )
@@ -323,13 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn a_previous_window_sees_opening_preferences_and_can_change_them_back() {
+    fn another_window_sees_changed_preferences_and_can_change_them_back() {
         let mut last = Settings::default();
         let mut local = Settings { clean_pdfs: true, ..last.clone() }; // unsaved local switch
-        let disk = Settings { clean_images: true, image_windows: false, new_windows: false, night: true, ..last.clone() };
-        local.sync_opening(&mut last, &disk);
+        let disk = Settings { clean_images: true, image_windows: false, new_windows: false, night: true, theme: Choice::Oled, updates: false, update_skip: "1.2.0".into(), ..last.clone() };
+        local.adopt(&mut last, &disk);
         assert!(local.clean_images && local.clean_pdfs);
         assert!(!local.image_windows && !local.new_windows && !local.night);
+        assert!(local.theme == Choice::Oled && !local.updates && local.update_skip == "1.2.0");
         local.clean_images = false;
         let saved = Settings::parse(&merge_settings(&last.text(), &local.text(), &disk.text()));
         assert!(saved.night && !saved.clean_images && saved.clean_pdfs);
@@ -363,14 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn not_a_number_sizes_fall_back() {
-        let s = Settings::parse("width=NaN
-height=inf
-");
-        assert_eq!((s.width, s.height), (Settings::default().width, Settings::default().height));
-    }
-
-    #[test]
     fn sidebar_preferences_migrate_and_round_trip_independently() {
         for enabled in [false, true] {
             for edge in [false, true] {
@@ -396,7 +368,7 @@ height=inf
         a.pdf_side.enabled = false;
         b.image_side.edge = false;
         let saved = Settings::parse(&merge_settings(&last.text(), &a.text(), &b.text()));
-        a.sync_opening(&mut last, &saved);
+        a.adopt(&mut last, &saved);
         assert_eq!((a.pdf_side.selection(), a.image_side.selection()), (2, 1));
     }
 
@@ -420,14 +392,12 @@ height=inf
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, width: 1200.0, height: 900.0, maximized: true, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, sized: true, update_checked: 1_790_000_000, update_skip: "0.8.0".into(), saved: Saved::default() };
+            let s = Settings { theme: Choice::Oled, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, ghost: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into(), saved: Saved::default() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
-        let t = Settings::parse("theme=purple\nwidth=abc\nheight=5\nnoise\nzoom=huge\n");
+        let t = Settings::parse("theme=purple\nwidth=980\nnoise\nzoom=huge\n");
         assert_eq!(t.theme, Choice::System);
         assert!(t.pdf_side.enabled);
-        assert_eq!(t.width, 980.0);
-        assert_eq!(t.height, 300.0);
         assert_eq!(t.zoom, Zoom::Width);
         // files from 0.1/0.2 have no zoom line: fit width, as before
         assert_eq!(Settings::parse("theme=dark\n").zoom, Zoom::Width);

@@ -65,7 +65,6 @@ fn main() {
     if !print_only && let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
         update::wait_for(pid);
     }
-    if !print_only { std::thread::spawn(update::clean_up); }
     // the arguments that aren't switches: the files ("Open with", drag onto the exe, command line;
     // after an update, every file that was open)
     let files: Vec<PathBuf> = match verb {
@@ -86,6 +85,8 @@ fn main() {
         ipc::Start::First(rx) => Some(rx),
         ipc::Start::Alone => None,
     }};
+    // (not in a copy that only hands its file over)
+    if !print_only { std::thread::spawn(update::clean_up); }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
     let selection = print_only.then(|| photo::sort_print_paths(std::mem::take(&mut paths)));
     let path = (!paths.is_empty()).then(|| paths.remove(0));
@@ -96,7 +97,7 @@ fn main() {
     if let Some(p) = path.as_ref().filter(|_| !photo) {
         worker.open(1, p.clone(), None);
     }
-    let first_photo = path.as_deref().filter(|_| photo).map(|p| app::Reader::first_photo(p, &settings));
+    let first_photo = path.as_deref().filter(|_| photo).map(|p| app::Reader::first_photo(p));
 
     let application = Application::new().with_assets(icons::Assets);
     trace::mark("gpui ready");

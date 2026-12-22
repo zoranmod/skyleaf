@@ -26,14 +26,21 @@ pub(super) fn is_jpeg(path: &Path) -> bool {
     path.extension().is_some_and(|e| ["jpg", "jpeg", "jfif", "jpe"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
 
-/// The flag is true only when WIC accepted the buffered path.
-pub(super) fn open(codec: &Codec, path: &Path) -> Result<(Frame, bool)> {
+pub(super) fn is_png(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+pub(super) fn open(codec: &Codec, path: &Path) -> Result<Frame> {
     open_file(codec, path, File::open(path)?)
 }
 
-pub(super) fn open_file(codec: &Codec, path: &Path, mut file: File) -> Result<(Frame, bool)> {
-    let jpeg = is_jpeg(path);
-    let png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+pub(super) fn open_file(codec: &Codec, path: &Path, file: File) -> Result<Frame> {
+    open_noting(codec, path, file).map(|(frame, _)| frame)
+}
+
+/// The flag is true only when WIC accepted the buffered path.
+pub(super) fn open_noting(codec: &Codec, path: &Path, mut file: File) -> Result<(Frame, bool)> {
+    let (jpeg, png) = (is_jpeg(path), is_png(path));
     if (jpeg || png) && let Ok(info) = file.metadata()
         && info.is_file() && info.len() >= 2 * 1024 * 1024
         && let Ok(copy) = file.try_clone()

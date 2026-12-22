@@ -726,9 +726,9 @@ impl WindowsPlatformInner {
         }
         match message {
             WM_GPUI_CLOSE_ONE_WINDOW => {
-                if self.close_one_window(HWND(lparam.0 as _)) {
-                    unsafe { PostQuitMessage(0) };
-                }
+                // Skyleaf patch: the app decides when to quit. A window for a file opened just as
+                // the last one closes may still be on its way.
+                self.close_one_window(HWND(lparam.0 as _));
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
@@ -739,10 +739,10 @@ impl WindowsPlatformInner {
         }
     }
 
-    fn close_one_window(&self, target_window: HWND) -> bool {
+    fn close_one_window(&self, target_window: HWND) {
         let Some(all_windows) = self.raw_window_handles.upgrade() else {
             log::error!("Failed to upgrade raw window handles");
-            return false;
+            return;
         };
         let mut lock = all_windows.write();
         let index = lock
@@ -750,8 +750,6 @@ impl WindowsPlatformInner {
             .position(|handle| handle.as_raw() == target_window)
             .unwrap();
         lock.remove(index);
-
-        lock.is_empty()
     }
 
     #[inline]

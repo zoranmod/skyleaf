@@ -19,7 +19,7 @@ use windows::core::{HSTRING, PCWSTR};
 pub const REPO: &str = "zoranmod/skyleaf";
 /// The releases page (opened when Skyleaf can't install by itself).
 pub const PAGE: &str = "https://github.com/zoranmod/skyleaf/releases/latest";
-const STAGE: &str = ".skyleaf-maintenance";
+pub const STAGE: &str = ".skyleaf-maintenance";
 /// Fixed release assets shared with the packager. PDFium can add new notices.
 const PACKAGE: &str = include_str!("../tools/package-files.txt");
 

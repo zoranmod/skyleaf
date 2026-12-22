@@ -30,11 +30,7 @@ const BAR_SHOWS: Duration = Duration::from_millis(1200);
 pub(super) const BAR_FADE: Duration = Duration::from_millis(240);
 pub(super) fn work_area(hwnd: HWND) -> Option<RECT> {
     unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(mon, &mut info).as_bool() { return None }
-        let work = info.rcWork;
-        (work.right > work.left && work.bottom > work.top).then_some(work)
+        super::placement::monitor_work(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
     }
 }
 
@@ -97,7 +93,6 @@ pub(super) struct Before {
     outer: RECT,
     placement: WINDOWPLACEMENT,
     arranged: bool,
-    normal_size: (f32, f32),
     scale: f32,
     doc: u64,
     fit: Fit,
@@ -236,13 +231,8 @@ impl Reader {
         if self.before_clean.is_none() {
             let mut outer = RECT::default();
             let _ = unsafe { GetWindowRect(hwnd, &mut outer) };
-            let normal = wp.rcNormalPosition;
-            let normal_size = if docked {
-                ((width(normal) - (width(outer) - width(from))) as f32 / self.scale,
-                 (height(normal) - (height(outer) - height(from))) as f32 / self.scale)
-            } else { (width(from) as f32 / self.scale, height(from) as f32 / self.scale) };
             let split = self.split.and_then(|s| self.tabs.get(s.other).map(|other| (s, other.doc_id)));
-            self.before_clean = Some(Before { client: from, outer, placement: wp, arranged, normal_size, scale: self.scale, doc: self.t.doc_id,
+            self.before_clean = Some(Before { client: from, outer, placement: wp, arranged, scale: self.scale, doc: self.t.doc_id,
                 fit: self.t.fit, zoom: self.t.zoom, split, paper, page, entry_depth, photo: self.regular_photo_view(pb, paper) });
         }
         self.split = None;
@@ -586,11 +576,6 @@ impl Reader {
             (p.y + c.top + (self.top_h() * self.scale).round() as i32 - y) as f64))
     }
 
-    pub(super) fn clean_saved_bounds(&self) -> Option<(f32, f32, bool)> {
-        let b = self.before_clean.as_ref()?;
-        Some((b.normal_size.0, b.normal_size.1, b.placement.showCmd == SW_MAXIMIZE.0 as u32))
-    }
-
     pub(super) fn clean_saved_zoom(&self) -> Option<Zoom> {
         let b = self.before_clean.as_ref()?;
         (b.doc == self.t.doc_id).then(|| match b.fit { Fit::Width => Zoom::Width, Fit::Page => Zoom::Page, Fit::Free => Zoom::Fixed(b.zoom) })
@@ -701,10 +686,16 @@ impl Reader {
         }
     }
 
+    /// Whether anything shown depends on where the pointer is: a pinned window that fades, or
+    /// clean view's controls until the pointer leaves the window.
+    fn follows_pointer(&self) -> bool {
+        (self.pinned && self.settings.ghost) || (self.clean && (self.grip || self.bar_near.is_some()))
+    }
+
     /// Windows doesn't send a reader mouse move when the pointer crosses into another HWND.
     /// Sample slowly at rest and at frame rate only for the duration of a fade.
     pub(super) fn watch_pointer(&mut self, cx: &mut Context<Self>) {
-        if self.watching || !(self.clean || (self.pinned && self.settings.ghost)) {
+        if self.watching || !self.follows_pointer() {
             return;
         }
         self.watching = true;
@@ -728,7 +719,7 @@ impl Reader {
 
     fn pointer_tick(&mut self, forced: Option<&str>, dt: f32, cx: &mut Context<Self>) -> Option<u64> {
         use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsIconic, WindowFromPoint};
-        if !(self.clean || (self.pinned && self.settings.ghost)) {
+        if !self.follows_pointer() {
             self.watching = false;
             self.release_alpha();
             return None;
@@ -896,8 +887,8 @@ impl Reader {
             .t
             .doc
             .as_ref()
-            .and_then(|d| d.path.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .or_else(|| self.t.photo.as_ref()?.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .map(|d| file_name(&d.path))
+            .or_else(|| Some(file_name(&self.t.photo.as_ref()?.path)))
             .unwrap_or_else(|| "Skyleaf".into());
         let corner = self.corner_controls();
         let compact = !corner && self.grip_button_rows() != 0;
@@ -933,14 +924,14 @@ impl Reader {
                 r.more = !r.more && !just_closed;
                 r.menu = None;
                 if r.more {
-                    r.focus_menu(false, w);
+                    r.focus_menu(false, w, cx);
                 }
                 cx.notify();
             }))
             .child(button("grip-exit", "clean", "Leave clean view (Ctrl+Shift+F, Esc)", false, cx, |r, _, cx| r.toggle_clean(cx)))
             .when(!corner, |d| d.child(max_button))
             .child(button("grip-close", "close", "Close", false, cx, |r, w, cx| {
-                if r.request_close_window(w, cx) {
+                if r.request_close_window(cx) {
                     w.remove_window();
                 }
             }));

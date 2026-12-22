@@ -29,8 +29,8 @@ use crate::{backdrop, dialog, icons, print, trace};
 actions!(
     skyleaf,
     [
-        Open, Print, AddText, ZoomIn, ZoomOut, ZoomReset, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
-        LineRight, Top, Bottom, CycleTheme, CloseWindow, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
+        Open, Print, AddText, ZoomIn, ZoomOut, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
+        LineRight, Top, Bottom, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, PrintGo, PrintPrev, PrintNext, PrintFirst,
         PrintLast, ToggleClean, TogglePin, ToggleSidebar, OpenSettings, MenuNext, MenuPrev,
@@ -204,6 +204,9 @@ fn wheel_lines() -> f32 {
     if lines == 0 { 3.0 } else { lines as f32 }
 }
 
+/// What `wheel_lines` gives when Windows is set to scroll one screen at a time.
+const WHEEL_SCREEN: f32 = u32::MAX as f32;
+
 /// How much one wheel notch scrolls, `n` notches into a run: as usual for the first three, then
 /// a little more with each, up to six times as much.
 fn wheel_boost(n: u32) -> f32 {
@@ -235,7 +238,8 @@ const WARM_PER_FRAME: usize = 2;
 
 #[derive(Clone, Copy)]
 enum Drag {
-    Pan { mouse: (f32, f32), scroll: (f64, f64) },
+    /// (what the pages have followed so far: their zoom can change on the way)
+    Pan { mouse: (f32, f32) },
     Thumb { grab: f32 },
     /// Selecting text: the selection's focus follows the pointer.
     Select,
@@ -339,6 +343,10 @@ fn page_tiles(p: layout::PageBox, (sx, sy): (i32, i32), (vwi, vhi): (i32, i32), 
 
 /// The line between two panes (hit area; drawn as a hairline).
 const DIVIDER_W: f32 = 7.0;
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
 
 /// A position in a document as page index + fraction of that page (with the gap below it).
 fn page_pos(l: &Layout, y: f64) -> f64 {
@@ -450,11 +458,6 @@ impl Side {
     }
 }
 
-/// Whether the main window is see-through (Windows' acrylic). It is flat in the theme's `bg`,
-/// as Preview's calm background behind a page (the owner's choice for Sky design 0.5,
-/// DESIGN-NOTES.md); the drawn glass is for floating panels.
-const MAIN_GLASS: bool = false;
-
 const SIDE_W: f32 = 168.0;
 /// One small page in the panel: the box it fits in, and the row it takes.
 const THUMB_BOX: (f32, f32) = (112.0, 140.0);
@@ -526,7 +529,6 @@ struct PaintPage {
     h: i32,
     under: Vec<PaintTile>,
     tiles: Vec<PaintTile>,
-    /// Search hits on this page: x, y, w, h (device pixels, view-relative) and whether current.
     /// Highlights: x, y, w, h (device pixels, view-relative) and kind (0 hit, 1 current hit,
     /// 2 selected text).
     marks: Vec<(f32, f32, f32, f32, u8)>,
@@ -628,7 +630,7 @@ impl TabState {
 
 pub struct Reader {
     print_only: bool,
-    /// The window's size when it opened (a different one at closing was the user's).
+    /// The window's size when it opened (one sized by hand meanwhile isn't fitted to its document).
     opened_size: (f32, f32),
     /// The print window was brought up normal and in front (once).
     print_shown: bool,
@@ -640,8 +642,6 @@ pub struct Reader {
     /// The corner it opened at (where a window was last put), and when it was last in front.
     first_origin: Option<(i32, i32)>,
     last_active: Instant,
-    /// The fitted window's real size, on its way back from the thread that sized it.
-    fitted: Option<flume::Receiver<(i32, i32)>>,
     focus: FocusHandle,
     worker: Worker,
     photo_worker: Option<crate::photo::Worker>,
@@ -655,8 +655,8 @@ pub struct Reader {
     wanted: Vec<TileKey>,
     settings: Settings,
     system_light: bool,
-    glass: bool,
-    applied: Option<(bool, bool)>,
+    /// The frame Windows was last told to draw: dark or light.
+    applied: Option<bool>,
     title_dirty: bool,
     drag: Option<Drag>,
     view: (f32, f32),
@@ -880,26 +880,23 @@ impl Reader {
                 cx.notify();
             }
         }).detach();
-        cx.observe_window_activation(window, |this, window, cx| {
+        cx.observe_window_activation(window, |this, window, _| {
             if window.is_window_active() {
                 this.last_active = Instant::now();
+            } else if !this.print_only {
+                // (Windows can end Skyleaf without closing its windows, when it restarts)
+                this.save_places();
             }
             if window.is_window_active() && this.t.photo.is_some() && this.t.opening.is_none()
                 && let Some(worker) = &this.photo_worker {
                 worker.refresh_folder(this.t.doc_id);
             }
-            let glass = MAIN_GLASS && backdrop::glass_supported();
-            if glass != this.glass {
-                this.glass = glass;
-                this.applied = None;
-                cx.notify();
-            }
         })
         .detach();
         let this = cx.entity().downgrade();
         if !print_only { Self::start_update_timer(cx); }
-        window.on_window_should_close(cx, move |window, cx| match this.upgrade() {
-            Some(this) => this.update(cx, |r, cx| r.request_close_window(window, cx)),
+        window.on_window_should_close(cx, move |_, cx| match this.upgrade() {
+            Some(this) => this.update(cx, |r, cx| r.request_close_window(cx)),
             None => true,
         });
 
@@ -937,7 +934,6 @@ impl Reader {
             compact,
             first_origin: origin,
             last_active: Instant::now(),
-            fitted: None,
             focus,
             worker,
             photo_worker: None,
@@ -950,7 +946,6 @@ impl Reader {
             wanted: vec![],
             settings,
             system_light: backdrop::system_light(),
-            glass: MAIN_GLASS && backdrop::glass_supported(),
             applied: None,
             title_dirty: true,
             drag: None,
@@ -1129,7 +1124,7 @@ impl Reader {
     }
 
     fn theme(&self) -> Theme {
-        theme::theme(theme::kind_for(self.settings.theme, self.system_light), self.glass)
+        theme::theme(theme::kind_for(self.settings.theme, self.system_light))
     }
 
     /// The drawn glass behind the floating panel `id` at (x, y, w, h) (logical px in the
@@ -1166,7 +1161,7 @@ impl Reader {
         });
     }
 
-    /// The zoom to remember: a fit mode, or the size it was set to.
+    /// The zoom a document opens at: the one chosen in Settings, or the last one used.
     fn opening_zoom(default: crate::settings::DefaultZoom, last: Zoom) -> (Fit, f32) {
         use crate::settings::DefaultZoom;
         match default {
@@ -1190,25 +1185,46 @@ impl Reader {
         }
     }
 
-    fn save_window(&mut self, window: &Window) {
-        self.fit_reported();
-        // (in clean view: the window as it was before it; maximized: the size it goes back to)
-        let (w, h, maximized) = self.clean_saved_bounds().unwrap_or_else(|| {
-            let (b, maximized) = match window.window_bounds() {
-                WindowBounds::Windowed(b) => (b, false),
-                WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
-            };
-            (b.size.width.into(), b.size.height.into(), maximized)
-        });
-        // (a size other than the one it opened at is the user's)
-        if (w - self.opened_size.0).abs() > 4.0 || (h - self.opened_size.1).abs() > 4.0 {
-            self.settings.sized = true;
+    /// Writes the preferences and passes them on to the other windows. False when the file
+    /// couldn't be written.
+    fn save_settings(&mut self, cx: &mut Context<Self>) -> bool {
+        self.settings.zoom = self.zoom_setting();
+        let saved = self.settings.save();
+        if saved {
+            let me = cx.entity_id();
+            cx.defer(move |cx| {
+                for window in readers(cx) {
+                    let _ = window.update(cx, |r, _, cx| if cx.entity_id() != me { r.refresh_settings(cx) });
+                }
+            });
         }
-        if self.settings.sized {
-            self.settings.width = w;
-            self.settings.height = h;
+        saved
+    }
+
+    /// Takes over preferences changed in another window, and shows them.
+    fn refresh_settings(&mut self, cx: &mut Context<Self>) {
+        let old = self.settings.clone();
+        self.settings.refresh();
+        if self.settings == old {
+            return;
         }
-        self.settings.maximized = maximized;
+        for (images, side) in [(false, old.pdf_side), (true, old.image_side)] {
+            self.sidebar_changed(images, side);
+        }
+        if self.settings.theme != old.theme {
+            self.system_light = backdrop::system_light();
+            self.applied = None;
+        }
+        self.recent_dirty |= self.settings.recent != old.recent;
+        self.grip &= self.settings.clean_toolbar == old.clean_toolbar;
+        if self.settings.ghost != old.ghost {
+            self.sync_pin_fade(cx);
+        }
+        cx.notify();
+    }
+
+    /// Remembers where each document is read and at what zoom.
+    fn save_places(&mut self) {
         self.settings.zoom = self.zoom_setting();
         self.settings.save();
         for i in 0..self.tabs.len() {
@@ -1241,7 +1257,7 @@ impl Reader {
 
     /// Opens a file in a tab here, or in a window of its own (then true), as Settings say.
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        self.refresh_opening();
+        self.refresh_settings(cx);
         let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
         if occupied && self.settings.separate_window(&path) {
             let from = cx.weak_entity();
@@ -1323,6 +1339,9 @@ impl Reader {
         // (a glide lands, and the GPU's copy of a photo is only kept for the tab in front)
         self.finish_glide();
         self.finish_page_glide();
+        // (its caret must not go on blinking behind another tab)
+        self.form_leave(cx);
+        self.t.page_edit = false;
         self.release_whole(self.split.is_some_and(|s| s.other == i));
         let old = self.cur;
         std::mem::swap(&mut self.t, &mut self.tabs[self.cur]);
@@ -1334,7 +1353,12 @@ impl Reader {
             if s.other == i {
                 s.other = old;
                 s.live_left = !s.live_left;
+                // (scrolling together goes on from how the two stood)
+                s.sync_at = None;
             }
+        }
+        if let Some(s) = self.split {
+            self.sync_scroll(s);
         }
         self.after_switch(cx);
     }
@@ -1414,6 +1438,7 @@ impl Reader {
         self.hover = Hover::None;
         self.drag = None;
         self.t.page_edit = false;
+        self.find_left = false;
         let q = self.t.find.query.clone();
         self.find_input.update(cx, |i, cx| i.set_text(&q, cx));
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
@@ -1494,17 +1519,13 @@ impl Reader {
         self.drop_photo();
         if self.tabs.len() == 1 {
             let (fit, zoom) = (self.t.fit, self.t.zoom);
-            for (_, th) in self.t.side.thumbs.drain() {
-                self.to_drop.push(th.image);
-            }
+            self.drop_thumbs();
             self.t = TabState::new(fit, zoom, 0, None);
             self.forget_doc(ids.0, ids.1);
             self.after_switch(cx);
             return;
         }
-        for (_, th) in self.t.side.thumbs.drain() {
-            self.to_drop.push(th.image);
-        }
+        self.drop_thumbs();
         let next = prefer.unwrap_or(if i + 1 < self.tabs.len() { i + 1 } else { i - 1 });
         std::mem::swap(&mut self.t, &mut self.tabs[next]);
         // (the closed tab's state, now in the slot of the tab shown, goes: that slot is a placeholder)
@@ -1550,15 +1571,15 @@ impl Reader {
 
     fn tab_name(t: &TabState) -> String {
         if let Some(p) = &t.photo {
-            return p.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return file_name(&p.path);
         }
         match (&t.doc, &t.opening) {
-            (Some(d), _) => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            (Some(d), _) => file_name(&d.path),
+            (None, Some(p)) => file_name(p),
             // (waiting for its password, or it couldn't be opened: still named after its file)
             _ => match (&t.password, &t.error) {
-                (Some(pw), _) => pw.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                (None, Some((_, p))) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                (Some(pw), _) => file_name(&pw.path),
+                (None, Some((_, p))) => file_name(p),
                 _ => "New tab".into(),
             },
         }
@@ -1678,9 +1699,7 @@ impl Reader {
                 self.t.form_focus = None;
                 self.fit_window_to_doc();
                 self.restart_search(cx);
-                for (_, th) in self.t.side.thumbs.drain() {
-                    self.to_drop.push(th.image);
-                }
+                self.drop_thumbs();
                 self.t.side = Side::new();
             }
             Msg::OpenFailed { doc, path, error } if doc == self.t.opening_id => {
@@ -1858,7 +1877,7 @@ impl Reader {
             self.menu = Some((ev.position.x.into(), ev.position.y.into()));
             self.more = false;
             self.tab_menu = false;
-            self.focus_menu(false, window);
+            self.focus_menu(false, window, cx);
             // GPUI otherwise re-focuses the pane after this right-click,
             // sending arrows, Home and Enter to the file behind the menu.
             window.prevent_default();
@@ -2052,7 +2071,7 @@ impl Reader {
 
     fn password_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let prompt = self.t.password.as_ref()?;
-        let name = prompt.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = file_name(&prompt.path);
         let narrow = self.clean && self.view.0 < 225.0;
         Some(
             div().absolute().inset_0().flex().items_center().justify_center().pb(px(self.top_h())).child(self.fit_clean_card("password-scroll", self.view.0,
@@ -2165,14 +2184,6 @@ impl Reader {
 
     fn sidebar_open(&self) -> bool {
         self.sidebar_open[usize::from(self.t.photo.is_some())]
-    }
-
-    fn refresh_opening(&mut self) {
-        let before = [self.settings.pdf_side, self.settings.image_side];
-        self.settings.refresh_opening();
-        for (images, old) in [false, true].into_iter().zip(before) {
-            self.sidebar_changed(images, old);
-        }
     }
 
     fn set_sidebar_pref(&mut self, images: bool, new: crate::settings::Sidebar) {
@@ -2571,7 +2582,7 @@ impl Reader {
         .detach();
     }
 
-    fn ask_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_print(&mut self, cx: &mut Context<Self>) {
         self.form_leave(cx);
         if self.t.doc.is_none() && self.t.photo.as_ref().is_none_or(|p| p.image.is_none()) { return }
         if self.printing || self.asking || (self.t.photo.is_some() && !self.photo_ready()) {
@@ -2581,7 +2592,6 @@ impl Reader {
             self.show_toast("This PDF doesn't allow printing".into(), cx);
             return;
         }
-        let _ = window;
         if self.print.is_some() {
             self.close_print(cx);
         } else {
@@ -2596,7 +2606,8 @@ impl Reader {
     fn current_page(&self) -> usize {
         match &self.t.layout {
             Some((_, l)) => l.shown(self.t.scroll.1, f64::from(self.margin_top() * self.scale), self.view_dev().1),
-            None => 0,
+            // (not laid out yet: the page it opens at)
+            None => self.t.restore.map_or(0, |(page, _)| page),
         }
     }
 
@@ -2639,7 +2650,7 @@ impl Reader {
         cx.notify();
     }
 
-    /// A step of zoom (keys, buttons, a notch of the wheel with Ctrl): the pages glide there,
+    /// A step of zoom (keys, buttons): the pages glide there,
     /// the point `at` (or the middle) keeping its place.
     fn zoom_to(&mut self, zoom: f32, at: Option<(f64, f64)>, cx: &mut Context<Self>) {
         if self.t.photo.is_some() { self.photo_zoom(zoom, at, cx); return }
@@ -2648,7 +2659,7 @@ impl Reader {
         self.glide_page(zoom.clamp(layout::MIN_ZOOM, self.zoom_cap()), anchor, Fit::Free, cx);
     }
 
-    /// A touchpad's zooming (or a wheel that turns freely) with Ctrl: the pages follow at once,
+    /// The wheel or a touchpad with Ctrl: the pages follow at once,
     /// scaled as they are; they are drawn anew once the fingers have rested.
     fn zoom_by(&mut self, factor: f32, at: (f64, f64), cx: &mut Context<Self>) {
         if self.clean && self.zoom_paper(Some(self.t.zoom * factor), cx) { return }
@@ -2955,7 +2966,9 @@ impl Reader {
         // parts of a notch, many a second) is followed as it is
         let smooth = !turn.is_some_and(|(_, fine)| fine);
         let mut dy = dy;
-        if smooth && dy != 0.0 {
+        if let Some((notches, _)) = turn && wheel_lines() == WHEEL_SCREEN {
+            dy = notches * self.view.1 * 0.9;
+        } else if smooth && dy != 0.0 {
             let now = Instant::now();
             let n = match self.wheel_run {
                 Some((at, down, n)) if now - at <= WHEEL_RUN && down == (dy < 0.0) => n + 1,
@@ -2992,7 +3005,7 @@ impl Reader {
             } else {
                 // (a glide lands at once: the drag starts from where the photo was going)
                 self.finish_glide();
-                self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()), scroll: self.t.scroll });
+                self.drag = Some(Drag::Pan { mouse: (ev.position.x.into(), ev.position.y.into()) });
                 self.t.target = None;
                 cx.notify();
             }
@@ -3073,7 +3086,7 @@ impl Reader {
         if self.press.is_none() && !ev.modifiers.shift {
             self.t.selection = None;
         }
-        self.drag = Some(Drag::Pan { mouse: pos, scroll: self.t.scroll });
+        self.drag = Some(Drag::Pan { mouse: pos });
         self.t.target = None;
         cx.notify();
     }
@@ -3206,10 +3219,14 @@ impl Reader {
                 }
                 cx.notify();
             }
-            Drag::Pan { mouse, scroll } => {
-                let dx = (f32::from(ev.position.x) - mouse.0) * self.scale;
-                let dy = (f32::from(ev.position.y) - mouse.1) * self.scale;
-                self.scroll_to((scroll.0 - dx as f64, scroll.1 - dy as f64), false, cx);
+            Drag::Pan { mouse } => {
+                let scale = f64::from(self.scale);
+                let moved = |now: gpui::Pixels, from: f32| f64::from(f32::from(now) - from) * scale;
+                let before = self.t.scroll;
+                self.scroll_to((before.0 - moved(ev.position.x, mouse.0), before.1 - moved(ev.position.y, mouse.1)), false, cx);
+                // (past an end the pages stay, and follow again once the pointer is back)
+                let now = self.t.scroll;
+                self.drag = Some(Drag::Pan { mouse: (mouse.0 + ((before.0 - now.0) / scale) as f32, mouse.1 + ((before.1 - now.1) / scale) as f32) });
             }
             Drag::Thumb { grab } => {
                 let (Some(bar), Some((_, l))) = (self.t.bar, &self.t.layout) else { return };
@@ -3227,8 +3244,7 @@ impl Reader {
         self.settings.theme = self.settings.theme.next();
         self.system_light = backdrop::system_light();
         self.applied = None;
-        self.settings.zoom = self.zoom_setting();
-        self.settings.save();
+        self.save_settings(cx);
         let name = self.settings.theme.name();
         self.show_toast(format!("Theme: {name}"), cx);
     }
@@ -3401,7 +3417,9 @@ impl Reader {
         }
         let now = Instant::now();
         let gliding = live && self.page_glide.is_some();
-        let waiting = live && !gliding && self.tiles_wait.is_some_and(|until| now < until);
+        // (the other pane waits with it, and while the line between them is dragged)
+        let waiting = !gliding && (self.tiles_wait.is_some_and(|until| now < until)
+            || (!live && matches!(self.drag, Some(Drag::Divider))));
         let holding = live && self.tiles_hold.is_some_and(|until| now < until);
         if live && !waiting {
             self.tiles_wait = None;
@@ -3602,6 +3620,8 @@ impl Reader {
             if waiting || (holding && (held_back || visible_tiles != VisibleTiles::Complete)) {
                 window.request_animation_frame();
             }
+        } else if waiting {
+            want.clear();
         }
         want_all.extend(want);
 
@@ -4121,7 +4141,7 @@ impl Reader {
                         |c| icon("open", glyph, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
                     .when(has_doc || self.t.photo.is_some(), |d| d.child(self.ghost("print", t, b, b, (interactive || self.print.is_some()) && !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.photo_ready()), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
-                        |c| icon("print", glyph, c).into_any_element(), cx, |this, w, cx| this.ask_print(w, cx))))
+                        |c| icon("print", glyph, c).into_any_element(), cx, |this, _, cx| this.ask_print(cx))))
                 ).child(drag()))
             .when(self.tabs.len() < 2 || !interactive, |d| d.child(
                 div().h_full().min_w_0().flex_1().flex().items_center().justify_center().gap(px(6.0))
@@ -4139,7 +4159,7 @@ impl Reader {
                             this.menu = None;
                             this.tab_menu = false;
                             if this.more {
-                                this.focus_menu(false, w);
+                                this.focus_menu(false, w, cx);
                             }
                             cx.notify();
                         }))
@@ -4249,7 +4269,7 @@ impl Reader {
                         this.more = false;
                         this.menu = None;
                         if this.tab_menu {
-                            this.focus_menu(false, w);
+                            this.focus_menu(false, w, cx);
                         }
                         cx.notify();
                     }))
@@ -4350,7 +4370,7 @@ impl Reader {
 
     fn error_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (err, path) = self.t.error.as_ref()?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = file_name(path);
         // (an error: the warning sign and its title in red, D23; a locked PDF is not an error)
         let failed = *err != OpenError::Password;
         let glyph = if failed { "warn" } else { "lock" };
@@ -4393,9 +4413,9 @@ impl Render for Reader {
         // (the glass let go of in the last frame leaves the GPU's atlas with this frame's drops)
         let retired = std::mem::take(&mut *self.backdrops_retired.borrow_mut());
         self.to_drop.extend(retired);
-        if self.applied != Some((t.dark(), t.glass)) {
-            backdrop::apply(window, t.dark(), t.glass);
-            self.applied = Some((t.dark(), t.glass));
+        if self.applied != Some(t.dark()) {
+            backdrop::apply(window, t.dark());
+            self.applied = Some(t.dark());
         }
         if self.print_only {
             self.hwnd = backdrop::hwnd(window).map_or(0, |h| h.0 as isize);
@@ -4427,16 +4447,17 @@ impl Render for Reader {
                 .font_family(UI_FONT).text_size(px(13.)).text_color(t.text).bg(t.bg)
                 .on_action(cx.listener(|r, _: &CloseFind, _, cx| r.print_escape(cx)))
                 .on_action(cx.listener(|r, _: &CloseTab, _, cx| r.close_print(cx)))
-                .on_action(cx.listener(|r, _: &CloseWindow, _, cx| r.close_print(cx)))
                 .on_action(cx.listener(|r, _: &input::Submit, w, cx| r.on_submit(false, w, cx)))
                 .child(self.title_bar(&t, window, cx))
                 .children(self.print_overlay(&t, window, cx));
         }
+        let unsaved = self.note.is_some() || (0..self.tabs.len()).any(|i| self.tab_has_changes(i));
+        placement::set_unsaved(self.hwnd, unsaved);
         if self.title_dirty {
             self.title_dirty = false;
             let title = match &self.t.doc {
                 Some(d) => {
-                    let name = d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = file_name(&d.path);
                     let star = if self.t.dirty { "*" } else { "" };
                     match &d.title {
                         Some(doc_title) if !doc_title.is_empty() => format!("{star}{name} – {doc_title} – Skyleaf"),
@@ -4463,7 +4484,7 @@ impl Render for Reader {
         // Consume its queued files and focus requests in this same render.
         if self.close_window_pending && self.ask_save.is_none() {
             self.close_window_pending = false;
-            if self.request_close_window(window, cx) {
+            if self.request_close_window(cx) {
                 window.remove_window();
             }
         }
@@ -4514,7 +4535,6 @@ impl Render for Reader {
         let top_this_frame = self.top_h();
         let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - top_this_frame).max(1.0));
         self.win = (ww, wh);
-        self.fit_reported();
         // (a document that arrived before the window was there is fitted now)
         self.fit_window_to_doc();
         // (the sidebar's column takes its width from the left; the panes share the rest)
@@ -4562,9 +4582,7 @@ impl Render for Reader {
             self.sync_flyout(window, cx);
         }
         // (the shift for this frame is worked out from where the pages land in it)
-        if (self.clean || (self.pinned && self.settings.ghost)) && !self.watching {
-            self.watch_pointer(cx);
-        }
+        self.watch_pointer(cx);
         let mut want = vec![];
         let (pages, bar, visible_tiles) = self.prepare(window, &mut want);
         self.evict_thumbs(window, cx);
@@ -4656,13 +4674,10 @@ impl Render for Reader {
         let modal = self.modal_open();
         let root = div().id("root").key_context(if modal { "ReaderDialog" } else { "Reader" })
             .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
-            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| {
-                if this.request_close_window(w, cx) { w.remove_window(); }
-            }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if this.tabs.len() > 1 {
                     this.request_close_tab(this.cur, cx);
-                } else if this.request_close_window(w, cx) { w.remove_window(); }
+                } else if this.request_close_window(cx) { w.remove_window(); }
             }))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 this.switch_to((this.cur + 1) % this.tabs.len(), cx);
@@ -4676,7 +4691,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Top, _, cx| this.doc_bound(false, cx)))
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if paths.paths().len() > 1 { this.refresh_opening(); }
+                if paths.paths().len() > 1 { this.refresh_settings(cx); }
                 for p in paths.paths() {
                     if paths.paths().len() == 1 { this.open(p.clone(), cx); }
                     else { this.open_tab(p.clone(), cx); }
@@ -4700,17 +4715,15 @@ impl Render for Reader {
             .text_size(px(13.0))
             .when(dragging_pan, |d| d.cursor(CursorStyle::ClosedHand))
             .when(dragging_line, |d| d.cursor(CursorStyle::ResizeLeftRight))
-            .on_action(cx.listener(|this, _: &Print, w, cx| this.ask_print(w, cx)))
+            .on_action(cx.listener(|this, _: &Print, _, cx| this.ask_print(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_step(1, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_step(-1, cx)))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_fit(Fit::Width, cx)))
             .on_action(cx.listener(|this, _: &ActualSize, _, cx| this.zoom_to(1.0, None, cx)))
             .on_action(cx.listener(|this, _: &FitPage, _, cx| this.set_fit(Fit::Page, cx)))
             .on_action(cx.listener(|this, _: &PageDown, _, cx| this.page_step(1, cx)))
             .on_action(cx.listener(|this, _: &PageUp, _, cx| this.page_step(-1, cx)))
             .on_action(cx.listener(|this, _: &LineDown, _, cx| { let s = this.scale; this.scroll_by(0.0, (LINE * 1.5 * s) as f64, true, cx) }))
             .on_action(cx.listener(|this, _: &LineUp, _, cx| { let s = this.scale; this.scroll_by(0.0, -(LINE * 1.5 * s) as f64, true, cx) }))
-            .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
             .on_action(cx.listener(|this, _: &AddText, w, cx| this.begin_note(None, w, cx)))
             .on_action(cx.listener(|this, _: &Save, w, cx| this.save(false, w, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save(true, w, cx)))
@@ -4735,7 +4748,7 @@ impl Render for Reader {
                 this.menu = None;
                 this.tab_menu = false;
                 this.more = true;
-                this.focus_menu(true, w);
+                this.focus_menu(true, w, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleSync, _, cx| this.toggle_sync(cx)))
@@ -5137,6 +5150,11 @@ fn readers(cx: &App) -> Vec<gpui::WindowHandle<Reader>> {
     cx.windows().iter().filter_map(|w| w.downcast::<Reader>()).collect()
 }
 
+/// Whether closing this window leaves Skyleaf running.
+fn other_windows(cx: &App) -> bool {
+    COMING.get() > 0 || readers(cx).len() > 1
+}
+
 /// The reader window used last.
 fn front(cx: &App) -> Option<gpui::WindowHandle<Reader>> {
     readers(cx).into_iter().max_by_key(|w| w.read(cx).ok().map(|r| r.last_active))
@@ -5184,7 +5202,7 @@ fn open_window(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reader>>, cx
     if let Some(p) = path.as_ref().filter(|_| !photo) {
         worker.open(1, p.clone(), None);
     }
-    let first_photo = path.as_deref().filter(|_| photo).map(|p| Reader::first_photo(p, &settings));
+    let first_photo = path.as_deref().filter(|_| photo).map(|p| Reader::first_photo(p));
     cx.spawn(async move |cx| {
         let until = Instant::now() + SIZE_WAIT;
         while path.is_some() && Instant::now() < until
@@ -5247,7 +5265,6 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     // WIC knows the dimensions before it decodes the preview. PDFium will
     // usually have sent the first page sizes by now too. Never wait for either.
     let positions = if print_only { Positions::default() } else { Positions::load() };
-    let mut settings = settings;
     let client_origin = if print_only { None } else { placement::load() };
     let monitor = placement::work(client_origin);
     let work = monitor.map(|m| m.0).or_else(work_area);
@@ -5255,11 +5272,11 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     let mut sized = false;
     let mut short = false;
     let mut compact = false;
+    let (mut width, mut height) = (980.0, 1000.0);
     let start_clean = !print_only && settings.start_clean(path.as_deref());
     if !print_only && let Some((_, _, ww, wh)) = work {
         let h = wh.round().max(320.0);
-        settings.width = (h * 0.82).round().clamp(420.0, (ww * 0.9).max(420.0));
-        settings.height = h;
+        (width, height) = ((h * 0.82).round().clamp(420.0, (ww * 0.9).max(420.0)), h);
         if !start_clean && let Some(path) = path.as_ref() {
             let mut turn = positions.rot(path);
             let content = if let Some(photos) = &first_photo {
@@ -5276,21 +5293,20 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
             };
             let scale = monitor.map_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96., |m| m.1);
             if let Some(size) = content.and_then(|c| c.opening_size(h, scale, turn, Reader::title_height(settings.ui_size), 0.)) {
-                settings.width = size.width.min(ww * 0.92).max(420.);
-                settings.height = size.short_height.unwrap_or(h);
+                (width, height) = (size.width.min(ww * 0.92).max(420.), size.short_height.unwrap_or(h));
                 short = size.short_height.is_some();
                 sized = true;
             }
         }
         // nothing to show yet but a few lines: not a window of the screen's whole height
         if path.is_none() || matches!(first_pdf, Some(Msg::OpenFailed { .. })) {
-            (settings.width, settings.height) = (START.0.min(ww * 0.92), START.1.min(h));
+            (width, height) = (START.0.min(ww * 0.92), START.1.min(h));
             (short, compact) = (true, true);
         }
     }
-    let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(settings.width), px(settings.height)) };
+    let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(width), px(height)) };
     let bounds = match work {
-        Some((wx, wy, ww, _)) if !print_only => Bounds::new(point(px(wx + ((ww - settings.width) / 2.0).max(0.0)), px(wy)), size_),
+        Some((wx, wy, ww, _)) if !print_only => Bounds::new(point(px(wx + ((ww - width) / 2.0).max(0.0)), px(wy)), size_),
         _ => Bounds::centered(None, size_, cx),
     };
     // (it opens as a window, never maximized: a maximized window showed pages full-screen and

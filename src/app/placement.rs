@@ -1,13 +1,17 @@
+//! Where windows open, and what Windows asks each of them directly.
+//!
 //! The last deliberate move is shared by all windows, also of other processes. Never
 //! learn a position from document fitting, zoom animations or a closing window.
 use super::clean::paper_window::{arranged, client_rect};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromPoint, MONITOR_DEFAULTTONULL};
+use std::collections::{HashMap, HashSet};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO, MonitorFromPoint, MONITOR_DEFAULTTONULL};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, WM_EXITSIZEMOVE, WM_NCDESTROY};
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_QUERYENDSESSION};
+use windows::core::w;
 
 type Origin = (i32, i32);
 
@@ -15,6 +19,8 @@ type Origin = (i32, i32);
 // affecting another while it browses its folder.
 thread_local! {
     static ORIGINS: RefCell<HashMap<isize, Origin>> = RefCell::default();
+    /// Windows with changes that aren't saved: signing out or restarting has to wait for them.
+    static UNSAVED: RefCell<HashSet<isize>> = RefCell::default();
 }
 
 fn parse(s: &str) -> Option<Origin> {
@@ -34,17 +40,33 @@ pub(super) fn origin(hwnd: isize) -> Option<Origin> {
     ORIGINS.with(|o| o.borrow().get(&hwnd).copied())
 }
 
+/// Notes whether a window holds unsaved changes. Windows then names it on its shutdown screen
+/// instead of closing it.
+pub(super) fn set_unsaved(hwnd: isize, unsaved: bool) {
+    let changed = UNSAVED.with(|u| if unsaved { u.borrow_mut().insert(hwnd) } else { u.borrow_mut().remove(&hwnd) });
+    if !changed { return; }
+    let window = HWND(hwnd as *mut _);
+    unsafe {
+        let _ = if unsaved { ShutdownBlockReasonCreate(window, w!("This PDF has changes that aren't saved.")) } else { ShutdownBlockReasonDestroy(window) };
+    }
+}
+
+/// A monitor without its taskbar.
+pub(super) fn monitor_work(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let r = unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info.rcWork)?;
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
 /// Use the same monitor and scale for the opening size and native placement.
 pub(super) fn work(origin: Option<Origin>) -> Option<((f32, f32, f32, f32), f32)> {
     let (x, y) = origin?;
     let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return None; }
+    let r = monitor_work(monitor)?;
     let (mut dx, mut dy) = (0, 0);
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.ok()?;
     let s = dx as f32 / 96.;
-    let r = info.rcWork;
-    if s <= 0. || r.right <= r.left || r.bottom <= r.top { return None; }
+    if s <= 0. { return None; }
     Some(((r.left as f32 / s, r.top as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s), s))
 }
 
@@ -54,10 +76,10 @@ pub(super) fn watch(hwnd: HWND, origin: Option<Origin>) {
         ORIGINS.with(|o| o.borrow_mut().insert(hwnd.0 as isize, origin));
     }
     // No pointers or borrowed GPUI state. Windows removes the subclass with its HWND.
-    unsafe { let _ = SetWindowSubclass(hwnd, Some(moved), 1, 0); }
+    unsafe { let _ = SetWindowSubclass(hwnd, Some(watched), 1, 0); }
 }
 
-unsafe extern "system" fn moved(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+unsafe extern "system" fn watched(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
     if msg == WM_EXITSIZEMOVE && !unsafe { IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() }
         && !arranged(hwnd) && let Some(r) = client_rect(hwnd)
         && r.right > r.left && r.bottom > r.top {
@@ -66,8 +88,12 @@ unsafe extern "system" fn moved(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: u
             let _ = crate::profile::update(&file, |_| (format!("{} {}\n", r.left, r.top), ()));
         }
     }
+    if msg == WM_QUERYENDSESSION && UNSAVED.with(|u| u.borrow().contains(&(hwnd.0 as isize))) {
+        return LRESULT(0);
+    }
     if msg == WM_NCDESTROY {
         ORIGINS.with(|o| o.borrow_mut().remove(&(hwnd.0 as isize)));
+        UNSAVED.with(|u| u.borrow_mut().remove(&(hwnd.0 as isize)));
     }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }

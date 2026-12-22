@@ -8,12 +8,8 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ};
 
-fn png(path: &Path) -> bool {
-    path.extension().is_some_and(|s| s.eq_ignore_ascii_case("png"))
-}
-
 pub(crate) fn can_save_rotation(path: &Path) -> bool {
-    png(path) || super::stream::is_jpeg(path)
+    super::stream::is_png(path) || super::stream::is_jpeg(path)
 }
 
 fn problem(text: &str) -> SaveError {
@@ -77,7 +73,7 @@ pub(crate) fn save_photo(
             Some(opened)
         }
         SaveTarget::Chosen { expected, .. } => {
-            if !png(dest) || forms::same_path(path, dest) || *expected == Some(opened) {
+            if !super::stream::is_png(dest) || forms::same_path(path, dest) || *expected == Some(opened) {
                 return Err(problem("Choose a different file with the .png extension."));
             }
             *expected
@@ -100,7 +96,7 @@ pub(crate) fn save_photo(
         return Err(SaveError::Changed);
     }
     let orientation = frame.orientation.turn(turns);
-    let (raw, wanted) = if copy || png(path) {
+    let (raw, wanted) = if copy || super::stream::is_png(path) {
         (orientation.size(frame.raw_size), wic::Orientation::exif(1))
     } else {
         (frame.raw_size, orientation)
@@ -112,7 +108,7 @@ pub(crate) fn save_photo(
         if copy {
             export(&codec, &frame, turns, &mut out)?;
         } else {
-            let write = if png(path) { png_turn::write } else { jpeg_turn::write };
+            let write = if super::stream::is_png(path) { png_turn::write } else { jpeg_turn::write };
             write(&mut input, &mut out, turns).map_err(SaveError::Other)?;
         }
         out.sync_all().map_err(map_io)?;

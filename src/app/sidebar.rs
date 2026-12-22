@@ -171,32 +171,25 @@ impl Reader {
         if !std::mem::take(&mut self.compact) && (w - w0).abs() < 8.0 && client_h.is_none_or(|ch| (ch - h).abs() < 8.0) {
             return;
         }
-        // The size the window really gets comes back (see `fit_reported`): it is the size it
-        // "opened at", so only one the user gives it later counts as theirs.
-        let (tx, rx) = flume::bounded(1);
-        self.fitted = Some(rx);
         let (hwnd, client_w) = (self.hwnd, (w * scale).round() as i32);
         let client_h = client_h.map(|ch| (ch * scale).round() as i32);
         let origin = super::placement::origin(self.hwnd);
         // (from a thread of its own: sized from inside GPUI's handling, the new size is lost)
         std::thread::spawn(move || unsafe {
             use windows::Win32::Foundation::{HWND, RECT};
-            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
             use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsZoomed, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
             let hwnd = HWND(hwnd as *mut _);
             let (mut r, mut c) = (RECT::default(), RECT::default());
             if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut r).is_err() || GetClientRect(hwnd, &mut c).is_err() {
                 return;
             }
-            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let work = if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() { Some(m.rcWork) } else { None };
             // (the window is sized by its outside: its own edges round the pages come on top)
             let mut width = client_w + (r.right - r.left - c.right).max(0);
             let mut height = client_h.map_or(r.bottom - r.top, |ch| ch + (r.bottom - r.top - c.bottom).max(0));
             let centre = (r.left + r.right) / 2;
             let mut left = centre - width / 2;
             let mut top = r.top;
-            if let Some(wk) = work {
+            if let Some(wk) = super::clean::work_area(hwnd) {
                 width = width.min(((wk.right - wk.left) as f32 * 0.92) as i32);
                 let dx = (r.right - r.left - c.right).max(0) / 2;
                 left = origin.map_or(centre - width / 2, |(x, _)| x - dx)
@@ -213,24 +206,7 @@ impl Reader {
                 }
             }
             let _ = SetWindowPos(hwnd, None, left, top, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
-            if GetClientRect(hwnd, &mut c).is_ok() {
-                let _ = tx.send((c.right, c.bottom));
-            }
         });
-    }
-
-    /// Takes the size the window got from `fit_window_to_doc` as the size it opened at.
-    pub(super) fn fit_reported(&mut self) {
-        let Some(rx) = &self.fitted else { return };
-        match rx.try_recv() {
-            Ok((w, h)) => {
-                let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
-                self.opened_size = (w as f32 / scale, h as f32 / scale);
-                self.fitted = None;
-            }
-            Err(flume::TryRecvError::Disconnected) => self.fitted = None,
-            Err(flume::TryRecvError::Empty) => {}
-        }
     }
 
     /// The column itself, `width` wide this frame (it slides in from the left edge).

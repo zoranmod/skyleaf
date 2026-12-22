@@ -8,8 +8,7 @@ use gpui::{DevicePixels, WeakEntity, WindowHandle, WindowKind, WindowOptions, Wi
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMSBT_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow,
+    ClientToScreen, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -17,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WS_EX_NOREDIRECTIONBITMAP,
 };
 
+use super::placement::monitor_work;
 use super::*;
 
 const GAP: f32 = 4.0;
@@ -40,11 +40,6 @@ fn beside(paper: RECT, work: RECT, width: i32, gap: i32) -> Option<RECT> {
     Some(RECT { left, top, right: left + width, bottom: top + height })
 }
 
-fn work_rect(monitor: HMONITOR) -> Option<RECT> {
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info.rcWork)
-}
-
 struct Placement {
     rect: RECT,
     scale: f32,
@@ -66,7 +61,7 @@ fn popup_bounds(owner: HWND, window: &Window) -> Option<Placement> {
         ClientToScreen(owner, &mut origin).ok().ok()?;
         let paper = RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom };
         let main_monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
-        let main_work = work_rect(main_monitor)?;
+        let main_work = monitor_work(main_monitor)?;
         let gap = (GAP * scale).round() as i32;
         let place = |work, scale: f32| {
             let width = (thumbnail_strip::WIDTH * scale).round() as i32;
@@ -82,7 +77,7 @@ fn popup_bounds(owner: HWND, window: &Window) -> Option<Placement> {
             let other = MonitorFromPoint(POINT { x, y: origin.y + client.bottom / 2 }, MONITOR_DEFAULTTONULL);
             if other.is_invalid() || other == main_monitor { continue; }
             let (mut dpi_x, mut dpi_y) = (96, 96);
-            if let Some(work) = work_rect(other)
+            if let Some(work) = monitor_work(other)
                 && GetDpiForMonitor(other, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
                 && let Some(bounds) = place(work, dpi_x as f32 / 96.0)
             {

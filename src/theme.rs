@@ -1,5 +1,6 @@
-//! The Sky family's palettes (Light, Dark and the nearly black OLED) as Skyleaf's colours, over
-//! Windows' acrylic ("glass") or solid when Windows' transparency effects are off. The shared
+//! The Sky family's palettes (Light, Dark and the nearly black OLED) as Skyleaf's colours. The
+//! main window is flat in `bg`, as Preview's calm background behind a page (DESIGN-NOTES.md);
+//! the drawn glass (glass.rs) is for floating panels. The shared
 //! values come from design/sky-tokens.json through build.rs (`tokens`); the few that are
 //! Skyleaf's own are written here.
 
@@ -82,8 +83,7 @@ pub enum Kind {
 #[derive(Clone, Debug)]
 pub struct Theme {
     pub kind: Kind,
-    pub glass: bool,
-    /// The window: the tint over the material, or the solid colour.
+    /// The window.
     pub bg: Hsla,
     pub text: Hsla,
     pub text2: Hsla,
@@ -219,11 +219,6 @@ impl Theme {
     }
 }
 
-fn c(hex: u32) -> Hsla {
-    Rgba { r: ((hex >> 16) & 255) as f32 / 255.0, g: ((hex >> 8) & 255) as f32 / 255.0, b: (hex & 255) as f32 / 255.0, a: 1.0 }
-        .into()
-}
-
 fn ca(r: u8, g: u8, b: u8, a: f32) -> Hsla {
     Rgba { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a }.into()
 }
@@ -242,7 +237,7 @@ pub fn kind_for(choice: Choice, system_light: bool) -> Kind {
     }
 }
 
-pub fn theme(kind: Kind, glass: bool) -> Theme {
+pub fn theme(kind: Kind) -> Theme {
     use tokens::{DARK, GLASS_DARK, GLASS_LIGHT, GLASS_OLED, LIGHT, OLED};
     let (p, g) = match kind {
         Kind::Light => (LIGHT, GLASS_LIGHT),
@@ -254,8 +249,7 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
     // follow per theme.
     let mut th = Theme {
         kind,
-        glass,
-        bg: if glass { t(g.tint) } else { t(p.bg) },
+        bg: t(p.bg),
         text,
         // (Sky's text levels, never text dimmed by alpha: DESIGN.md section 3)
         text2: t(p.muted),
@@ -299,9 +293,6 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
             th.hover = ca(0, 0, 0, 0.05);
             th.pressed = ca(0, 0, 0, 0.08);
             th.stroke2 = ca(0, 0, 0, 0.11);
-            if glass {
-                th.pill = c(0xf6f7fa);
-            }
             th.chosen = t(p.surface);
             th.shadow1 = ca(0, 0, 0, 0.07);
             th.shadow2 = ca(20, 30, 60, 0.13);
@@ -312,9 +303,6 @@ pub fn theme(kind: Kind, glass: bool) -> Theme {
         }
         Kind::Dark => {
             th.stroke = ca(255, 255, 255, 0.07);
-            if glass {
-                th.pill = c(0x24272e);
-            }
         }
         Kind::Oled => {
             th.hover = ca(255, 255, 255, 0.09);

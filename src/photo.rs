@@ -32,21 +32,9 @@ pub fn is_photo(path: &Path) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Region {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-impl Region {
-    fn fits(self, (w, h): (u32, u32)) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.x.checked_add(self.width).is_some_and(|r| r <= w)
-            && self.y.checked_add(self.height).is_some_and(|b| b <= h)
-    }
-}
+pub use wic::Region;
+use wic::Pixels;
+
 pub enum Msg {
     /// The photo at about the window's size. With `whole`, `Whole` (or `NoWhole`) follows.
     Opened { id: u64, path: PathBuf, stamp: Option<FileStamp>, size: (u32, u32), image: Arc<RenderImage>, whole: bool },
@@ -57,15 +45,10 @@ pub enum Msg {
     NoWhole { id: u64, path: PathBuf },
     Folder { id: u64, path: PathBuf, paths: Arc<Vec<PathBuf>>, index: usize },
     Detail { id: u64, path: PathBuf, request: DetailRequest, image: Option<Arc<RenderImage>> },
-    Thumb { id: u64, path: PathBuf, edge: u32, image: Option<Arc<RenderImage>> },
+    Thumb { id: u64, path: PathBuf, edge: u32, stamp: Option<FileStamp>, image: Option<Arc<RenderImage>> },
     Failed { id: u64, path: PathBuf, stamp: Option<FileStamp>, message: String },
 }
 
-struct Pixels {
-    width: u32,
-    height: u32,
-    bytes: Vec<u8>,
-}
 impl Pixels {
     fn image(self) -> Arc<RenderImage> {
         Arc::new(self.render())
@@ -153,9 +136,24 @@ fn natural(a: &[u16], b: &[u16]) -> Ordering {
 }
 /// Explorer orders a print selection by display name, including numeric parts of the name.
 pub(crate) fn sort_print_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut names: Vec<_> = paths.into_iter().map(|p| (wide_name(&p), p)).collect();
-    names.sort_by(|a, b| natural(&a.0, &b.0));
-    names.into_iter().map(|(_, p)| p).collect()
+    in_order(paths.into_iter().map(|p| (wide_name(&p), p)).collect())
+}
+/// Windows' order isn't a consistent one when digits such as ² or ① meet ordinary ones, and the
+/// standard library's sort may panic on that. This plain merge takes whatever it answers.
+fn in_order(names: Vec<(Vec<u16>, PathBuf)>) -> Vec<PathBuf> {
+    fn sort(mut left: Vec<(Vec<u16>, PathBuf)>) -> Vec<(Vec<u16>, PathBuf)> {
+        if left.len() < 2 { return left; }
+        let right = left.split_off(left.len() / 2);
+        let mut out = Vec::with_capacity(left.len() + right.len());
+        let (mut a, mut b) = (sort(left).into_iter().peekable(), sort(right).into_iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            out.extend(if natural(&x.0, &y.0).is_le() { a.next() } else { b.next() });
+        }
+        out.extend(a);
+        out.extend(b);
+        out
+    }
+    sort(names).into_iter().map(|(_, p)| p).collect()
 }
 /// The tab owns the list. Reuse its natural order while stepping through an
 /// unchanged directory, without keeping any large list alive after the tab closes.
@@ -200,8 +198,7 @@ fn folder(path: &Path, cached: &mut Option<FolderIndex>, refresh: bool) -> (Arc<
     } else {
         entries.push((name, path.to_owned()));
     }
-    entries.sort_unstable_by(|a, b| natural(&a.0, &b.0));
-    let paths: Vec<_> = entries.into_iter().map(|(_, p)| p).collect();
+    let paths = in_order(entries);
     let ix = paths.iter().position(|p| p == path).unwrap_or(0);
     let paths = Arc::new(paths);
     *cached = None;
@@ -577,7 +574,7 @@ fn preview(
     // stream fills. An in-place edit must not label old bytes with a new id.
     let file = fs::File::open(path).map_err(|e| wic::message(path, e.into()))?;
     let stamp = file_stamp(&file);
-    let (f, _) = stream::open_file(codec, path, file).map_err(|e| wic::message(path, e))?;
+    let f = stream::open_file(codec, path, file).map_err(|e| wic::message(path, e))?;
     // Background previews are only enqueued after this first foreground open.
     shared.first_size.get_or_init(|| (f.size(), stamp));
     if let (Some(j), Some(stamp)) = (foreground, stamp)
@@ -618,8 +615,8 @@ fn run_foreground(shared: &Shared) {
                     None
                 } else {
                     codec.as_ref().ok().and_then(|c| {
-                        let (f, _) = stream::open(c, &j.path).ok()?;
-                    if !same_file(&f, expected) { return None; }
+                        let f = stream::open(c, &j.path).ok()?;
+                        if !same_file(&f, expected) { return None; }
                         let pixels = c.decode(&f, Some(region), Some(request.max_size), 0).ok()?;
                         same_file(&f, expected).then_some(pixels)
                     })
@@ -666,9 +663,14 @@ fn run_background(shared: &Shared) {
                 }
             }
             Background::Thumb(j, path, edge) => {
-                let p = codec.as_ref().ok().and_then(|c| stream::open(c, &path).and_then(|(f, _)| c.decode(&f, None, Some((edge, edge)), 0)).ok());
+                let read = codec.as_ref().ok().and_then(|c| {
+                    let f = stream::open(c, &path).ok()?;
+                    let stamp = file_stamp(&f.file);
+                    Some((stamp, c.decode(&f, None, Some((edge, edge)), 0).ok()?))
+                });
+                let (stamp, image) = read.map_or((None, None), |(stamp, p)| (stamp, Some(p.image())));
                 if shared.state().matches(&j) {
-                    let _ = shared.tx.send(Msg::Thumb { id: j.id, path, edge, image: p.map(Pixels::image) });
+                    let _ = shared.tx.send(Msg::Thumb { id: j.id, path, edge, stamp, image });
                 }
             }
             Background::Whole(j, expected) => {
@@ -677,7 +679,7 @@ fn run_background(shared: &Shared) {
                 let current = || active(&shared.state());
                 if !current() { continue; }
                 let image = codec.as_ref().ok().and_then(|c| {
-                    let (f, _) = stream::open(c, &j.path).ok()?;
+                    let f = stream::open(c, &j.path).ok()?;
                     if !whole_fits(f.size()) || !same_file(&f, expected) {
                         return None;
                     }

@@ -89,3 +89,5 @@ Unchanged upstream source (Apache-2.0, https://github.com/zed-industries/zed) ex
 - WindowsWorkAreaFit accepts a saved physical client origin. Initial placement uses that
   monitor and clamps to its work area before showing the reader. Without an origin the
   window is centred as before.
+- Destroying the last native window does not post WM_QUIT. `main.rs` quits once no window is
+  open and none is on its way, so a file opened while the last window closes is still shown.
