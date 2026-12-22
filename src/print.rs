@@ -25,11 +25,17 @@ pub fn place(pt: (f32, f32), paper: (i32, i32), dpi: (i32, i32)) -> (i32, i32, i
 }
 
 /// Hands the document to the printer. On a thread of its own: a printer that makes a file asks
-/// for its name first. The error is None when that was cancelled.
-pub fn start(job: &mut PrintJob) -> Result<(), Option<String>> {
+/// for its name first, unless `output` gives it. The error is None when that was cancelled.
+pub fn start(job: &mut PrintJob, output: Option<&std::path::Path>) -> Result<(), Option<String>> {
     use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_PRINT_CANCELLED, GetLastError};
     let name: Vec<u16> = job.name.encode_utf16().chain(Some(0)).collect();
-    let info = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: PCWSTR(name.as_ptr()), ..Default::default() };
+    let output = output.map(windows::core::HSTRING::from);
+    let info = DOCINFOW {
+        cbSize: size_of::<DOCINFOW>() as i32,
+        lpszDocName: PCWSTR(name.as_ptr()),
+        lpszOutput: output.as_ref().map_or(PCWSTR::null(), |o| PCWSTR(o.as_ptr())),
+        ..Default::default()
+    };
     if unsafe { StartDocW(HDC(job.dc as *mut c_void), &info) } > 0 {
         job.started = true;
         return Ok(());
@@ -89,7 +95,7 @@ fn step_page(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, Str
         if empty_side(dc) { return None; }
         return Some(Err("The printer didn't take an empty page.".into()));
     };
-    let Some(&pt) = doc.pages.get(p as usize) else { return None };
+    let &pt = doc.pages.get(p as usize)?;
     // the sheet turned the page's way (between pages; a driver that won't turns the page instead)
     if let Some(setup) = &job.setup {
         let now = crate::printers::Paper::from_dc(dc);
@@ -105,7 +111,7 @@ fn step_page(doc: &mut Document, job: &mut PrintJob) -> Option<Result<usize, Str
     // (a document with a form prints from its copy with the fields flattened in: vector output,
     // and fields marked not to print stay off paper)
     let ok = unsafe { StartPage(dc) } > 0
-        && doc.printable().is_some_and(|d|d.render_to_dc(p, dc.0, x, y, w, h, rotate, job.gray))
+        && doc.printable().is_some_and(|d|d.render_to_dc(p, dc.0, (x, y, w, h), rotate, job.gray))
         && unsafe { EndPage(dc) } > 0;
     if !ok {
         unsafe { AbortDoc(dc) };
@@ -132,7 +138,7 @@ pub fn release(job: &mut PrintJob) {
 }
 
 fn white_pixels(pixels: &mut [u8], gray: bool) {
-    for p in pixels.chunks_exact_mut(4) {
+    for p in pixels.as_chunks_mut::<4>().0 {
         let a = u32::from(p[3]);
         if a < 255 {
             for c in &mut p[..3] {
@@ -160,6 +166,29 @@ mod tests {
         assert!(!sides(&[0], 2, false).contains(&None));
     }
 
+    /// Opt in with a PDF and a new output path. Uses only the named virtual printer.
+    #[test]
+    #[ignore = "requires Microsoft Print to PDF and an explicit test output path"]
+    fn pdf_copies_print_with_an_empty_side_between() {
+        let input = std::path::PathBuf::from(std::env::var_os("SKYLEAF_ORIENT_INPUT").unwrap());
+        let output = std::path::PathBuf::from(std::env::var_os("SKYLEAF_BATCH_OUTPUT_DIR").unwrap()).join("copies.pdf");
+        let _one = crate::pdf::tests::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = crate::pdf::Api::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
+        let mut doc = Document::open(&api, &input, None).unwrap();
+        let setup = crate::printers::Setup::load("Microsoft Print to PDF").unwrap();
+        let mut job = PrintJob {
+            doc: 1, dc: setup.dc(true).unwrap(), pages: sides(&[0], 2, true), name: "Copies".into(), next: 0, printed: 0,
+            started: false, frozen: false, finished: false, gray: false, setup: Some(setup), orient: None,
+        };
+        start(&mut job, Some(&output)).unwrap();
+        let done = loop { if let Some(done) = step(&mut doc, &mut job) { break done; } };
+        assert_eq!(done, Ok(2));
+        drop(job);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let printed = Document::open(&api, &output, None).unwrap();
+        assert_eq!(printed.pages.len(), 3);
+    }
+
     /// Opt in with a fixture PNG and a new output path. Uses only the named virtual printer.
     #[test]
     #[ignore = "requires Microsoft Print to PDF and an explicit test output path"]
@@ -170,11 +199,11 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var_os("SKYLEAF_PHOTO_PRINT_SOURCE").unwrap());
         let output = std::path::Path::new(&output);
         assert!(!output.exists());
-        let files = batch::inspect(None, vec![path], 0, None).unwrap();
+        let files = batch::inspect(None, None, vec![path], 0, None).unwrap();
         let setup = crate::printers::Setup::load("Microsoft Print to PDF").unwrap();
         let plan = batch::Plan::new(files, setup.paper().unwrap(), batch::Layout::Full, false, 1).unwrap();
         assert_eq!(
-            batch::spool(None, &plan, &setup, true, Some(output), &false.into()).unwrap(),
+            batch::spool(None, None, &plan, &setup, true, Some(output), &false.into()).unwrap(),
             1
         );
     }
@@ -190,7 +219,7 @@ mod tests {
         let mut doc = Document::open(&api, &path, None).unwrap();
         let mut surface = crate::dib::Dib::new(400, 200).unwrap();
         assert!(unsafe { PatBlt(surface.dc, 0, 0, 400, 200, WHITENESS) }.as_bool());
-        assert!(doc.render_to_dc(0, surface.dc.0, 0, 0, 400, 200, 0, false));
+        assert!(doc.render_to_dc(0, surface.dc.0, (0, 0, 400, 200), 0, false));
         let px = surface.bytes().unwrap();
         let at = |x: usize, y: usize| &px[(y * 400 + x) * 4..(y * 400 + x) * 4 + 3];
         assert_eq!(at(90, 110), &[0, 0, 0]);

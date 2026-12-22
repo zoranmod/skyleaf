@@ -93,7 +93,7 @@ pub fn start(paths: &mut Vec<PathBuf>, separate: bool) -> Start {
         // the first copy may still be starting: give it a moment to open its mailbox
         let until = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(hwnd) = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, PCWSTR::null()) }.ok() {
+            if let Ok(hwnd) = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, PCWSTR::null()) } {
                 // Supply a real sender window for the whole batch. If the other
                 // process cannot verify it, keep the files in this process.
                 let Some(source) = message_window(w!("STATIC")) else { return Start::Alone };

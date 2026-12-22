@@ -132,7 +132,7 @@ fn render(stream: &IStream, len: u64, edge: u32) -> Result<(Pixels, u32)> {
     }
     let mut p = codec.decode(&frame, None, Some((edge, edge)), 0)?;
     let mut mode = 1;
-    for pixel in p.bytes.chunks_exact_mut(4) {
+    for pixel in p.bytes.as_chunks_mut::<4>().0 {
         let a = u16::from(pixel[3]);
         if a != 255 {
             mode = 2;

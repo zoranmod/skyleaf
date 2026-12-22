@@ -10,6 +10,12 @@ use crate::printers::{Paper, Printer, Setup};
 use crate::print::batch::{self, Layout as PhotoLayout, Plan, Source};
 use std::sync::atomic::{AtomicBool,Ordering};
 
+/// Left, top, width and height in the window.
+type Place = (f32, f32, f32, f32);
+/// The sheet, and the page on it with what to draw for it.
+type ShownSheet = (Place, Option<(Place, PreviewReq)>);
+type OnSegment = Rc<dyn Fn(&mut Reader, usize, &mut Window, &mut Context<Reader>)>;
+
 pub(super) enum Printers {
     Loading,
     Ready(Vec<Printer>),
@@ -345,7 +351,7 @@ impl Reader {
         };
         self.begin_print(0, 0, Some(batch), cx);
         let dialog = self.print.as_ref().unwrap().dialog;
-        let rx = self.worker.print_work(pdf, move |api| batch::inspect(api, paths, turns, displayed));
+        let rx = self.worker.print_work(pdf, move |api, turn| batch::inspect(api, turn, paths, turns, displayed));
         cx.spawn(async move |this, cx| {
             let result = rx
                 .recv_async()
@@ -788,7 +794,7 @@ impl Reader {
                     started: false, frozen: false, finished: false, gray: !color,
                     setup: Some(setup), orient: job_orient,
                 };
-                crate::print::start(&mut job).map(|()| job)
+                crate::print::start(&mut job, None).map(|()| job)
             });
             let _ = tx.send(job);
         });
@@ -835,8 +841,8 @@ impl Reader {
         d.busy = true;
         d.submit_error = None;
         self.printing = true;
-        let rx = self.worker.print_work(plan.needs_pdf(), move |api| {
-            batch::spool(api, &plan, &setup, color, None, &cancel)
+        let rx = self.worker.print_work(plan.needs_pdf(), move |api, turn| {
+            batch::spool(api, turn, &plan, &setup, color, None, &cancel)
         });
         cx.spawn(async move |this, cx| {
             let result = rx
@@ -873,10 +879,10 @@ impl Reader {
 
     /// The page couldn't be drawn: the sheet says so (and it isn't asked for again).
     pub(super) fn preview_failed(&mut self, req: PreviewReq) {
-        if let Some(d) = &mut self.print {
-            if d.asked == Some(req) {
-                d.failed = Some(req);
-            }
+        if let Some(d) = &mut self.print
+            && d.asked == Some(req)
+        {
+            d.failed = Some(req);
         }
     }
 
@@ -939,7 +945,7 @@ impl Reader {
 
     /// The sheet and the page on it, in the well (logical px, snapped to device pixels), and
     /// what to render for it.
-    fn sheet(&self, well: (f32, f32)) -> Option<((f32, f32, f32, f32), Option<((f32, f32, f32, f32), PreviewReq)>)> {
+    fn sheet(&self, well: (f32, f32)) -> Option<ShownSheet> {
         let d = self.print.as_ref()?;
         let s = self.scale;
         let snap = |v: f32| (v * s).round() / s;
@@ -1090,7 +1096,7 @@ impl Reader {
         let id = dialog.dialog;
         batch.loading_preview = true;
         let (w, h) = (req.w as u32, req.h as u32);
-        let result = self.worker.print_work(plan.needs_pdf(), move |api| {
+        let result = self.worker.print_work(plan.needs_pdf(), move |api, _| {
             let bytes = batch::preview(api, &plan, req.page as usize, w, h, req.gray)?;
             let pixels = image::RgbaImage::from_raw(w, h, bytes).ok_or("Invalid print preview.")?;
             Ok(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)])))
@@ -1118,7 +1124,7 @@ impl Reader {
         .detach();
     }
 
-    fn print_well(&self, t: &Theme, well: (f32, f32), sheet: Option<((f32, f32, f32, f32), Option<((f32, f32, f32, f32), PreviewReq)>)>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn print_well(&self, t: &Theme, well: (f32, f32), sheet: Option<ShownSheet>, cx: &mut Context<Self>) -> impl IntoElement {
         let d = self.print.as_ref().unwrap();
         let fill = match t.kind {
             theme::Kind::Light => with_alpha(t.text, 0.05),
@@ -1305,7 +1311,7 @@ impl Reader {
         let tiny = stacked && geo.card.2 < 158.0;
         let label = |s: &'static str| div().flex_none().when(!stacked, |d| d.w(px(LABEL_W))).text_size(px(12.0)).text_color(t.text2).child(s);
         let row = || div().flex().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
-        let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: Rc<dyn Fn(&mut Reader, usize, &mut Window, &mut Context<Reader>)>| {
+        let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: OnSegment| {
             // (the chosen segment white on `fill`, D22; the others lit by the hover tile, D21)
             let (tile, fill, fill_text) = (t.hover_tile(false, true), t.fill, t.fill_text);
             div()

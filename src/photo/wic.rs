@@ -325,7 +325,7 @@ impl Orientation {
     fn place_rows(self, band: &[u8], top: usize, w: usize, h: usize, dest: &mut [u8]) {
         let src = band.as_chunks::<4>().0;
         let out = dest.as_chunks_mut::<4>().0;
-        if self.turns % 2 == 0 {
+        if self.turns.is_multiple_of(2) {
             for (i, row) in src.chunks_exact(w).enumerate() {
                 let y = if self.turns == 2 { h - 1 - (top + i) } else { top + i };
                 let target = &mut out[y * w..(y + 1) * w];
@@ -468,13 +468,13 @@ fn png_orientation(r: &mut std::io::BufReader<impl std::io::Read + Seek>) -> Opt
 
 pub(super) fn message(path: &Path, error: Error) -> String {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if matches!(error.code(), WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_UNKNOWNIMAGEFORMAT) {
-        if ["heic", "heif", "avif", "webp"].iter().any(|e| extension.eq_ignore_ascii_case(e)) {
-            return format!(
-                "Windows couldn't decode this {} image. Install its Windows image extension if it is missing.",
-                extension.to_ascii_uppercase()
-            );
-        }
+    if matches!(error.code(), WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_UNKNOWNIMAGEFORMAT)
+        && ["heic", "heif", "avif", "webp"].iter().any(|e| extension.eq_ignore_ascii_case(e))
+    {
+        return format!(
+            "Windows couldn't decode this {} image. Install its Windows image extension if it is missing.",
+            extension.to_ascii_uppercase()
+        );
     }
     if error.code() == E_OUTOFMEMORY {
         return "This image is too large for that operation.".into();

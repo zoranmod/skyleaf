@@ -25,7 +25,7 @@ impl Spot {
     /// Arrow directions follow the screen even when this note was written in
     /// another page orientation. Keep the note's own baseline unchanged.
     fn nudge(&mut self, view: u8, (pw, ph): (f32, f32), dx: f32, dy: f32) {
-        let (w, h) = if view % 2 == 0 { (pw, ph) } else { (ph, pw) };
+        let (w, h) = if view.is_multiple_of(2) { (pw, ph) } else { (ph, pw) };
         let (x, y) = self.in_view(view);
         let at = ((x + dx / w).clamp(0., 1.), (y + dy / h).clamp(0., 1.));
         self.at = rot_point(self.turn, unrot_point(view, at));
@@ -382,7 +382,7 @@ impl Reader {
             let (fx, fy) = spot.in_view(self.t.rot);
             let x = self.left + (page.x as f64 - self.t.scroll.0 + fx as f64 * page.w as f64) as f32 / self.scale;
             let y = (page.y as f64 - self.t.scroll.1 + fy as f64 * page.h as f64) as f32 / self.scale;
-            let scale = (page.w as f32 / self.scale) / if self.t.rot % 2 == 0 { pw } else { ph };
+            let scale = (page.w as f32 / self.scale) / if self.t.rot.is_multiple_of(2) { pw } else { ph };
             let font_size = (e.size as f32 * scale).clamp(type_::body::SIZE, 72.);
             let line_height = font_size * 1.35;
             let content = e.input.read(cx).content.clone();

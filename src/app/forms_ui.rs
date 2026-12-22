@@ -199,18 +199,17 @@ impl Reader {
         if let Some((page, _, rect)) = focus {
             self.t.selection = None;
             // a field reached with Tab: brought into view
-            if moved && !self.background {
-                if let Some((_, l)) = &self.t.layout {
-                    if let Some(p) = l.pages.get(page as usize).copied() {
-                        let r = rot_rect(self.t.rot, rect);
-                        let (top, bottom) = (p.y as f64 + r[1] as f64 * p.h as f64, p.y as f64 + r[3] as f64 * p.h as f64);
-                        let (_, vh) = self.view_dev();
-                        let s = self.t.scroll;
-                        if top < s.1 || bottom > s.1 + vh {
-                            let to = (s.0, top - vh * 0.3);
-                            self.scroll_to(to, true, cx);
-                        }
-                    }
+            if moved && !self.background
+                && let Some((_, l)) = &self.t.layout
+                && let Some(p) = l.pages.get(page as usize).copied()
+            {
+                let r = rot_rect(self.t.rot, rect);
+                let (top, bottom) = (p.y as f64 + r[1] as f64 * p.h as f64, p.y as f64 + r[3] as f64 * p.h as f64);
+                let (_, vh) = self.view_dev();
+                let s = self.t.scroll;
+                if top < s.1 || bottom > s.1 + vh {
+                    let to = (s.0, top - vh * 0.3);
+                    self.scroll_to(to, true, cx);
                 }
             }
         }
@@ -454,7 +453,7 @@ impl Reader {
                 }
                 self.save(false, window, cx);
             }
-            SaveChoice::Discard if self.t.saving => return,
+            SaveChoice::Discard if self.t.saving => (),
             SaveChoice::Discard => self.finish_close(cx),
             SaveChoice::Cancel => {
                 self.ask_save = None;

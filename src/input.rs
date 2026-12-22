@@ -84,28 +84,6 @@ fn utf16_to_utf8(s: &str, units: usize) -> usize {
     utf8
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_text_limits_count_utf16_units_and_blank_lines() {
-        assert!(within_limits("Č\nЖ", (3, 2)));
-        assert!(!within_limits("Č\n😀", (3, 2)));
-        assert!(!within_limits("a\n\n", (10, 2)));
-    }
-
-    #[test]
-    fn offsets_stay_on_characters() {
-        assert_eq!(floor_char("abあ", 3), 2);
-        assert_eq!(floor_char("abあ", 99), 5);
-        assert_eq!(floor_char("", 3), 0);
-        // an IME selection of 1 UTF-16 unit inside "あい" is byte 3
-        assert_eq!(utf16_to_utf8("あい", 1), 3);
-        assert_eq!(utf16_to_utf8("a😀b", 3), 5);
-    }
-}
-
 pub struct TextInput {
     focus: FocusHandle,
     pub content: SharedString,
@@ -164,7 +142,7 @@ impl TextInput {
     }
 
     /// The content offset of shown offset `off`.
-    fn from_shown(&self, off: usize) -> usize {
+    fn content_offset(&self, off: usize) -> usize {
         if !self.masked {
             return off;
         }
@@ -287,7 +265,7 @@ impl TextInput {
         if self.content.is_empty() { return 0; }
         let Some(row) = self.rows.iter().find(|r| position.y < r.bounds.bottom()).or(self.rows.last()) else { return 0 };
         // A mouse event can arrive between an IME replacement and the next paint.
-        floor_char(&self.content, self.from_shown(row.start + row.line.closest_index_for_x(position.x - row.bounds.left())))
+        floor_char(&self.content, self.content_offset(row.start + row.line.closest_index_for_x(position.x - row.bounds.left())))
     }
     pub fn line_break(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.multiline.is_some() {
@@ -332,7 +310,7 @@ impl TextInput {
         let offset = floor_char(&self.content, offset);
         self.content[offset..].chars().next().map(|c| offset + c.len_utf8()).unwrap_or(self.content.len())
     }
-    fn from_utf16(&self, offset: usize) -> usize {
+    fn utf8_offset(&self, offset: usize) -> usize {
         utf16_to_utf8(&self.content, offset)
     }
     fn to_utf16(&self, offset: usize) -> usize {
@@ -350,7 +328,7 @@ impl TextInput {
         self.to_utf16(r.start)..self.to_utf16(r.end)
     }
     fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
-        self.from_utf16(r.start)..self.from_utf16(r.end)
+        self.utf8_offset(r.start)..self.utf8_offset(r.end)
     }
 }
 
@@ -575,5 +553,27 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_limits_count_utf16_units_and_blank_lines() {
+        assert!(within_limits("Č\nЖ", (3, 2)));
+        assert!(!within_limits("Č\n😀", (3, 2)));
+        assert!(!within_limits("a\n\n", (10, 2)));
+    }
+
+    #[test]
+    fn offsets_stay_on_characters() {
+        assert_eq!(floor_char("abあ", 3), 2);
+        assert_eq!(floor_char("abあ", 99), 5);
+        assert_eq!(floor_char("", 3), 0);
+        // an IME selection of 1 UTF-16 unit inside "あい" is byte 3
+        assert_eq!(utf16_to_utf8("あい", 1), 3);
+        assert_eq!(utf16_to_utf8("a😀b", 3), 5);
     }
 }

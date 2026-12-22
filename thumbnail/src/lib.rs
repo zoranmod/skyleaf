@@ -255,6 +255,8 @@ unsafe extern "system" fn thumbnail(this: Ptr, edge: u32, bitmap: *mut Ptr, alph
     })
 }
 
+/// # Safety
+/// As COM calls it: ids that can be read, and `out` null or writable.
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(clsid: *const Guid, iid: *const Guid, out: *mut Ptr) -> Hr {
     boundary(FAIL, || {

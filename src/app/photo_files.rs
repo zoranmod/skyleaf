@@ -249,8 +249,8 @@ impl Reader {
         let Some(i) = self.tab_of(id, true) else { return };
         self.with_tab(i, |r| {
             match msg {
-                Msg::Opened { path, size, image, stamp, whole, .. } => r.set_photo(id, path, size, Some(image), None, stamp, whole),
-                Msg::Failed { path, message, stamp, .. } => r.set_photo(id, path, (0, 0), None, Some(message), stamp, false),
+                Msg::Opened { path, size, image, stamp, whole, .. } => r.set_photo(id, path, size, Ok(image), stamp, whole),
+                Msg::Failed { path, message, stamp, .. } => r.set_photo(id, path, (0, 0), Err(message), stamp, false),
                 Msg::Whole { path, image, .. } => r.take_whole(path, Some(image)),
                 Msg::NoWhole { path, .. } => r.take_whole(path, None),
                 Msg::Folder { path, paths, index, .. } => {
@@ -306,8 +306,7 @@ impl Reader {
         id: u64,
         path: PathBuf,
         size: (u32, u32),
-        image: Option<Arc<RenderImage>>,
-        error: Option<String>,
+        image: Result<Arc<RenderImage>, String>,
         stamp: Option<crate::forms::FileStamp>,
         whole: bool,
     ) {
@@ -316,7 +315,7 @@ impl Reader {
         }
         let Some(p) = &mut self.t.photo else { return };
         let keep_view = p.reloading.take().is_some_and(|saved| stamp == Some(saved))
-            && p.path == path && image.is_some()
+            && p.path == path && image.is_ok()
             && size == if self.t.rot % 2 == 1 { (p.size.1, p.size.0) } else { p.size };
         p.retire(&mut self.to_drop);
         if p.path.parent() != path.parent() {
@@ -328,8 +327,7 @@ impl Reader {
         p.path = path;
         p.stamp = stamp;
         p.size = size;
-        p.image = image;
-        p.error = error;
+        (p.image, p.error) = match image { Ok(image) => (Some(image), None), Err(message) => (None, Some(message)) };
         if !keep_view { p.clean_zoom = None; }
         // (the whole photo is only kept for the tab in front: see `rest_photo`)
         p.whole_coming = whole && !self.background;

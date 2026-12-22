@@ -177,7 +177,7 @@ impl Tile {
 pub const TILE_GROUP: &str = "sky-tile";
 
 thread_local! {
-    static INK: std::cell::Cell<Hsla> = std::cell::Cell::new(gpui::white());
+    static INK: std::cell::Cell<Hsla> = const { std::cell::Cell::new(gpui::white()) };
 }
 
 /// The colour an icon takes on a hover tile in the theme being drawn (set at each render).

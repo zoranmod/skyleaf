@@ -270,7 +270,7 @@ fn native_region(
         }
     };
     let mut r = region(true);
-    let native_width = if rotated % 2 == 0 { source.0 } else { source.1 };
+    let native_width = if rotated.is_multiple_of(2) { source.0 } else { source.1 };
     if page.w as u32 >= native_width
         && (r.width.max(r.height) > 16_384
             || u64::from(r.width) * u64::from(r.height) > DETAIL_PIXELS)
@@ -379,7 +379,7 @@ impl Reader {
         if w == 0 || h == 0 {
             return None;
         }
-        Some(if self.t.rot % 2 == 0 {
+        Some(if self.t.rot.is_multiple_of(2) {
             (w as f32, h as f32)
         } else {
             (h as f32, w as f32)
@@ -794,17 +794,16 @@ impl Reader {
         self.t.anchor = Anchor::at(l, self.t.scroll, ax, ay);
         // clean view, as for a PDF: the window grows and shrinks with the photo while it fits on
         // the screen; past that the window stays at its largest and the photo zooms inside it
-        if self.clean && !self.clean_zone {
-            if let Some(fits) = self.photo_fits_window(zoom) {
-                if self.zoom_paper(Some(zoom), cx) && fits {
-                    self.t.photo.as_mut().unwrap().clean_zoom = None;
-                    self.t.fit = Fit::Free;
-                    self.t.zoom = zoom;
-                    self.t.target = None;
-                    cx.notify();
-                    return;
-                }
-            }
+        if self.clean && !self.clean_zone
+            && let Some(fits) = self.photo_fits_window(zoom)
+            && self.zoom_paper(Some(zoom), cx) && fits
+        {
+            self.t.photo.as_mut().unwrap().clean_zoom = None;
+            self.t.fit = Fit::Free;
+            self.t.zoom = zoom;
+            self.t.target = None;
+            cx.notify();
+            return;
         }
         if self.clean {
             self.t.photo.as_mut().unwrap().clean_zoom = Some(zoom);

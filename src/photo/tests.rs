@@ -33,7 +33,7 @@ fn printing_bands_share_the_displayed_file_and_reject_a_replacement() {
     pixels.extend(second.2);
     assert_eq!(pixels, decode_shown(&moved, 0, Some(expected)).unwrap().2);
     assert!(PrintImage::open(&path, expected).is_err());
-    assert!(crate::print::batch::inspect(None, vec![path.clone()], 0, Some(expected)).is_err());
+    assert!(crate::print::batch::inspect(None, None, vec![path.clone()], 0, Some(expected)).is_err());
     drop(image);
     fs::remove_file(path).unwrap();
     fs::remove_file(moved).unwrap();
@@ -164,7 +164,7 @@ fn all_eight_exif_orientations_and_native_crops_match_wic() {
         let direct = wic.decode(&frame, Some(region), None, 0).unwrap();
         drop(frame);
         fs::remove_file(&path).unwrap();
-        assert_eq!(shown.bytes.chunks_exact(4).map(|b| b[2]).collect::<Vec<_>>(), colors, "orientation {}", i + 1);
+        assert_eq!(shown.bytes.as_chunks::<4>().0.iter().map(|b| b[2]).collect::<Vec<_>>(), colors, "orientation {}", i + 1);
         assert_eq!((whole.width, whole.height, &whole.bytes), (shown.width, shown.height, &shown.bytes), "whole for orientation {}", i + 1);
         let crop: Vec<u8> = (0..2).flat_map(|y| shown.bytes[(y * shown.width as usize + 1) * 4..][..4].to_vec()).collect();
         assert_eq!(crop, direct.bytes, "crop for orientation {}", i + 1);

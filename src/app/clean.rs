@@ -69,23 +69,6 @@ impl OpeningPaper {
     }
 }
 
-#[cfg(test)]
-mod opening_tests {
-    use super::*;
-
-    #[test]
-    fn rejected_and_delayed_placements_reveal_at_actual_bounds() {
-        let start = Instant::now();
-        let mut paper = OpeningPaper { doc: 1, target: RECT::default(), requested: false, placement_started: None };
-        assert!(!paper.use_actual_bounds(true, start + Duration::from_secs(3)));
-        paper.placement_started = Some(start);
-        assert!(!paper.use_actual_bounds(true, start + Duration::from_millis(100)));
-        assert!(paper.use_actual_bounds(true, start + Duration::from_millis(500)));
-        paper.requested = true;
-        assert!(paper.use_actual_bounds(false, start + Duration::from_millis(5)));
-    }
-}
-
 /// The regular window's exact restore bounds and normal/maximized placement, kept across
 /// the entire clean session even when a different tab is opened or the paper is resized.
 pub(super) struct Before {
@@ -176,7 +159,7 @@ impl Reader {
             return Some((w, Paper { ratio: f64::from(h) / f64::from(w), min_width: 1, max_width: (w * 16.0).round() as i32, fit_height: true }));
         }
         let &(w, h) = self.t.doc.as_ref()?.pages.get(page)?;
-        let (w, h) = if self.t.rot % 2 == 0 { (w, h) } else { (h, w) };
+        let (w, h) = if self.t.rot.is_multiple_of(2) { (w, h) } else { (h, w) };
         let unit = w * layout::PT_TO_PX * self.scale;
         Some((unit, Paper {
             ratio: h as f64 / w as f64,
@@ -392,15 +375,15 @@ impl Reader {
     }
 
     fn finish_leave(&mut self) {
-        if let Some(before) = self.before_clean.take() {
-            if before.doc == self.t.doc_id {
-                self.t.fit = before.fit;
-                self.t.zoom = before.zoom;
-                if let (Some(view), Some(size)) = (before.photo, self.photo_native_size()) {
-                    self.t.scroll = view.frame(size, self.t.rot, before.fit, before.zoom).scroll;
-                    self.t.anchor = None;
-                    self.t.target = None;
-                }
+        if let Some(before) = self.before_clean.take()
+            && before.doc == self.t.doc_id
+        {
+            self.t.fit = before.fit;
+            self.t.zoom = before.zoom;
+            if let (Some(view), Some(size)) = (before.photo, self.photo_native_size()) {
+                self.t.scroll = view.frame(size, self.t.rot, before.fit, before.zoom).scroll;
+                self.t.anchor = None;
+                self.t.target = None;
             }
         }
         self.clean_shape = None;
@@ -578,7 +561,7 @@ impl Reader {
 
     pub(super) fn clean_saved_zoom(&self) -> Option<Zoom> {
         let b = self.before_clean.as_ref()?;
-        (b.doc == self.t.doc_id).then(|| match b.fit { Fit::Width => Zoom::Width, Fit::Page => Zoom::Page, Fit::Free => Zoom::Fixed(b.zoom) })
+        (b.doc == self.t.doc_id).then_some(match b.fit { Fit::Width => Zoom::Width, Fit::Page => Zoom::Page, Fit::Free => Zoom::Fixed(b.zoom) })
     }
 
     pub(super) fn zoom_paper(&mut self, new_zoom: Option<f32>, cx: &App) -> bool {
@@ -988,5 +971,22 @@ impl Reader {
                 gpui::Animation::new(Duration::from_millis(110)).with_easing(gpui::ease_out_quint()),
                 |d, progress| d.top(px(4.0 + progress * 4.0)).opacity(progress),
             )
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_and_delayed_placements_reveal_at_actual_bounds() {
+        let start = Instant::now();
+        let mut paper = OpeningPaper { doc: 1, target: RECT::default(), requested: false, placement_started: None };
+        assert!(!paper.use_actual_bounds(true, start + Duration::from_secs(3)));
+        paper.placement_started = Some(start);
+        assert!(!paper.use_actual_bounds(true, start + Duration::from_millis(100)));
+        assert!(paper.use_actual_bounds(true, start + Duration::from_millis(500)));
+        paper.requested = true;
+        assert!(paper.use_actual_bounds(false, start + Duration::from_millis(5)));
     }
 }

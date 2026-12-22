@@ -1,6 +1,7 @@
 //! A sheet plan shared by the Explorer print dialog, its preview, and the printer.
 //! Coordinates are device pixels relative to the hardware-printable rectangle.
 use super::{Api, Document};
+use crate::pdf::Turn;
 use crate::forms::FileStamp;
 use crate::photo::{self, PrintImage, Region};
 use crate::printers::{Paper, Setup};
@@ -95,12 +96,14 @@ fn open_pdf<'a>(api: Option<&'a Api>, path: &Path, expected: FileStamp) -> Resul
 
 pub fn inspect(
     api: Option<&Api>,
+    mut turn: Option<&mut Turn>,
     paths: Vec<PathBuf>,
     turns: u8,
     displayed: Option<FileStamp>,
 ) -> Result<Arc<Vec<Source>>, String> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
+        if let Some(turn) = &mut turn { turn.without(|| ()); }
         let before = stamp(&path)?;
         if displayed.is_some_and(|expected| before != expected) {
             return Err("The photo on disk changed. Reopen it before printing.".into());
@@ -388,7 +391,7 @@ fn picture(
     dpi: (i32, i32),
     crop: bool,
 ) -> Picture {
-    let (mut sw, mut sh) = if turns % 2 == 0 {
+    let (mut sw, mut sh) = if turns.is_multiple_of(2) {
         size
     } else {
         (size.1, size.0)
@@ -617,8 +620,12 @@ fn draw_photo(dc: HDC, image: &PrintImage<'_>, p: Picture, gray: bool, cancel: &
     }
     Ok(())
 }
+
+/// Prints the plan and says how many sheets that took. The other windows get PDFium between
+/// sheets, and while the printer asks where to put its file.
 pub fn spool(
     api: Option<&Api>,
+    mut turn: Option<&mut Turn>,
     plan: &Plan,
     setup: &Setup,
     color: bool,
@@ -659,7 +666,8 @@ pub fn spool(
         lpszOutput: out.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
         ..Default::default()
     };
-    if unsafe { StartDocW(spool.dc, &info) } <= 0 {
+    let start = || unsafe { StartDocW(spool.dc, &info) };
+    if match &mut turn { Some(turn) => turn.without(start), None => start() } <= 0 {
         return Err("The print job was cancelled or the printer didn't accept it.".into());
     }
     spool.active = true;
@@ -670,6 +678,7 @@ pub fn spool(
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err("Printing was cancelled.".into());
         }
+        if let Some(turn) = &mut turn { turn.without(|| ()); }
         if back && plan.starts_anew(number) {
             if !super::empty_side(spool.dc) {
                 return Err("The printer couldn't start a page.".into());
@@ -703,10 +712,7 @@ pub fn spool(
                         d.render_to_dc(
                             page as u32,
                             spool.dc.0,
-                            r.x,
-                            r.y,
-                            r.w,
-                            r.h,
+                            (r.x, r.y, r.w, r.h),
                             turn,
                             !color,
                         )
@@ -870,6 +876,8 @@ mod tests {
         };
         assert_eq!(photos(0), [0, 0, 1, 1]);
         assert_eq!(photos(5), [3, 3]);
+        // each copy of the first PDF, then each file, begins on a sheet of its own
+        assert_eq!((0..8).map(|n| plan.starts_anew(n)).collect::<Vec<_>>(), [true, true, false, true, false, true, true, true]);
         for (n, f, p) in [
             (1, 2, 0),
             (2, 2, 1),
@@ -894,17 +902,17 @@ mod tests {
         let api = Api::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")).unwrap();
         let setup = Setup::load("Microsoft Print to PDF").unwrap();
         let paper = setup.paper().unwrap().oriented(false);
-        let files = inspect(Some(&api), vec![input], 0, None).unwrap();
+        let files = inspect(Some(&api), None, vec![input], 0, None).unwrap();
         let plan = Plan::new(files, paper, Layout::Full, false, 1).unwrap();
         assert!(plan.landscape_for(0) && !plan.landscape_for(1));
         assert!(plan.paper_for(0).landscape() && !plan.paper_for(1).landscape());
-        assert_eq!(spool(Some(&api), &plan, &setup, true, Some(&output), &false.into()).unwrap(), 2);
+        assert_eq!(spool(Some(&api), None, &plan, &setup, true, Some(&output), &false.into()).unwrap(), 2);
         let doc = crate::pdf::Document::open(&api, &output, None).unwrap();
         assert!(doc.pages[0].0 > doc.pages[0].1, "first sheet landscape: {:?}", doc.pages[0]);
         assert!(doc.pages[1].0 < doc.pages[1].1, "second sheet portrait: {:?}", doc.pages[1]);
     }
 
-#[test]
+    #[test]
     #[ignore = "requires Microsoft Print to PDF and SKYLEAF_BATCH_INPUT/OUTPUT_DIR"]
     fn mixed_selection_to_microsoft_pdf() {
         let input = PathBuf::from(std::env::var_os("SKYLEAF_BATCH_INPUT").unwrap());
@@ -933,7 +941,7 @@ mod tests {
             std::fs::write(preview_path, bytes).unwrap();
             assert_eq!(
                 spool(
-                    Some(&api),
+                    Some(&api), None,
                     &plan,
                     &setup,
                     !gray,
@@ -945,9 +953,10 @@ mod tests {
             );
             plan.sheets
         };
-        let files = inspect(Some(&api), names.iter().map(|n| input.join(n)).collect(), 0, None).unwrap();
+        let files = inspect(Some(&api), None, names.iter().map(|n| input.join(n)).collect(), 0, None).unwrap();
         assert_eq!(run("mixed", files, Layout::Four, false, 2, false), 8);
         let images = inspect(
+            None,
             None,
             [names[0], names[1], names[3]]
                 .iter()

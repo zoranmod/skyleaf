@@ -97,7 +97,7 @@ fn main() {
     if let Some(p) = path.as_ref().filter(|_| !photo) {
         worker.open(1, p.clone(), None);
     }
-    let first_photo = path.as_deref().filter(|_| photo).map(|p| app::Reader::first_photo(p));
+    let first_photo = path.as_deref().filter(|_| photo).map(app::Reader::first_photo);
 
     let application = Application::new().with_assets(icons::Assets);
     trace::mark("gpui ready");
