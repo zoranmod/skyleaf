@@ -17,6 +17,7 @@ const GAP: f32 = metrics::CARD_GAP;
 const PAD: f32 = 24.0;
 /// The About tab's first card (the logo, the name, the version and its button).
 const ABOUT_HEAD: f32 = 84.0;
+const KEYS_AIR: f32 = 8.0;
 
 use crate::settings::DefaultZoom;
 use crate::theme::tokens::size::settings_size_slider as slider;
@@ -911,7 +912,8 @@ impl Render for SettingsWindow {
             let d = div()
                 .id(id.0)
                 .group(super::ROW_GROUP)
-                .h(px(row_height(self.tab))).flex_none()
+                // (the choice above the shortcuts needs air round it)
+                .h(px(row_height(self.tab) + if matches!(id.1, Item::Segment(Group::Keys, _)) { KEYS_AIR } else { 0. })).flex_none()
                 .px(px(12.0))
                 .flex()
                 .items_center()
@@ -1298,7 +1300,7 @@ mod tests {
             let groups = cards(tab);
             let row = row_height(tab);
             let rows: usize = groups.iter().map(Vec::len).sum();
-            let header = if tab == ABOUT_TAB { ABOUT_HEAD + GAP } else { 0. };
+            let header = if tab == ABOUT_TAB { ABOUT_HEAD + GAP } else if tab == SHORTCUTS_TAB { KEYS_AIR } else { 0. };
             let needed = header + rows as f32 * (row + 1.) + groups.len() as f32 + (groups.len() - 1) as f32 * GAP;
             assert!(needed <= H - TOP - FOOT, "section {tab}");
         }
