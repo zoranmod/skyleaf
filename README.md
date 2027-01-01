@@ -27,21 +27,23 @@ Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates
 
 ## Notes
 
-Keep a packing list beside a trail guide. Press **Ctrl+N** in the reader to resume your notebook. In a note, press **Ctrl+N** or click **+** for a new tab. It shares the window’s position, size and opacity.
+![A note on clear glass over a lake at dusk: the words stay solid, the picture behind shows through](docs/images/notes-glass.png)
+
+**The words stay solid, only the glass fades.** Press **Ctrl+N** and write. Move the slider and the sheet turns from frosted to nearly clear, so a list can lie on your work all day without hiding it. Over a bright or busy page Skyleaf keeps enough glass for the text to be read.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/notes-route.png" alt="Saturday schedule in the Route tab with Packing beside it"><br><b>Plan the day.</b> Drag a tab out to give it a window. Drop it on another note’s title bar to put the tabs back together.</td>
-<td width="50%"><img src="docs/images/skyleaf-notes.png" alt="Packing tab in Dark theme with two checked tasks, the pin and the opacity slider at 85%"><br><b>Check things off.</b> Press <b>Ctrl+Enter</b> to add or toggle a checkbox. Pin the list and adjust its opacity while you work.</td>
+<td width="50%"><img src="docs/images/skyleaf-notes.png" alt="A note with two tabs, a checklist and the three controls at its foot"><br><b>Three controls.</b> A new note, the pin and the glass. They appear when you reach for them. <b>Ctrl+Enter</b> makes a task, a click checks it.</td>
+<td width="50%"><img src="docs/images/notes-find.png" alt="The Find a note window listing notes by their first line"><br><b>Find any note.</b> Press <b>Ctrl+P</b> and type a word from it. Each note is called by its first line, no file names needed.</td>
 </tr>
 </table>
 
-- **New notes save locally as you type.** Close the window and your tabs return next time. **Ctrl+S** exports a copy. Later edits stay in the notebook.
+- **Everything saves as you type.** Close the window and your tabs return next time. Close a tab by mistake and **Undo** brings it back.
 - **Existing text files autosave in place.** Skyleaf opens `.txt`, `.md` and `.log` as plain text. Press **F12** before editing if you want to work on a copy.
-- **Bring back a reminder.** Right-click the leaf near the Windows clock to restore notes or switch tabs. Choose **⋯ → Open at sign-in** in a note to have it reopen when you sign in. The pin only controls which window stays on top.
-- **Dictate a note.** Click the microphone or press **Win+H**. Windows handles voice typing and uses online speech recognition.
+- **Notes at sign-in.** Turn on **Settings → General → Bring notes back at sign-in**, or choose **⋯ → Open at sign-in** in single notes.
+- **Light as a note should be.** A note opens in about 50 ms and takes no processor time while it rests.
 
-[See how to find text, recover drafts and manage reminders](docs/manual.md#plain-text-notes)
+[Everything notes can do](docs/manual.md#plain-text-notes)
 
 ## PDFs
 
@@ -93,7 +95,7 @@ Back up `%APPDATA%\Skyleaf` before moving to a new PC or removing your profile. 
 | Action | Keys |
 |---|---|
 | Open a file · print · menu · settings | **Ctrl+O** · **Ctrl+P** · **F10** · **Ctrl+,** |
-| Open Notes or add a tab · toggle a task · detach a note | **Ctrl+N** · **Ctrl+Enter** · **Ctrl+Shift+N** |
+| New note · find a note · make or check a task | **Ctrl+N** · **Ctrl+P** · **Ctrl+Enter** |
 | Clean view · always on top · thumbnails | **Ctrl+Shift+F** · **Ctrl+Shift+T** · **F9** |
 | Find · go to page · add text to a PDF | **Ctrl+F** · **Ctrl+G** · **Ctrl+T** |
 | Fit · actual size · rotate | **Ctrl+9** · **Ctrl+0** · **Ctrl+R** |

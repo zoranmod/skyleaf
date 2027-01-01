@@ -11,57 +11,51 @@ larger page or photo needs more room. Maximizing the window keeps your saved pos
 
 ## Plain-text notes
 
-Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Skyleaf resumes your notes or opens an empty note the first time. You can close the PDF or photo and keep the note open. In a note, **+** or **Ctrl+N** opens a new tab with the same window size, position and opacity.
+Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Skyleaf brings back your notes, or opens an empty one the first time. You can close the PDF or photo and keep the note open. A note is called by its first line.
 
-### Tabs and windows
+### The glass
 
-- Move to the top or bottom edge to show the controls. Drag the top margin to move the window. Press **Esc** to leave clean view or **Ctrl+Shift+F** to toggle it. **F10** opens the menu. **F6** focuses the controls. Use **Tab** or **Shift+Tab** to move, **Enter** to activate, the arrow keys to adjust opacity and **Esc** to return to the editor.
-- **Ctrl+Tab** and **Ctrl+Shift+Tab** switch notes. Drag a tab out or press **Ctrl+Shift+N** to give it a window. Drag the detached title onto another note’s title bar to join them. Edges snap together as you move notes. Hold **Shift** to bypass edge snapping.
-- Click the pin or press **Ctrl+Shift+T** to keep a reminder above other windows. Drag the opacity slider from 50% to 100%. You can keep typing while the note is translucent. The slider affects every tab in the current note window. You can turn off the pin while keeping the same opacity. **Ctrl+Shift+O** cycles opacity.
+- The text is always solid. The slider at the foot of a note changes only the glass under it, from 100% down to 10%, so you can read a note and see what is behind it at the same time. What shows through is live.
+- Over a bright or busy background Skyleaf keeps enough glass for the text to stay readable, whatever the slider says. The letters also get a soft ground of their own as the glass thins out.
+- The blurred part is a picture taken when you move or resize the note or bring another window to the front. Nothing is followed while you read, so a resting note takes no processor time.
+- If **Transparency effects** are off in Windows, notes have a solid background. In the OLED theme the glass is black.
 
-### Autosave and recovery
+### Windows and tabs
 
-- Notes save inside Skyleaf after about 0.4 seconds without typing, about every 3 seconds during continuous typing, and before switching or closing a tab. No file name is required. **Ctrl+S**, **F12** or **⋯ → Save a copy…** exports the current note. Later changes stay in Skyleaf.
-- **Editing a text file you opened updates that file automatically**, usually after 0.9 seconds. Use **F12** to switch to another file. Pinning the file or grouping it with other tabs also adds the local file to the notebook. Opening an unrelated PDF, photo or text file does not reopen your notebook.
-- Keep a backup of `%APPDATA%\Skyleaf`. The local text is in `Drafts` and `notebook.txt` records open tabs, the active tab, window positions, text zoom, pin and opacity. Use **⋯ → Open drafts…** for older drafts or a closed note.
-- New notes use UTF-8. Existing files keep their encoding and line endings. If the original changed elsewhere, Skyleaf tries to keep your edits in a separate draft. Use **Save as** to choose a different file. If saving fails or a paste is incomplete, check the text and save before leaving.
+- Move the pointer over the title row or the foot to see the controls: **+** for a new note, the pin, and the glass. They leave by themselves. **Esc** hides them at once, **F10** opens the menu, and **F6** puts the keyboard on them: **Tab** moves, **Enter** presses, the arrow keys change the glass.
+- **Ctrl+N** opens a new tab, **Ctrl+Tab** and **Ctrl+Shift+Tab** switch. Drag a tab along the row to move it, or out of the row to give it a window (**Ctrl+Shift+N**). Drop its title on another note's title row to join them. When the tabs don't fit, **+6** at the end of the row lists them all.
+- Edges snap together as you move notes. Hold **Shift** to bypass it.
+- Click the pin or press **Ctrl+Shift+T** to keep a note above other windows. Pinning leaves the glass as it is. **Ctrl+Shift+O** steps through four strengths of glass.
 
-![The active Note 1 tab and two file tabs after reopening Skyleaf](images/notes-restored.png)
+### Writing
 
-*After reopening Notes, the photo ideas are still in the active tab beside the route and packing list.*
+- **Ctrl+Enter** turns a line into a task. Click its box, or press Ctrl+Enter again, to check it. **Enter** goes on with the list, and on an empty task ends it. Markdown files use `- [ ]` and `- [x]`. **Ctrl+Z** undoes each of these.
+- **Ctrl+F** finds text in this note. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** back.
+- **Ctrl+P** finds a note by any words in it, without regard to case or accents. It lists the open notes, those you closed and the files you kept with them, newest first. If nothing fits, the last row starts a note with what you typed.
+- **Ctrl++**, **Ctrl+−** and **Ctrl+0** change the text size, as does **Text size** in the menu.
 
-### Editing and finding text
+![The Find a note window with two notes](images/notes-find.png)
 
-- Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Markdown stays plain text. Notes support UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file.
-- **Ctrl+Enter** adds a checkbox to a line. Press it again to check or uncheck the task. Markdown files use standard `- [ ]` and `- [x]` markers. Use **Ctrl+Z** to undo.
-- **Ctrl+F** opens Find. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** goes back. **Esc** closes Find. **Ctrl++**, **Ctrl+−** and **Ctrl+0** change or reset the text size.
+### Saving
 
-![The Find bar at the bottom of a checklist with the word camera highlighted](images/notes-find.png)
+- Notes save by themselves, about 0.4 seconds after you stop typing and every 3 seconds while you go on. No file name is needed. **Ctrl+S** says that the note is saved, **F12** or **⋯ → Save a copy…** puts a copy in a file of your choice.
+- **Editing a text file you opened updates that file automatically**, usually after 0.9 seconds. Use **F12** first if you want to keep the original as it is.
+- **Ctrl+W**, a middle click or the **×** on a tab closes a note at once. **Undo** stands at the foot of the window for five seconds. The text stays on disk either way: find it again with Ctrl+P.
+- Closing a window with the upper-right **×** keeps its tabs for next time. Minimize hides the note beside the Windows clock: click the leaf to bring the notes back, or right-click it for the list.
+- Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Skyleaf reads UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file, and keeps a file's encoding and line endings. If the original changed elsewhere, your edits go to a separate note.
+- Everything is in `%APPDATA%\Skyleaf`: the text in `Drafts`, the windows and tabs in `notebook.txt`. Keep a backup of that folder.
+
+### At sign-in
+
+- **Settings → General → Bring notes back at sign-in** opens all your notes where you left them, without taking the keyboard.
+- To bring back only some, choose **⋯ → Open at sign-in** in each of them (up to 24). **Single notes at sign-in → Show list** in Settings shows and stops them.
 
 ### Voice typing
 
-- To dictate, put the caret in a note and click **Microphone → Start voice typing** or press **Win+H**. Wait until Windows shows **Listening**. Click the microphone on the Windows panel to stop. Stop before changing apps or tabs. Text entered this way uses the same undo and autosave features as typing.
-- [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc) uses online speech recognition. Windows manages the microphone and recognition model. Skyleaf does not receive or store the audio. Use **Win+Space** to switch input languages, or **Microphone → Language settings…** to add one. Windows 11 lists Croatian (Croatia) as supported. Recognition of Bosnian or Serbian using that setting can vary.
+- Choose **⋯ → Voice typing…** or press **Win+H**, wait until Windows shows **Listening**, and stop it on the Windows panel before you change tabs.
+- [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc) uses online speech recognition. Windows manages the microphone; Skyleaf does not receive or store the audio. Use **Win+Space** to switch input languages. Windows 11 lists Croatian (Croatia) as supported. Recognition of Bosnian or Serbian using that setting can vary.
 
-### Theme and opacity
-
-- Use the theme icon beside **⋯** to choose **System**, **Light**, **Dark** or **OLED**. The reader and all note tabs share this setting.
-- Clean notes use a softly blurred background where Windows supports it. The material refreshes after moving or resizing the note. OLED and disabled transparency effects use a solid background. A small dot indicates unsaved changes while controls are hidden.
-
-<img src="images/notes-theme.png" width="328" alt="The note theme menu with Light selected among System, Light, Dark and OLED">
-
-### Closing, restoring and starting notes at sign-in
-
-- **Ctrl+W** or the small tab **×** asks before removing a saved note from the notebook and stopping its sign-in reminder. The draft or original file stays on disk. Closing a window with the upper-right **×** keeps its tabs for next time. Minimize hides the note in the Windows notification area. Click the Skyleaf Notes icon to restore it or right-click for **Restore notes**, individual notes and **Exit notes**. If the tray is unavailable, each visible note window gets a taskbar button.
-- Use **⋯ → Open at sign-in** on up to 24 local notes. They reopen without requesting focus and keep their last pin and opacity. Pinning alone never enables startup. Manage them in **Settings → General → Startup reminders → Show list**. Disabling a reminder leaves the file intact.
-
-<img src="images/notes-tray.png" width="332" alt="Skyleaf Notes tray menu with Open drafts, Restore notes, three individual files and Exit notes">
-
-*Right-click the leaf near the clock and choose a tab by name. Use **Restore notes** to bring back the group.*
-
-- In the reader, **Settings → General → Default apps → Set defaults…** opens Windows Settings. Choose which supported PDFs, images and plain-text formats to open with Skyleaf.
-
-You can also run `skyleaf.exe --note` to resume your notebook directly.
+In the reader, **Settings → General → Default apps → Set defaults…** opens Windows Settings, where you choose which PDFs, images and text formats open with Skyleaf. You can also run `skyleaf.exe --note` to open your notes directly.
 
 ## Photos
 
@@ -154,7 +148,8 @@ To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text 
   between the actions. **Clear** empties the list. **Show recent files** in Settings → General turns it on again.
 - **Size:** Ctrl + wheel zooms around the pointer, a tenth a notch, at once. Ctrl + / Ctrl − and
   the "− 100% +" bar at the bottom glide through the zoom steps (a click on the percentage =
-  actual size). Ctrl+0 (or Ctrl+1) actual size, Ctrl+9 (or Ctrl+2) fit page. A window opens as
+  actual size). The first sign on the bar fits the page; a second click fits the width. Ctrl+0 (or
+  Ctrl+1) actual size, Ctrl+9 (or Ctrl+2) fit page. A window opens as
   tall as the screen, centred, as wide as the whole first page (or the photo) needs. Page Up,
   Page Down and Space go from page to page where a whole page fits.
 - **Default PDF zoom:** choose **Fit page**, **Fit width** or **As last time** in Settings →
@@ -172,7 +167,7 @@ To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text 
   author forbids printing or copying text is respected.
 - **Updates** — Choose **Check for updates** in the More menu. On an automatic offer,
   **Skip this version** dismisses only that release.
-- **Theme** — Use the toolbar theme button to cycle through System, Light, Dark and OLED.
+- **Theme** — Choose **System**, **Light**, **Dark** or **OLED** in Settings → Appearance. The reader and the notes share it.
 
 ## Explorer thumbnails and printing
 

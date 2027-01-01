@@ -85,6 +85,11 @@ impl Note {
                         self.dirty.set(false);
                         self.send(EM_SETMODIFY, 0, 0);
                         self.title();
+                        // Seldom, and only once the writing pauses: a word that it is kept.
+                        if interactive && self.said_saved.get().is_none_or(|t| t.elapsed().as_secs() > 60) {
+                            self.said_saved.set(Some(std::time::Instant::now()));
+                            self.say(chrome::Said::Saved);
+                        }
                         if !self.kept.get() && (self.draft_saved.get() || self.pinned.get()) {
                             self.remember_tabs();
                         }
@@ -93,7 +98,7 @@ impl Note {
                     Err(reason) => {
                         self.recover(&text)?;
                         return Err(format!(
-                            "{reason}\n\nYour edits are safe in Open drafts. Use Save as to choose another file."
+                            "{reason}\n\nYour edits are safe: choose Find a note to see them, or Save a copy to put them in another file."
                         ));
                     }
                 }

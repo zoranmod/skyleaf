@@ -9,7 +9,8 @@ struct Key {
     name: &'static str,
     side: i32,
     color: u32,
-    dark: bool,
+    /// Light and shadow as on dark or light glass; None for a flat sign.
+    dark: Option<bool>,
 }
 
 thread_local! {
@@ -18,32 +19,31 @@ thread_local! {
 
 fn name(id: usize, pinned: bool) -> Option<&'static str> {
     Some(match id {
-        NEW | BIGGER => "plus",
-        SMALLER => "minus",
+        NEW => "plus",
+        TEXT_SIZE => "text-size",
         OPEN => "open",
-        DRAFTS => "history",
+        FINDER => "search",
         RESTORE_NOTES | tray::FIRST_NOTE.. => "document",
-        SAVE => "save",
-        FIND => "search",
+        SAVE | SAVE_AS => "save",
+        FIND => "find",
         MINIMIZE => "minimize",
-        CLEAN => "clean",
         CLOSE | CLOSE_TAB | DISMISS => "close",
-        THEME_FIRST..=THEME_LAST => theme::CHOICES[id - THEME_FIRST].glyph(),
         MORE => "more",
         VOICE | SPEAK => "mic",
         LANGUAGES => "gear",
-        PIN if pinned => "unpin",
+        PIN if pinned => "pin-on",
         PIN => "pin",
-        OPACITY => "fade",
         NEXT => "down",
         PREV => "up",
-        NEXT_TAB => "right",
         DETACH => "launch",
         REMINDER => "daily",
         TASK => "check",
-        RESET => "actual",
         _ => return None,
     })
+}
+
+pub(super) fn known(id: usize) -> bool {
+    name(id, false).is_some()
 }
 
 fn rasterize(key: Key) -> Option<Dib> {
@@ -67,8 +67,8 @@ fn rasterize(key: Key) -> Option<Dib> {
         let upper = if i >= stride { data[i - stride].alpha() as u32 } else { 0 };
         let lower = data.get(i + stride).map_or(0, |p| p.alpha() as u32);
         let clear = 255 - alpha;
-        let glint = upper * clear * (if key.dark { 22 } else { 80 }) / 65025;
-        let shade = lower * clear * (if key.dark { 70 } else { 23 }) / 65025;
+        let glint = upper * clear * key.dark.map_or(0, |d| if d { 22 } else { 80 }) / 65025;
+        let shade = lower * clear * key.dark.map_or(0, |d| if d { 70 } else { 23 }) / 65025;
         let channel = |shift: u32| ((key.color >> shift & 255) * alpha + 127) / 255 + glint;
         *pixel = (alpha + shade + glint) << 24 | channel(24) << 16 | channel(16) << 8 | channel(8);
     }
@@ -92,7 +92,17 @@ fn cached(key: Key) -> Option<Rc<Dib>> {
 
 pub(super) fn draw(dc: HDC, rect: RECT, id: usize, color: u32, side: i32, dark: bool, pinned: bool) -> bool {
     let Some(name) = name(id, pinned) else { return false };
-    let Some(bitmap) = cached(Key { name, side, color, dark }) else { return false };
+    place(dc, rect, Key { name, side, color, dark: Some(dark) })
+}
+
+/// A sign as it is, without the light and shadow of a cut in glass.
+pub(super) fn plain(dc: HDC, rect: RECT, name: &'static str, color: u32, side: i32) -> bool {
+    place(dc, rect, Key { name, side, color, dark: None })
+}
+
+fn place(dc: HDC, rect: RECT, key: Key) -> bool {
+    let side = key.side;
+    let Some(bitmap) = cached(key) else { return false };
     let x = (rect.left + rect.right - side) / 2;
     let y = (rect.top + rect.bottom - side) / 2;
     let blend = BLENDFUNCTION {
@@ -109,10 +119,10 @@ mod tests {
     use super::*;
     #[test]
     fn controls_have_visible_masks_and_do_not_paint_a_frame() {
-        for id in [NEW, OPEN, SAVE, VOICE, MORE, PIN, FIND, CLEAN, CLOSE, OPACITY, DETACH, DRAFTS, REMINDER] {
+        for id in [NEW, OPEN, SAVE, VOICE, MORE, PIN, FIND, CLOSE, DETACH, FINDER, REMINDER, TEXT_SIZE] {
             for side in [18, 30] {
                 let mut bitmap =
-                    rasterize(Key { name: name(id, false).unwrap(), side, color: 0xffffffff, dark: true }).unwrap();
+                    rasterize(Key { name: name(id, false).unwrap(), side, color: 0xffffffff, dark: Some(true) }).unwrap();
                 let pixels = bitmap.pixels();
                 assert!(pixels.iter().any(|&p| p >> 24 > 128));
                 assert_eq!(pixels[0], 0);

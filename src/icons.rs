@@ -62,6 +62,11 @@ const ICONS: &[(&str, &str)] = &[
     icon("link", r#"<path d="M8.4 11.6l3.2-3.2"/><path d="M9.1 6.4l1.3-1.3a2.9 2.9 0 0 1 4.1 4.1l-1.3 1.3"/><path d="M10.9 13.6l-1.3 1.3a2.9 2.9 0 0 1-4.1-4.1l1.3-1.3"/>"#),
     icon("left", r#"<path d="M12.5 5l-5 5 5 5"/>"#),
     icon("right", r#"<path d="M7.5 5l5 5-5 5"/>"#),
+    icon("find", r#"<path d="M3 5h9M3 9h5M3 13h4"/><circle cx="12.4" cy="11.9" r="3.4"/><path d="M15 14.5l2.6 2.6"/>"#),
+    icon("text-size", r#"<path d="M2.5 15.5 6.6 5h.5l4.1 10.5M3.9 12h5.9M12.2 15.5l2.6-6.6h.4l2.6 6.6M13.1 13.2h3.8"/>"#),
+    icon("box", r#"<rect x="3.2" y="3.2" width="13.6" height="13.6" rx="3.6"/>"#),
+    icon("box-full", r#"<rect x="2.5" y="2.5" width="15" height="15" rx="4.2" fill="black" stroke="none"/>"#),
+    icon("pin-on", r#"<path d="M7.2 3h5.6l-.9 4.6 2.6 2.9H5.5l2.6-2.9z" fill="black"/><path d="M10 10.5V17"/>"#),
     icon("check", r#"<path d="M4.5 10.5l3.5 3.5 7.5-8"/>"#),
     icon("more", r#"<circle cx="4.5" cy="10" r="1.25" fill="black" stroke="none"/><circle cx="10" cy="10" r="1.25" fill="black" stroke="none"/><circle cx="15.5" cy="10" r="1.25" fill="black" stroke="none"/>"#),
     // a push pin (pin on top), two pages one behind the other (fade), corners round a page (clean view)

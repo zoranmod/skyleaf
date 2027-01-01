@@ -33,28 +33,12 @@ pub enum Choice {
 pub const CHOICES: [Choice; 4] = [Choice::System, Choice::Light, Choice::Dark, Choice::Oled];
 
 impl Choice {
-    pub fn next(self) -> Choice {
-        match self {
-            Choice::System => Choice::Light,
-            Choice::Light => Choice::Dark,
-            Choice::Dark => Choice::Oled,
-            Choice::Oled => Choice::System,
-        }
-    }
     pub fn glyph(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::Light => "sun",
             Self::Dark => "moon",
             Self::Oled => "oled",
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Choice::System => "System",
-            Choice::Light => "Light",
-            Choice::Dark => "Dark",
-            Choice::Oled => "OLED",
         }
     }
     pub fn key(self) -> &'static str {

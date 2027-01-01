@@ -69,8 +69,11 @@ impl Entry {
         let height = menu_height(scale);
         let font = scale.max(0.8);
         let tab = matches!(self.cmd, MenuCmd::Tab(_));
-        let tile = t.hover_tile(self.cmd == MenuCmd::Recycle, false);
-        let ink = if !self.enabled { t.disabled } else if lit { t.fill_text } else { t.text };
+        // (one quiet tile for the chosen row, as in the notes' menus; only deleting is red)
+        let danger = self.cmd == MenuCmd::Recycle;
+        let tile = t.hover_tile(true, false);
+        let quiet = with_alpha(t.text, 0.1);
+        let ink = if !self.enabled { t.disabled } else { t.text };
         let hint = if !self.enabled || lit { ink } else { t.text2 };
         let symbol = if narrow { 14.0 } else { 16.0 * font };
         let checked = self.checked == Some(true);
@@ -81,12 +84,12 @@ impl Entry {
             .rounded(px(theme::tokens::radius::MENU_ITEM))
             .text_size(px(13.0 * font)).text_color(ink)
             .group(theme::TILE_GROUP)
-            .when(self.enabled && lit, |d| d.bg(t.fill))
-            .when(self.enabled && !lit, move |d| d.hover(move |s| tile.on(s)))
+            .when(self.enabled && lit, |d| d.bg(quiet))
+            .when(self.enabled && !lit, move |d| d.hover(move |s| if danger { tile.on(s) } else { s.bg(quiet) }))
             .child(div().size(px(symbol)).flex_none()
                 .when(!tab || checked, |d| {
-                    let color = if tab && !lit { t.accent_fg } else { hint };
-                    d.child(icon_on(self.cmd.glyph(), symbol, color, if lit || !self.enabled { ink } else { tile.ink }))
+                    let color = if tab { t.accent_fg } else { hint };
+                    d.child(icon_on(self.cmd.glyph(), symbol, color, if danger && self.enabled { tile.ink } else { ink }))
                 }))
             .child(div().flex_1().min_w_0()
                 .when(tab, |d| d.truncate())
@@ -99,12 +102,11 @@ impl Entry {
                 .child(self.keys));
         }
         if self.checked.is_some() && !tab {
-            // An empty square still reads as a switchable preference. The
-            // tick stays visible on the solid blue keyboard selection.
+            // An empty square still reads as a switchable preference.
             let side = if narrow { 13. } else { 14. * font };
             row = row.child(div().size(px(side)).flex_none().flex().items_center().justify_center()
                 .rounded(px(theme::tokens::radius::CHECKBOX))
-                .border_1().border_color(if lit { t.fill_text } else if checked { t.fill } else { t.border_strong })
+                .border_1().border_color(if checked { t.fill } else { t.border_strong })
                 .when(checked, |d| d.bg(t.fill).child(icon_on("check", side - 1., t.fill_text, t.fill_text))));
         }
         row
@@ -360,18 +362,15 @@ impl Reader {
         let row_h = menu_height(scale);
         let natural = list_height(&lines, scale);
         let pin_settings = self.more && !narrow && max_h >= row_h * 3. + 4. * MENU_PAD + 1.;
-        let version_h = (24. * scale.max(0.8)).max(22.);
-        let version = pin_settings && max_h >= natural + SEPARATOR_H + version_h;
         // With an 800 × 600 image at 150% scaling there is room for
         // one line of dimensions, but not a full extra command row.
         let info_h = if self.menu.is_some() && !self.more && !self.tab_menu
             && self.t.photo.as_ref().is_some_and(|p| p.image.is_some()) && !narrow
-            && max_h >= natural + version_h + 1.
+            && max_h >= natural + (24. * scale.max(0.8)).max(22.) + 1.
         {
             (row_h + MENU_PAD + 1.).min(max_h - natural)
         } else { 0. };
-        let fixed_h = if pin_settings { row_h + SEPARATOR_H } else { 0. }
-            + if version { version_h } else { 0. } + info_h;
+        let fixed_h = if pin_settings { row_h + SEPARATOR_H } else { 0. } + info_h;
         let mut panel = div().id(id).occlude()
             .track_focus(&self.menu_focus)
             .key_context("Menu")
@@ -419,10 +418,6 @@ impl Reader {
                 .child(div().h(px(1.)).flex_none().bg(t.stroke2))
                 .child(div().flex_none().p(px(MENU_PAD)).child(row));
         }
-        if version {
-            panel = panel.child(div().h(px(version_h)).flex_none().pl(px(4. + 36. * scale.max(0.8)))
-                .font_family(NUM_FONT).text_size(px(12.5 * scale.max(0.8))).text_color(t.text3).child(version_label()));
-        }
         panel
     }
 
@@ -466,7 +461,7 @@ impl Reader {
                 (ww - width) / 2.
             } else {
                 let fit = self.title_fit();
-                ww - 3. * fit.caption - 6. - (if fit.theme { fit.button + 2. } else { 0. }) - width
+                ww - 3. * fit.caption - 6. - width
             };
             (left, top)
         } else {

@@ -10,14 +10,13 @@ struct Item {
     id: usize,
     name: String,
     keys: &'static str,
-    icon: &'static str,
     enabled: bool,
     checked: Option<bool>,
     group: bool,
 }
 
-fn item(id: usize, name: impl Into<String>, keys: &'static str, icon: &'static str) -> Item {
-    Item { id, name: name.into(), keys, icon, enabled: true, checked: None, group: false }
+fn item(id: usize, name: impl Into<String>, keys: &'static str) -> Item {
+    Item { id, name: name.into(), keys, enabled: true, checked: None, group: false }
 }
 
 impl Item {
@@ -53,14 +52,31 @@ struct Menu {
     dpi: i32,
     glass: Option<Dib>,
     ground: HBRUSH,
-    face: HFONT,
-    keys: HFONT,
-    icon: HFONT,
+    face: Font,
+    keys: Font,
+    /// Where the row of the text size is on the screen: its ends make the text smaller and larger.
+    size_row: Cell<RECT>,
+    framed: Cell<bool>,
 }
 
 impl Menu {
     fn px(&self, dip: i32) -> i32 {
         (self.dpi * dip + 48) / 96
+    }
+
+    /// The text size's row: what choosing it with the pointer where it is means.
+    fn size_choice(&self) -> usize {
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        let row = self.size_row.get();
+        let from_right = row.right - p.x;
+        if !inside(row, p) || from_right < self.px(36) {
+            BIGGER
+        } else if from_right < self.px(86) {
+            RESET
+        } else {
+            SMALLER
+        }
     }
 }
 
@@ -69,9 +85,6 @@ impl Drop for Menu {
         unsafe {
             let _ = DestroyMenu(self.handle);
             let _ = DeleteObject(self.ground.into());
-            for font in [self.face, self.keys, self.icon] {
-                let _ = DeleteObject(font.into());
-            }
         }
     }
 }
@@ -89,12 +102,12 @@ impl Note {
         self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
         let selected = sel.cpMin != sel.cpMax;
         let items = vec![
-            item(EM_UNDO as usize, "Undo", "Ctrl+Z", "\u{e7a7}").enabled(self.send(EM_CANUNDO, 0, 0) != 0),
-            item(EM_REDO as usize, "Redo", "Ctrl+Y", "\u{e7a6}").enabled(self.send(EM_CANREDO, 0, 0) != 0),
-            item(WM_CUT as usize, "Cut", "Ctrl+X", "\u{e8c6}").enabled(selected).group(),
-            item(WM_COPY as usize, "Copy", "Ctrl+C", "\u{e8c8}").enabled(selected),
-            item(WM_PASTE as usize, "Paste", "Ctrl+V", "\u{e77f}").enabled(self.send(EM_CANPASTE, 0, 0) != 0),
-            item(EM_SETSEL as usize, "Select all", "Ctrl+A", "\u{e8b3}").group(),
+            item(EM_UNDO as usize, "Undo", "Ctrl+Z").enabled(self.send(EM_CANUNDO, 0, 0) != 0),
+            item(EM_REDO as usize, "Redo", "Ctrl+Y").enabled(self.send(EM_CANREDO, 0, 0) != 0),
+            item(WM_CUT as usize, "Cut", "Ctrl+X").enabled(selected).group(),
+            item(WM_COPY as usize, "Copy", "Ctrl+C").enabled(selected),
+            item(WM_PASTE as usize, "Paste", "Ctrl+V").enabled(self.send(EM_CANPASTE, 0, 0) != 0),
+            item(EM_SETSEL as usize, "Select all", "Ctrl+A").group(),
         ];
         let cmd = self.popup(self.hwnd, pt, false, items) as u32;
         self.modal.set(false);
@@ -103,115 +116,70 @@ impl Note {
         }
     }
 
-    pub(in crate::notes) fn confirm_remove(&self, reminder: bool) -> bool {
-        let mut pt = POINT { x: self.bounds().right - self.px(8), y: self.top() };
-        if !unsafe { ClientToScreen(self.hwnd, &mut pt) }.as_bool() {
-            return false;
-        }
-        let message = if reminder { "Close tab and stop its reminder?" } else { "Close this tab?" };
-        self.popup(
-            self.hwnd,
-            pt,
-            true,
-            vec![
-                item(136, message, "", "\u{e946}").enabled(false),
-                item(137, "Keep tab open", "Esc", "\u{e72b}"),
-                item(
-                    CLOSE_TAB,
-                    "Close tab",
-                    if self.draft_saved.get() { "Keep draft" } else { "Keep file" },
-                    "\u{e8bb}",
-                ),
-            ],
-        ) == CLOSE_TAB
-    }
-
-    pub(in crate::notes) fn theme_menu(&self) -> usize {
-        let r = self.buttons(self.bounds())[3].rect;
-        let mut anchor = POINT { x: r.right, y: r.bottom + self.px(4) };
-        if !unsafe { ClientToScreen(self.hwnd, &mut anchor) }.as_bool() {
-            return 0;
-        }
-        let items = theme::CHOICES
-            .iter()
-            .enumerate()
-            .map(|(i, &choice)| {
-                item(THEME_FIRST + i, choice.name(), "", "\u{e793}").check(choice == self.appearance.get().choice)
-            })
-            .collect();
-        self.popup(self.hwnd, anchor, true, items)
-    }
-
     pub(in crate::notes) fn menu(&self) -> usize {
-        let r = self.buttons(self.bounds())[2].rect;
-        let mut anchor = POINT { x: r.right, y: r.bottom + self.px(4) };
-        if !unsafe { ClientToScreen(self.hwnd, &mut anchor) }.as_bool() {
-            return 0;
-        }
-        let tabs = self.has_tabs();
-        let internal = self.draft_saved.get() || self.path.borrow().is_none();
+        let Some(anchor) = self.menu_anchor() else { return 0 };
         let reminder = self.is_reminder();
         let available = reminder || self.can_remind();
-        let items = vec![
-            item(NEW, "New tab", "Ctrl+N", "\u{e710}"),
-            item(OPEN, "Open…", "Ctrl+O", "\u{e838}"),
-            item(DRAFTS, "Open drafts…", "", "\u{e8b7}"),
-            item(SAVE, if internal { "Save a copy…" } else { "Save" }, "Ctrl+S", "\u{e74e}"),
-            item(SAVE_AS, "Save as…", "F12", "\u{e792}"),
-            item(FIND, "Find…", "Ctrl+F", "\u{e721}").group(),
-            item(VOICE, "Voice typing…", "Win+H", "\u{e720}"),
-            item(TASK, "Toggle checklist item", "Ctrl+Enter", "\u{e73a}"),
-            item(PIN, "Always on top", "Ctrl+Shift+T", "\u{e718}").group().check(self.pinned.get()),
-            item(REMINDER, "Open at sign-in", if available { "" } else { "Save locally first" }, "\u{e916}")
+        let mut items = vec![
+            item(NEW, "New note", "Ctrl+N"),
+            item(OPEN, "Open…", "Ctrl+O"),
+            item(FINDER, "Find a note…", "Ctrl+P"),
+            item(FIND, "Find in this note", "Ctrl+F").group(),
+            item(TASK, "Checklist", "Ctrl+Enter"),
+            item(VOICE, "Voice typing…", "Win+H"),
+            item(SAVE_AS, "Save a copy…", "F12"),
+            item(PIN, "Keep on top", "Ctrl+Shift+T").group().check(self.pinned.get()),
+            item(REMINDER, "Open at sign-in", if available { "" } else { "Save locally first" })
                 .check(reminder)
                 .enabled(available),
-            item(OPACITY, "Cycle opacity", "Ctrl+Shift+O", "\u{e790}"),
-            item(
-                CLEAN,
-                if self.clean.get() { "Exit clean view" } else { "Clean view" },
-                if self.clean.get() { "Esc" } else { "Ctrl+Shift+F" },
-                "\u{e740}",
-            )
-            .check(self.clean.get()),
-            item(BIGGER, "Zoom in", "Ctrl++", "\u{e8a3}").enabled(self.zoom.get() < 300).group(),
-            item(SMALLER, "Zoom out", "Ctrl+−", "\u{e71f}").enabled(self.zoom.get() > 60),
-            item(RESET, "Actual size", "Ctrl+0", "\u{e9a6}"),
-            item(NEXT_TAB, "Next tab", "Ctrl+Tab", "\u{e72a}").enabled(tabs).group(),
-            item(DETACH, "Move tab to new window", "Ctrl+Shift+N", "\u{e8a7}").enabled(tabs),
-            item(CLOSE_TAB, "Close tab", "Ctrl+W", "\u{e8bb}"),
+            item(TEXT_SIZE, "Text size", ""),
         ];
-        let items = items.into_iter().filter(|i| i.id != SAVE_AS || !internal).collect();
+        if self.has_tabs() {
+            items.push(item(DETACH, "Move to new window", "Ctrl+Shift+N").group());
+            items.push(item(CLOSE_TAB, "Close this note", "Ctrl+W"));
+        } else {
+            items.push(item(CLOSE_TAB, "Close this note", "Ctrl+W").group());
+        }
         self.popup(self.hwnd, anchor, true, items)
+    }
+
+    /// Every tab of the window, when they don't all fit in its row.
+    pub(in crate::notes) fn tab_menu(&self, anchor: POINT, tabs: &[Rc<Note>]) -> Option<Rc<Note>> {
+        let items = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, n)| item(tray::FIRST_NOTE + i, n.name(), "").check(n.hwnd == self.hwnd))
+            .collect();
+        let chosen = self.popup(self.hwnd, anchor, false, items);
+        tabs.get(chosen.checked_sub(tray::FIRST_NOTE)?).cloned()
     }
 
     pub(in crate::notes) fn voice_menu(&self) -> usize {
-        let Some(mut pt) = self.voice_anchor() else { return 0 };
+        let Some(pt) = self.menu_anchor() else { return 0 };
         let lang = unsafe { GetKeyboardLayout(0) }.0 as usize as u16;
         let mut items = vec![
-            item(SPEAK, "Start voice typing", "Win+H", "\u{e720}"),
-            item(127, "Windows uses online speech", "", "\u{e946}").enabled(false),
+            item(SPEAK, "Start voice typing", "Win+H"),
+            item(127, "Windows uses online speech", "").enabled(false),
         ];
         if super::super::voice::suggest_croatian(lang) {
-            items.push(item(128, "Try Croatian (Croatia)", "", "\u{e774}").enabled(false));
+            items.push(item(128, "Try Croatian (Croatia)", "").enabled(false));
         }
-        items.push(item(129, "Switch input language", "Win+Space", "\u{e765}").enabled(false));
-        items.push(item(LANGUAGES, "Language settings…", "", "\u{e713}").group());
-        pt.x += self.px(157);
-        pt.y -= self.px(17 + items.len() as i32 * 32);
+        items.push(item(129, "Switch input language", "Win+Space").enabled(false));
+        items.push(item(LANGUAGES, "Language settings…", "").group());
         self.popup(self.hwnd, pt, true, items)
     }
 
     pub(in crate::notes) fn tray_menu(&self, owner: HWND, anchor: POINT, notes: &[Rc<Note>]) -> usize {
-        let mut items = vec![item(NEW, "New tab", "Ctrl+N", "\u{e710}"), item(DRAFTS, "Open drafts…", "", "\u{e8b7}")];
-        items.push(item(RESTORE_NOTES, "Restore notes", "", "\u{e8a5}"));
+        let mut items = vec![item(NEW, "New note", "Ctrl+N"), item(FINDER, "Find a note…", "")];
+        items.push(item(RESTORE_NOTES, "Show all notes", ""));
         for (i, note) in notes.iter().enumerate() {
             // Use titles, never note contents or full paths.
             let prefix = if note.dirty.get() { "•  " } else { "" };
-            let mut entry = item(tray::FIRST_NOTE + i, format!("{}{}", prefix, note.name()), "", "\u{e8a5}");
+            let mut entry = item(tray::FIRST_NOTE + i, format!("{}{}", prefix, note.name()), "");
             entry.group = i == 0;
             items.push(entry);
         }
-        items.push(item(CLOSE, "Exit notes", "", "\u{e8bb}").group());
+        items.push(item(CLOSE, "Close notes", "").group());
         self.popup(owner, anchor, true, items)
     }
 
@@ -221,7 +189,7 @@ impl Note {
         }
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as i32;
         let px = |u: i32| (u * dpi + 48) / 96;
-        let width = px(if right { 314 } else { 218 });
+        let width = px(if right { 276 } else { 218 });
         let height = 2 * px(4) + items.iter().map(|i| px(if i.group { 41 } else { 32 })).sum::<i32>();
         let tray = owner != self.hwnd;
         let mut x = if right { anchor.x - width } else { anchor.x };
@@ -269,9 +237,10 @@ impl Note {
                 dpi,
                 glass,
                 ground: CreateSolidBrush(rgb(self.palette().surface)),
-                face: face(px(13), 400, w!("Segoe UI")),
-                keys: face(px(12), 400, w!("Segoe UI")),
-                icon: face(px(15), 400, w!("Segoe MDL2 Assets")),
+                face: Font::new(px(13), 400),
+                keys: Font::new(px(12), 400),
+                size_row: Cell::default(),
+                framed: Cell::new(false),
             });
             let style = MENUINFO {
                 cbSize: size_of::<MENUINFO>() as u32,
@@ -318,16 +287,48 @@ impl Note {
             )
             .0 as usize;
             ACTIVE.set(None);
+            if result == TEXT_SIZE {
+                return menu.size_choice();
+            }
             if menu.items.iter().any(|item| item.enabled && item.id == result) { result } else { 0 }
         }
     }
 
+    /// The menu's own window gets the family's round corners and a quiet outline.
+    fn round_menu(&self) -> bool {
+        unsafe extern "system" fn find(h: HWND, l: LPARAM) -> windows::core::BOOL {
+            let mut class = [0; 16];
+            let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
+            if class[..n].iter().copied().eq("#32768".encode_utf16()) && unsafe { IsWindowVisible(h) }.as_bool() {
+                unsafe { *(l.0 as *mut HWND) = h };
+                return false.into();
+            }
+            true.into()
+        }
+        let mut menu = HWND::default();
+        unsafe {
+            let thread = windows::Win32::System::Threading::GetCurrentThreadId();
+            let _ = EnumThreadWindows(thread, Some(find), LPARAM(&mut menu as *mut _ as isize));
+            if menu.is_invalid() {
+                return false;
+            }
+            let p = self.palette();
+            let (round, edge) = (DWMWCP_ROUND, rgb(p.border));
+            let _ = DwmSetWindowAttribute(menu, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as _, 4);
+            let _ = DwmSetWindowAttribute(menu, DWMWA_BORDER_COLOR, &edge as *const _ as _, 4);
+        }
+        true
+    }
+
     // These structures are supplied by Windows only during native menu tracking.
     pub(in crate::notes) fn menu_item_message(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-        if w.0 != 0 || l.0 == 0 {
+        let m = ACTIVE.with_borrow(Clone::clone)?;
+        if !m.framed.get() && matches!(msg, WM_DRAWITEM | WM_ENTERIDLE) {
+            m.framed.set(self.round_menu());
+        }
+        if w.0 != 0 || l.0 == 0 || msg == WM_ENTERIDLE {
             return None;
         }
-        let m = ACTIVE.with_borrow(Clone::clone)?;
         unsafe {
             match msg {
                 WM_MEASUREITEM => {
@@ -367,16 +368,6 @@ impl Note {
         let mut r = draw.rcItem;
         let px = |u| m.px(u);
         let selected = row.enabled && draw.itemState.0 & ODS_SELECTED.0 != 0;
-        let hovered = selected
-            && unsafe {
-                let mut point = POINT::default();
-                let mut hit = RECT::default();
-                GetCursorPos(&mut point).is_ok()
-                    && GetMenuItemRect(None, m.handle, i as u32, &mut hit).is_ok()
-                    && (hit.left..hit.right).contains(&point.x)
-                    && (hit.top..hit.bottom).contains(&point.y)
-            };
-        let lit = selected && !hovered;
         let height = r.bottom - r.top;
         let shown = m.glass.as_ref().is_some_and(|bd| unsafe {
             StretchBlt(dc, r.left, r.top, r.right - r.left, height, Some(bd.dc), 0, r.top, bd.size.0, height, SRCCOPY)
@@ -399,69 +390,56 @@ impl Note {
         r.left += px(4);
         r.right -= px(4);
         if selected {
-            tile(dc, r, 2 * px(tokens::radius::MENU_ITEM as i32), if lit { p.fill } else { p.accent_soft });
+            veil(dc, r, px(5), p.text, 0.1);
         }
-        let ink = if lit {
-            p.fill_text
-        } else if row.enabled {
-            p.text
-        } else {
-            p.muted2
-        };
-        let hint = if lit {
-            ink
-        } else if hovered {
-            p.accent_fg
-        } else {
-            p.muted
-        };
+        let ink = if row.enabled { p.text } else { p.muted2 };
+        let hint = if selected { p.text } else { p.muted };
         unsafe {
             let _ = SetBkMode(dc, TRANSPARENT);
         }
         let text_rect = |a, b| RECT { left: r.left + px(a), right: r.right - px(b), ..r };
         let area = RECT { left: r.left + px(7), right: r.left + px(29), ..r };
-        if !glyph::draw(dc, area, row.id, hint, px(18), self.appearance.get().kind != Kind::Light, false) {
-            label(dc, area, row.icon, m.icon, hint, DT_CENTER);
-        }
+        glyph::draw(dc, area, row.id, hint, px(17), self.appearance.get().kind != Kind::Light, false);
         let right = if let Some(on) = row.checked {
-            let k = px(7);
+            let k = px(8);
             let cy = (r.top + r.bottom) / 2;
-            let mark = RECT { left: r.right - px(17) - k, right: r.right - px(17) + k, top: cy - k, bottom: cy + k };
-            let edge = if lit {
-                p.fill_text
-            } else if on {
-                p.fill
-            } else {
-                p.border_strong
-            };
-            tile(dc, mark, px(6), edge);
+            let mark = RECT { left: r.right - px(18) - k, right: r.right - px(18) + k, top: cy - k, bottom: cy + k };
             if on {
-                label(dc, mark, "✓", m.keys, if lit { p.fill } else { p.fill_text }, DT_CENTER);
+                glyph::plain(dc, mark, "box-full", p.fill, 2 * k);
+                glyph::plain(dc, mark, "check", p.fill_text, 2 * k - px(4));
             } else {
-                tile(
-                    dc,
-                    RECT { left: mark.left + 1, top: mark.top + 1, right: mark.right - 1, bottom: mark.bottom - 1 },
-                    px(5),
-                    if lit { p.fill } else { p.surface },
-                );
+                glyph::plain(dc, mark, "box", p.border_strong, 2 * k);
             }
             34
         } else {
             10
         };
-        let mut bounds = text_rect(36, right);
+        let indent = if m.items.iter().any(|i| glyph::known(i.id)) { 36 } else { 12 };
+        let mut bounds = text_rect(indent, right);
         if !row.keys.is_empty() {
             let mut size = SIZE::default();
             let units = row.keys.encode_utf16().collect::<Vec<_>>();
             unsafe {
-                let old = SelectObject(dc, m.keys.into());
+                let old = SelectObject(dc, m.keys.0.into());
                 let _ = GetTextExtentPoint32W(dc, &units, &mut size);
                 SelectObject(dc, old);
             }
-            label(dc, bounds, row.keys, m.keys, hint, DT_RIGHT);
+            label(dc, bounds, row.keys, m.keys.0, hint, DT_RIGHT);
             bounds.right -= size.cx + px(8);
         }
-        label(dc, bounds, &row.name, m.face, ink, DT_LEFT);
+        if row.id == TEXT_SIZE {
+            let mut row = RECT::default();
+            if unsafe { GetMenuItemRect(None, m.handle, i as u32, &mut row) }.is_ok() {
+                m.size_row.set(row);
+            }
+            let ends = [(r.right - px(104), "minus"), (r.right - px(28), "plus")];
+            for (x, name) in ends {
+                glyph::plain(dc, RECT { left: x, right: x + px(22), ..r }, name, p.text, px(16));
+            }
+            let middle = RECT { left: r.right - px(82), right: r.right - px(28), ..r };
+            label(dc, middle, &format!("{} %", self.zoom.get()), m.keys.0, p.text, DT_CENTER);
+        }
+        label(dc, bounds, &row.name, m.face.0, ink, DT_LEFT);
     }
 }
 

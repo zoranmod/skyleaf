@@ -209,7 +209,16 @@ fn listen(class: &HSTRING) -> Option<flume::Receiver<Request>> {
 // The notification has no payload. Each receiver re-reads its own preferences.
 // Message-only windows keep the wake-up off the desktop and out of other profiles.
 const THEME_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 57;
-static THEME_SENDER: OnceLock<flume::Sender<()>> = OnceLock::new();
+/// A new version has been put in place: the notes go on with it.
+const UPDATED: u32 = THEME_CHANGED + 1;
+static THEME_SENDER: OnceLock<flume::Sender<News>> = OnceLock::new();
+
+/// What the other Skyleaf process has done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum News {
+    Theme,
+    Update,
+}
 
 fn theme_class() -> Option<HSTRING> {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -218,18 +227,18 @@ fn theme_class() -> Option<HSTRING> {
     Some(HSTRING::from(format!("Skyleaf.Theme.{:016X}", h.finish())))
 }
 
-pub fn listen_theme() -> Option<flume::Receiver<()>> {
+pub fn listen_news() -> Option<flume::Receiver<News>> {
     unsafe extern "system" fn receive(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        if msg == THEME_CHANGED {
+        if matches!(msg, THEME_CHANGED | UPDATED) {
             if let Some(tx) = THEME_SENDER.get() {
-                let _ = tx.try_send(());
+                let _ = tx.try_send(if msg == UPDATED { News::Update } else { News::Theme });
             }
             return LRESULT(0);
         }
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
     let class = theme_class()?;
-    let (tx, rx) = flume::bounded(1);
+    let (tx, rx) = flume::bounded(4);
     THEME_SENDER.set(tx).ok()?;
     unsafe {
         let wc = WNDCLASSW {
@@ -243,6 +252,14 @@ pub fn listen_theme() -> Option<flume::Receiver<()>> {
 }
 
 pub fn notify_theme() {
+    tell(THEME_CHANGED);
+}
+
+pub fn notify_update() {
+    tell(UPDATED);
+}
+
+fn tell(message: u32) {
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let Some(class) = theme_class() else { return };
     let mut prev = None;
@@ -251,7 +268,7 @@ pub fn notify_theme() {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid != std::process::id() {
-                let _ = PostMessageW(Some(hwnd), THEME_CHANGED, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
             }
             prev = Some(hwnd);
         }

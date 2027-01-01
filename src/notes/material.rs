@@ -1,61 +1,71 @@
-//! A note uses the reader's blurred glass. The native text control paints its
-//! glyphs over a stationary surface. Re-sample only after a move or resize.
+//! The glass of a note: what lies behind it, blurred and tinted once after a move, a resize or a
+//! change of the window behind it. Never followed while nothing happens.
 use super::*;
 use crate::dib::Dib;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 
 impl Note {
     pub(super) fn refresh_paper(&self) {
-        if !self.appearance.get().glass {
-            return;
-        }
+        let look = self.appearance.get();
         let r = self.bounds();
-        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.;
-        let paper = if !self.clean.get()
-            || scale <= 0.
-            || r.right < 4
-            || r.bottom < 4
-            || i64::from(r.right) * i64::from(r.bottom) > 4_194_304
-        {
-            None
+        let (w, h) = (r.right, r.bottom);
+        let fits = w >= 4 && h >= 4 && i64::from(w) * i64::from(h) <= 9_000_000;
+        let sheet = if look.glass && fits {
+            let shown = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+            crate::glass::sheet(self.hwnd, look.kind, shown)
         } else {
-            let b = if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
-                crate::glass::take_behind(self.hwnd, scale, self.appearance.get().kind)
-            } else {
-                crate::glass::take(
-                    self.hwnd,
-                    (0., 0., r.right as f32 / scale, r.bottom as f32 / scale),
-                    scale,
-                    self.appearance.get().kind,
-                )
-            };
-            b.and_then(|b| materialize(&b, r.right, r.bottom))
+            None
         };
-        self.paper.replace(paper);
+        // (without a picture of what is behind, as on older Windows, a safe middle)
+        self.least.set(sheet.as_ref().map_or(0.6, |s| s.least));
+        self.paper.replace(sheet.and_then(|s| {
+            let mut paper = stretch(&s.pixels, s.size, (w, h))?;
+            finish(&mut paper, look.kind);
+            Some(paper)
+        }));
         self.redraw_all();
     }
+}
 
-    pub(super) fn paper_background(&self, dc: HDC, r: RECT) {
-        if let Some(paper) = self.paper.borrow().as_ref() {
-            let (w, h) = paper.size;
-            let result = unsafe {
-                if (w, h) == (r.right, r.bottom) {
-                    BitBlt(dc, 0, 0, w, h, Some(paper.dc), 0, 0, SRCCOPY)
-                } else {
-                    StretchBlt(dc, 0, 0, r.right, r.bottom, Some(paper.dc), 0, 0, w, h, SRCCOPY).ok()
+/// Looks at the glass again when another window comes to the front or has been moved: what is
+/// behind a note may have changed. Windows tells; nothing is polled.
+pub(super) struct Behind([HWINEVENTHOOK; 2]);
+
+impl Behind {
+    pub(super) fn watch() -> Self {
+        unsafe extern "system" fn changed(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+            for n in all() {
+                if n.hwnd != h && n.selected.get() && n.appearance.get().glass {
+                    unsafe {
+                        if IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool() {
+                            SetTimer(Some(n.hwnd), REFRESH_GLASS, 300, None);
+                        }
+                    }
                 }
-            };
-            if result.is_ok() {
-                return;
             }
         }
-        chrome::fill(dc, r, self.palette().surface);
+        Self([EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND].map(|e| unsafe {
+            SetWinEventHook(e, e, None, Some(changed), 0, 0, WINEVENT_OUTOFCONTEXT)
+        }))
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        for hook in self.0 {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
     }
 }
 
 pub(super) fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
-    let data = b.image.as_bytes(0)?;
     let size = b.image.size(0);
-    let (bw, bh) = (size.width.0, size.height.0);
+    stretch(b.image.as_bytes(0)?, (size.width.0, size.height.0), (w, h))
+}
+
+fn stretch(data: &[u8], (bw, bh): (i32, i32), (w, h): (i32, i32)) -> Option<Dib> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -72,26 +82,36 @@ pub(super) fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<
     unsafe {
         SetStretchBltMode(surface.dc, HALFTONE);
         let _ = SetBrushOrgEx(surface.dc, 0, 0, None);
-        if StretchDIBits(
-            surface.dc,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-            bw,
-            bh,
-            Some(data.as_ptr().cast()),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        ) <= 0
-        {
+        let bits = Some(data.as_ptr().cast());
+        if StretchDIBits(surface.dc, 0, 0, w, h, 0, 0, bw, bh, bits, &info, DIB_RGB_COLORS, SRCCOPY) <= 0 {
             return None;
         }
+        let _ = GdiFlush();
     }
     Some(surface)
+}
+
+/// A fine grain at the screen's own resolution, and light along the upper edge.
+fn finish(paper: &mut Dib, kind: Kind) {
+    let (w, h) = (paper.size.0 as usize, paper.size.1 as usize);
+    let (grain, light): (f32, [f32; 2]) = match kind {
+        Kind::Dark => (3.2, [30., 10.]),
+        Kind::Light => (2.4, [26., 12.]),
+        Kind::Oled => (0., [22., 0.]),
+    };
+    for (i, pixel) in paper.pixels().iter_mut().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let mut add = (crate::glass::grain(i as u32) - 0.5) * grain;
+        add += light.get(y).copied().unwrap_or(0.);
+        if x == 0 || x + 1 == w {
+            add += light[1];
+        }
+        if y + 1 == h {
+            add -= 4.;
+        }
+        let part = |shift: u32| (((*pixel >> shift & 255) as f32 + add).round().clamp(0., 255.) as u32) << shift;
+        *pixel = part(0) | part(8) | part(16);
+    }
 }
 
 /// Sample at pixel centres. Two overlapping GDI rounded rectangles have

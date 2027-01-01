@@ -12,7 +12,6 @@ pub(super) struct TitleFit {
     pub(super) button: f32,
     pub(super) caption: f32,
     pub(super) rail: f32,
-    pub(super) theme: bool,
     pub(super) opacity: bool,
     pub(super) tabs: std::ops::Range<usize>,
     pub(super) more: bool,
@@ -27,15 +26,13 @@ impl TitleFit {
         let step = button + 2.0;
         let left = 8.0 + tools as f32 * step;
         let right = 8.0 + 3.0 * caption + step;
-        let theme = width >= 2.0 * (right + step).max(left) + 144.0;
-        let right = right + if theme { step } else { 0. };
         let opacity = pinned && width >= 2. * (right + step).max(left) + 144.;
         let rail = left.max(right + if opacity { step } else { 0. });
         let room = (width - rail * 2.0 - 8.0).max(0.0);
         let more = n > 1 && room < n as f32 * 66.0;
         let shown = if more { (((room - step) / 66.0) as usize).clamp(1, n - 1) } else { n };
         let first = current.saturating_sub(shown / 2).min(n - shown);
-        Self { button, caption, rail, theme, opacity, tabs: first..first + shown, more,
+        Self { button, caption, rail, opacity, tabs: first..first + shown, more,
             // The Open button is always present. Reserve the second shortcut for roomy strips.
             plus: n > 1 && room >= n as f32 * 186.0 + step }
     }
@@ -72,7 +69,7 @@ impl Reader {
         let drag = || div().h_full().flex_1().min_w_0().window_control_area(WindowControlArea::Drag);
         let title = if self.print_only { "Print with Skyleaf".to_string() }
             else if self.t.doc.is_none() && self.t.photo.is_none() && self.t.opening.is_none()
-                && self.t.password.is_none() && self.t.error.is_none() { "Skyleaf".to_string() }
+                && self.t.password.is_none() && self.t.error.is_none() { String::new() }
             else { Self::tab_name(&self.t) };
         div().h(px(self.normal_title_h())).w_full().flex().flex_none().items_center()
             .child(div().flex().items_center().h_full().flex_none().w(px(fit.rail)).pl(px(6.0)).gap(px(2.0))
@@ -100,8 +97,9 @@ impl Reader {
                         |c| toolbar_icon("search", glyph, c, self.scale), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
                         })))
-                    .child(self.ghost("open", t, b, b, interactive, false, "Open a file (Ctrl+O)".into(),
-                        |c| toolbar_icon("open", glyph, c, self.scale), cx, |this, w, cx| this.ask_open(w, cx)))
+                    // (the start screen has its own large button for it)
+                    .when(has_doc || self.t.photo.is_some() || self.tabs.len() > 1, |d| d.child(self.ghost("open", t, b, b, interactive, false, "Open a file (Ctrl+O)".into(),
+                        |c| toolbar_icon("open", glyph, c, self.scale), cx, |this, w, cx| this.ask_open(w, cx))))
                     .when(has_doc || self.t.photo.is_some(), |d| d.child(self.ghost("print", t, b, b, (interactive || self.print.is_some()) && !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.photo_ready()), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
                         |c| toolbar_icon("print", glyph, c, self.scale), cx, |this, _, cx| this.ask_print(cx))))
@@ -131,11 +129,6 @@ impl Reader {
                             }
                             cx.notify();
                         }))
-                    .when(fit.theme, |d| {
-                        d.child(self.ghost("theme", t, b, b, interactive, false,
-                            format!("{} theme · Switch to {}", self.settings.theme.name(), self.settings.theme.next().name()),
-                            |c| toolbar_icon(self.settings.theme.glyph(), glyph, c, self.scale), cx, |this, _, cx| this.cycle_theme(cx)))
-                    })
                 ))
                 .child(caption("min", "minimize", WindowControlArea::Min, false))
                 .child(caption("max", max_glyph, WindowControlArea::Max, false))
@@ -267,7 +260,7 @@ mod tests {
 
     #[test]
     fn keep_names_before_showing_a_second_open_button() {
-        let regular = TitleFit::new(786.0, 1.0, 2, 0, 5, false);
+        let regular = TitleFit::new(760.0, 1.0, 2, 0, 5, false);
         assert!(!regular.plus && !regular.more);
         assert!(TitleFit::new(1200.0, 1.0, 2, 0, 5, false).plus);
     }
@@ -277,8 +270,8 @@ mod tests {
         assert!(!TitleFit::new(920., 1., 1, 0, 3, false).opacity);
         assert!(!TitleFit::new(420., 1., 1, 0, 3, true).opacity);
         let fit = TitleFit::new(920., 1., 1, 0, 3, true);
-        assert!(fit.opacity && fit.theme);
-        assert!(fit.rail >= 3. * fit.caption + 3. * (fit.button + 2.));
+        assert!(fit.opacity);
+        assert!(fit.rail >= 3. * fit.caption + 2. * (fit.button + 2.));
     }
 
     #[test]

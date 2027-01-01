@@ -214,7 +214,7 @@ impl Tray {
         // Dispatch only to windows that are still registered after the modal loop.
         let still_open = |target: &Rc<Note>| all().iter().any(|n| Rc::ptr_eq(n, target));
         match selected {
-            NEW | DRAFTS | RESTORE_NOTES if still_open(current) => {
+            NEW | FINDER | RESTORE_NOTES if still_open(current) => {
                 current.activate_tab();
                 current.command(selected);
             }
@@ -284,7 +284,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 tray.register();
                 return LRESULT(0);
             }
-            WM_MEASUREITEM | WM_DRAWITEM => {
+            WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => {
                 if let Some(note) = MENU.with_borrow(Clone::clone)
                     && let Some(result) = note.menu_item_message(msg, w, l)
                 {

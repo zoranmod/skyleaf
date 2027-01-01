@@ -19,11 +19,6 @@ pub(super) fn overflow_thumb(scroll: &gpui::ScrollHandle, tint: Hsla) -> impl In
     .absolute().top(px(6.)).bottom(px(6.)).right(px(1.)).w(px(3.))
 }
 
-/// "Skyleaf 0.3.2 · 29 Nov 2026": the version and the day it was built.
-pub(super) fn version_label() -> String {
-    format!("Skyleaf {} · {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
-}
-
 pub(super) fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
     c.a = a;
     c
@@ -156,52 +151,29 @@ pub(super) fn icon_on(name: &str, size_px: f32, color: Hsla, ink: Hsla) -> impl 
         .group_hover(crate::theme::TILE_GROUP, move |s| s.text_color(ink))
 }
 
-/// A narrow cut edge follows the mask, never the hit rectangle. On content we
-/// use paired light/dark contours, so the same symbols work on photos and paper.
-#[derive(Clone, Copy)]
-pub(super) struct Relief {
-    face: Hsla,
-    edge: Hsla,
-    drop: f32,
+/// The one bar that floats over a page or a photo: a capsule of glass, dense enough to be read on
+/// anything, with plain signs on it. Content scrolls under it, so its glass is a tint, not a
+/// picture taken once.
+pub(super) fn capsule<E: Styled>(e: E, t: &Theme, height: f32) -> E {
+    let (glass, edge) = if t.dark() {
+        (with_alpha(t.pill, 0.88), with_alpha(gpui::white(), 0.14))
+    } else {
+        (with_alpha(t.pill, 0.9), with_alpha(gpui::black(), 0.12))
+    };
+    e.h(px(height))
+        .rounded(px(height / 2.))
+        .bg(glass)
+        .border_1()
+        .border_color(edge)
+        .shadow(vec![
+            BoxShadow { color: with_alpha(gpui::black(), if t.dark() { 0.34 } else { 0.18 }), offset: point(px(0.), px(8.)), blur_radius: px(26.), spread_radius: px(0.) },
+            BoxShadow { color: with_alpha(gpui::black(), if t.dark() { 0.3 } else { 0.1 }), offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
+        ])
 }
 
-impl Reader {
-    pub(super) fn relief(&self) -> Relief {
-        let light = self.t.photo.is_some() || self.settings.night;
-        let graphite = gpui::rgb(0x192334).into();
-        Relief {
-            face: if light { gpui::white() } else { graphite },
-            edge: if light { with_alpha(gpui::black(), 0.78) } else { with_alpha(gpui::white(), 0.91) },
-            drop: 1. / self.scale.max(1.),
-        }
-    }
-}
-
-impl Relief {
-    pub(super) fn sign(self, name: &str, size: f32, selected: bool, enabled: bool, danger: bool) -> AnyElement {
-        let ink = if selected { self.accent() } else { self.face };
-        let over = if danger { gpui::rgb(0xe93e4f).into() } else { self.accent() };
-        div().relative().flex_none().size(px(size))
-            .when(!enabled, |d| d.opacity(0.46))
-            .child(svg().absolute().left_0().top(px(self.drop * 0.5)).size_full()
-                .path(icons::path(&format!("rim-{name}"))).text_color(self.edge))
-            .child(svg().absolute().inset_0().size_full().path(icons::path(name)).text_color(ink)
-                .when(enabled, |d| d.group_hover(theme::TILE_GROUP, move |s| s.text_color(over))))
-            .into_any_element()
-    }
-
-    fn accent(self) -> Hsla {
-        gpui::rgb(if self.face.l > 0.5 { 0x97cbff } else { 0x2466c9 }).into()
-    }
-
-    pub(super) fn number(self, text: String, size: f32) -> AnyElement {
-        let unit = self.drop;
-        let mut label = div().relative().font_family(NUM_FONT).text_size(px(size)).font_weight(FontWeight::SEMIBOLD);
-        for (x, y) in [(0., -unit), (-unit, 0.), (unit, 0.), (0., unit)] {
-            label = label.child(div().absolute().left(px(x)).top(px(y)).whitespace_nowrap().text_color(self.edge).child(text.clone()));
-        }
-        label.child(div().relative().whitespace_nowrap().text_color(self.face).child(text)).into_any_element()
-    }
+/// A number on the capsule: figures of one width, so the bar never shifts.
+pub(super) fn figure(text: String, size: f32, color: Hsla) -> AnyElement {
+    div().font_family(NUM_FONT).text_size(px(size)).text_color(color).child(text).into_any_element()
 }
 
 /// On a solid toolbar a single reflected edge is enough.

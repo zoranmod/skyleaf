@@ -163,6 +163,7 @@ impl Reader {
         )
         .child(icon_on("open", 16., t.fill_text, t.fill_text))
         .child("Open a file…")
+        .tooltip(tip("Open (Ctrl+O), or drop files anywhere in the window", t))
         .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.start_action(Open, w, cx)));
         let action = |id: &'static str, label: &'static str, glyph: &'static str, tip: &str, target, cx: &mut Context<Self>| self.ghost(
             id, t, 100., 32., true, false, tip.into(),
@@ -201,14 +202,6 @@ impl Reader {
                     .text_color(t.text)
                     .child("Skyleaf"),
             )
-            .when(!small, |d| {
-                d.child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(t.text2)
-                        .child("PDFs, photos and notes"),
-                )
-            })
             .child(
                 div()
                     .mt(px(if short { 12. } else { 24. }))
@@ -219,31 +212,7 @@ impl Reader {
                     .child(key_ring(note, self.start_key == Some(BlankNote), radius, t))
                     .child(key_ring(settings, self.start_key == Some(Settings), radius, t)),
             )
-            .when(!small, |d| {
-                d.child(
-                    div()
-                        .mt(px(12.))
-                        .text_size(px(13.))
-                        .text_color(t.text2)
-                        .child("Drop files here or press Ctrl+O"),
-                )
-            })
             .children(self.recent_list(t, cx))
-            .when(!short, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(14.))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .font_family(NUM_FONT)
-                        .text_size(px(12.5))
-                        .text_color(t.text3)
-                        .child(version_label()),
-                )
-            })
     }
 
     /// Reads the recent list again (which files still exist, their names as on disk), off the UI

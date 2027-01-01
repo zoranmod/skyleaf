@@ -507,6 +507,14 @@ pub fn restart(paths: &[PathBuf]) -> bool {
     cmd.spawn().is_ok()
 }
 
+/// Starts the new version's notes with these files, once this process is gone.
+pub fn start_notes(files: &[PathBuf]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--notes-again").arg(std::process::id().to_string()).args(files);
+    cmd.spawn().is_ok()
+}
+
 /// Called first thing by a Skyleaf started by `restart`: waits (at most 20 s) for the old one to
 /// be gone, so the files go to this one and the old one's settings are saved.
 pub fn wait_for(pid: u32) {

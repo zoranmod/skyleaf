@@ -34,18 +34,14 @@ impl Drop for ComScope {
 }
 
 pub fn open_file(owner: isize) -> Option<PathBuf> {
-    open(owner, false, None)
+    open(owner, false)
 }
 
 pub fn open_text(owner: isize) -> Option<PathBuf> {
-    open(owner, true, None)
+    open(owner, true)
 }
 
-pub fn drafts(owner: isize, folder: &std::path::Path) -> Option<PathBuf> {
-    open(owner, true, Some(folder))
-}
-
-fn open(owner: isize, text: bool, folder: Option<&std::path::Path>) -> Option<PathBuf> {
+fn open(owner: isize, text: bool) -> Option<PathBuf> {
     let _com = ComScope::new();
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -62,12 +58,7 @@ fn open(owner: isize, text: bool, folder: Option<&std::path::Path>) -> Option<Pa
         dialog.SetDefaultExtension(if text { w!("txt") } else { w!("pdf") }).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
-        if let Some(folder) = folder {
-            use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
-            let path = windows::core::HSTRING::from(folder.as_os_str());
-            dialog.SetFolder(&SHCreateItemFromParsingName::<_,_,IShellItem>(&path,None).ok()?).ok()?;
-        }
-        dialog.SetTitle(if folder.is_some() { w!("Open a draft") } else if text { w!("Open a text file") } else { w!("Open a file") }).ok()?;
+        dialog.SetTitle(if text { w!("Open a text file") } else { w!("Open a file") }).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         shell_path(&dialog.GetResult().ok()?)
     }

@@ -53,6 +53,18 @@ fn plain(text: &str) -> bool {
     !text.bytes().any(|c| c < 32 && !matches!(c, b'\r' | b'\n' | b'\t'))
 }
 
+/// Text to search and list, whatever its encoding. Never written back.
+pub(super) fn peek(bytes: &[u8]) -> String {
+    let wide = |f: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(&bytes[2..].as_chunks::<2>().0.iter().map(|&c| f(c)).collect::<Vec<_>>())
+    };
+    match bytes {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)).into_owned(),
+    }
+}
+
 impl Document {
     pub(super) fn blank() -> Self {
         Self { text: String::new(), encoding: Encoding::Utf8, endings: Vec::new(), source: None }

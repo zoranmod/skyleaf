@@ -8,7 +8,7 @@ use std::path::{Component, Prefix};
 const LIMIT: usize = 24;
 
 #[derive(Debug, Clone, PartialEq)]
-struct Item {
+pub(super) struct Item {
     file: PathBuf,
     x: i32,
     y: i32,
@@ -16,7 +16,6 @@ struct Item {
     h: i32,
     alpha: u8,
     zoom: i32,
-    clean: bool,
     dpi: u32,
     pinned: bool,
 }
@@ -44,7 +43,7 @@ fn parse(s: &str) -> Vec<Item> {
                 return None;
             }
             let fields = numbers.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>, _>>().ok()?;
-            let (&[x, y, w, h, a, z, c, d], pinned) = (fields.get(..8)?, fields.get(8)) else { return None };
+            let (&[x, y, w, h, a, z, _, d], pinned) = (fields.get(..8)?, fields.get(8)) else { return None };
             if fields.len() > 9 || !matches!(pinned, None | Some(0 | 1)) {
                 return None;
             }
@@ -61,9 +60,8 @@ fn parse(s: &str) -> Vec<Item> {
                 y,
                 w,
                 h,
-                alpha: a.clamp(50, 100) as u8,
+                alpha: a.clamp(i32::from(CLEAREST), 100) as u8,
                 zoom: z.clamp(60, 300),
-                clean: c == 1,
                 pinned: pinned == Some(&1),
                 dpi: d.clamp(72, 768) as u32,
             })
@@ -83,7 +81,7 @@ fn encode(items: &[Item]) -> String {
                 i.h,
                 i.alpha,
                 i.zoom,
-                i.clean as i32,
+                1, // (the place of a switch older versions read)
                 i.dpi,
                 if i.pinned { " 1" } else { "" },
                 i.file.display()
@@ -94,7 +92,7 @@ fn encode(items: &[Item]) -> String {
 fn load() -> Vec<Item> {
     profile::path("reminders.txt").and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Vec::new, |s| parse(&s))
 }
-fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result<(), String> {
+pub(super) fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result<(), String> {
     let file = profile::path("reminders.txt").ok_or("Your Windows profile is unavailable.")?;
     if !explicit && !file.is_file() {
         return Ok(());
@@ -117,7 +115,8 @@ fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result<(), String
         }
         let after = !items.is_empty();
         if explicit && (before != after || after && index.is_none()) {
-            if let Err(e) = crate::defaults::at_login(after) {
+            let every = crate::settings::Settings::load().notes_login;
+            if let Err(e) = crate::defaults::at_login(after || every) {
                 return (old.to_owned(), Err(e));
             }
             if before != after {
@@ -130,7 +129,7 @@ fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result<(), String
         Ok(r) => r,
         Err(_) => {
             if let Some(previous) = undo {
-                let _ = crate::defaults::at_login(previous);
+                let _ = at_login(previous);
             }
             Err("Couldn’t update the reminder list.".into())
         }
@@ -149,8 +148,15 @@ pub fn reminders() -> Vec<(String, String)> {
 pub fn remove_reminder(id: &str) -> Result<(), String> {
     change(Path::new(id), None, true)
 }
+/// Whether Windows starts the notes at sign-in: all of them, or those with a reminder.
+pub fn at_login(every: bool) -> Result<(), String> {
+    crate::defaults::at_login(every || !load().is_empty())
+}
 pub fn restore() {
-    let files: Vec<_> = load().into_iter().filter(|i| local(&i.file) && i.file.is_file()).map(|i| i.file).collect();
+    let every = crate::settings::Settings::load().notes_login;
+    let mut files: Vec<_> = if every { notebook::files() } else { Vec::new() };
+    files.extend(load().into_iter().map(|i| i.file));
+    files.retain(|f| local(f) && f.is_file());
     if !files.is_empty() {
         run_files(files, true);
     }
@@ -163,6 +169,13 @@ impl Note {
     fn item(&self) -> Option<Item> {
         let file = self.path.borrow().clone()?;
         load().into_iter().find(|i| crate::forms::same_path(&i.file, &file))
+    }
+    pub(super) fn stop_reminder(&self, file: &Path) -> Result<Option<Item>, String> {
+        let item = self.item();
+        if item.is_some() {
+            change(file, None, true)?;
+        }
+        Ok(item)
     }
     pub(super) fn is_reminder(&self) -> bool {
         self.item().is_some()
@@ -182,7 +195,6 @@ impl Note {
                 h: r.bottom - r.top,
                 alpha: self.alpha.get(),
                 zoom: self.zoom.get(),
-                clean: self.clean.get(),
                 dpi: GetDpiForWindow(self.hwnd),
                 pinned: self.pinned.get(),
             })
@@ -252,9 +264,8 @@ impl Note {
     }
 
     fn apply_state(&self, i: &Item) {
-        self.clean.set(i.clean);
         self.pinned.set(i.pinned);
-        self.change_opacity(i.alpha);
+        self.alpha.set(i.alpha);
         if self.send(EM_SETZOOM, i.zoom as usize, 100) != 0 {
             self.zoom.set(i.zoom);
         }

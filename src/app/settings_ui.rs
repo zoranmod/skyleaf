@@ -1,5 +1,5 @@
 //! Settings uses one stable frame across sections. The header, navigation and
-//! Done button stay put while the cards change. Preferences apply immediately.
+//! foot stay put while the cards change. Preferences apply immediately.
 
 mod general;
 
@@ -9,8 +9,8 @@ use super::*;
 use crate::theme::{Choice, tokens::size::settings as metrics};
 
 const W: f32 = metrics::WIDTH + 160.0;
-const H: f32 = 574.0;
-const FOOT: f32 = 64.0;
+const H: f32 = 620.0;
+const FOOT: f32 = 50.0;
 const SIDE: f32 = metrics::SIDEBAR_WIDTH + 24.0;
 const TOP: f32 = 88.0;
 const GAP: f32 = metrics::CARD_GAP;
@@ -31,6 +31,7 @@ pub(super) enum Key {
     FastWheel,
     CleanImages,
     CleanPdfs,
+    NotesLogin,
     Ghost,
     Night,
     Daily,
@@ -52,7 +53,6 @@ enum Item {
     Source,
     License,
     Log,
-    Done,
     Close,
 }
 
@@ -105,7 +105,9 @@ fn item_icon(item: Item) -> &'static str {
             Group::Keys => "keyboard",
         },
         Item::Switch(key) => match key {
-            Key::CleanImages | Key::CleanPdfs => "clean",
+            Key::CleanImages => "photo",
+            Key::CleanPdfs => "clean",
+            Key::NotesLogin => "daily",
             Key::Recent => "history",
             Key::FastWheel => "scroll",
             Key::Night => "moon",
@@ -242,7 +244,8 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
         0 => vec![
             vec![Item::Segment(Group::Photos, 0), Item::Segment(Group::Pdf, 0)],
             vec![Item::Switch(Key::CleanImages), Item::Switch(Key::CleanPdfs)],
-            vec![Item::Switch(Key::Recent), Item::DefaultApps, Item::Reminders],
+            vec![Item::Switch(Key::Recent), Item::DefaultApps],
+            vec![Item::Switch(Key::NotesLogin), Item::Reminders],
         ],
         1 => vec![
             vec![Item::Segment(Group::Zoom, 0), Item::Switch(Key::FastWheel)],
@@ -261,7 +264,7 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
 
 /// Body child for the keyboard target. About has a separate header card.
 fn card_index(tab: usize, item: Item) -> Option<usize> {
-    if matches!(item, Item::Tab(_) | Item::Close | Item::Done) {
+    if matches!(item, Item::Tab(_) | Item::Close) {
         return None;
     }
     if tab == ABOUT_TAB && item == Item::CheckNow {
@@ -294,7 +297,7 @@ struct Snap {
     opacity: u8,
     size: u8,
     last_check: u64,
-    flags: [(Key, bool); 7],
+    flags: [(Key, bool); 8],
 }
 
 pub(super) struct SettingsWindow {
@@ -320,6 +323,17 @@ pub(super) struct SettingsWindow {
     _subscriptions: Vec<gpui::Subscription>,
 }
 
+/// Above a pinned reader Settings has to be pinned too, or it opens behind it.
+fn stand_over(window: &Window, pinned: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    if let Some(hwnd) = backdrop::hwnd(window) {
+        let order = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = unsafe { SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+}
+
 impl Reader {
     /// Opens Settings (or brings it to the front): centred on this window, on glass taken
     /// before it shows.
@@ -327,7 +341,10 @@ impl Reader {
         self.refresh_settings(cx);
         self.close_menus();
         if let Some(h) = self.settings_window
-            && h.update(cx, |_, w, _| w.activate_window()).is_ok()
+            && h.update(cx, |_, w, _| {
+                stand_over(w, self.pinned);
+                w.activate_window();
+            }).is_ok()
         {
             return;
         }
@@ -357,7 +374,11 @@ impl Reader {
             app_id: Some("Skyleaf".into()),
             ..Default::default()
         };
-        match cx.open_window(options, |window, cx| cx.new(|cx| SettingsWindow::new(reader, snap, backdrop, window, cx))) {
+        let pinned = self.pinned;
+        match cx.open_window(options, |window, cx| {
+            stand_over(window, pinned);
+            cx.new(|cx| SettingsWindow::new(reader, snap, backdrop, window, cx))
+        }) {
             Ok(handle) => self.settings_window = Some(handle),
             Err(_) => self.show_toast("Windows couldn't open Settings".into(), cx),
         }
@@ -393,6 +414,14 @@ impl Reader {
             }
             Item::Switch(Key::CleanImages) => self.settings.clean_images = !self.settings.clean_images,
             Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
+            Item::Switch(Key::NotesLogin) => {
+                let on = !self.settings.notes_login;
+                if let Err(reason) = crate::notes::at_login(on) {
+                    self.show_error(reason, cx);
+                    return false;
+                }
+                self.settings.notes_login = on;
+            }
             Item::Switch(Key::Ghost) => {
                 self.settings.ghost = !self.settings.ghost;
                 // Older builds allowed a 100% fade. Give the switch a visible effect.
@@ -438,7 +467,7 @@ impl Reader {
     }
 
     fn settings_snap(&self) -> Snap {
-        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::Ghost, Key::Night, Key::Daily];
+        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::NotesLogin, Key::Ghost, Key::Night, Key::Daily];
         Snap { kind: theme::kind_for(self.settings.theme, self.system_light), choice: self.settings.theme,
             windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
             zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
@@ -451,6 +480,7 @@ impl Reader {
             Key::FastWheel => self.settings.fast_wheel,
             Key::CleanImages => self.settings.clean_images,
             Key::CleanPdfs => self.settings.clean_pdfs,
+            Key::NotesLogin => self.settings.notes_login,
             Key::Ghost => self.settings.ghost,
             Key::Night => self.settings.night,
             Key::Daily => self.settings.updates,
@@ -542,7 +572,6 @@ impl SettingsWindow {
         if self.tab == 0 {
             v.extend((0..self.general.entries().len()).map(Item::Reminder));
         }
-        v.push(Item::Done);
         v.push(Item::Close);
         v
     }
@@ -559,7 +588,7 @@ impl SettingsWindow {
                     self.refresh_reminders(None, false, cx);
                 }
             }
-            Item::Close | Item::Done => window.remove_window(),
+            Item::Close => window.remove_window(),
             Item::DefaultApps => self.open_defaults(cx),
             Item::Reminders => self.toggle_reminders(cx),
             Item::Reminder(i) => self.refresh_reminders(Some(i), false, cx),
@@ -803,19 +832,14 @@ impl Render for SettingsWindow {
                         .child(div().font_family(DISPLAY_FONT).text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
                         .child(div().text_size(px(12.0)).text_color(t.text2).child("Settings")))),
             )
-            .child(div().absolute().left(px(12.0)).top(px(TOP)).flex().flex_col().gap(px(4.0)).children(tabs))
-            .when(!rail && height >= 398., |d| d.child(
-                div().absolute().left(px(22.0)).bottom(px(18.0)).text_size(px(12.0)).text_color(t.text3)
-                    .child(div().flex().gap(px(4.0)).child("Version").child(div().font_family(NUM_FONT).child(env!("CARGO_PKG_VERSION")))),
-            ));
+            .child(div().absolute().left(px(12.0)).top(px(TOP)).flex().flex_col().gap(px(4.0)).children(tabs));
 
-        // a switch: "On"/"Off" left of it, as Windows writes it (section 6)
+        // (its place and colour say on or off, no word is needed beside it)
         let switch = |on: bool| {
             div().flex().items_center().gap(px(10.0))
-                .child(div().text_size(px(13.0)).text_color(t.text2).child(if on { "On" } else { "Off" }))
                 .child(
                     div().w(px(40.0)).h(px(20.0)).rounded_full().flex().items_center().px(px(3.0))
-                        .when(on, |d| d.bg(t.lit).justify_end())
+                        .when(on, |d| d.bg(t.fill).justify_end())
                         .when(!on, |d| d.border_1().border_color(t.border_strong))
                         .child(div().size(px(if on { 14.0 } else { 12.0 })).rounded_full().bg(if on { gpui::white() } else { t.text2 })),
                 )
@@ -970,6 +994,7 @@ impl Render for SettingsWindow {
                                 Key::Recent => ("Show recent files", "Keep a list on the start screen"),
                                 Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
                                 Key::CleanImages => ("Open images in clean view", "Show just the photo, without the title bar"),
+                                Key::NotesLogin => ("Bring notes back at sign-in", "All of them, as you left them"),
                                 Key::CleanPdfs => ("Open PDFs in clean view", "Show just the pages, without the title bar"),
                                 Key::Ghost => ("Fade when pinned", "Lower opacity when the pointer leaves"),
                                 Key::Night => ("Night pages", "Darken PDFs on screen only"),
@@ -1079,7 +1104,7 @@ impl Render for SettingsWindow {
                                 else if compact { "Notes → Open at sign-in" }
                                 else { "In a note, choose ⋯ → Open at sign-in" };
                             let label = if self.general.busy { "Updating…" } else if open { "Hide list" } else { "Show list" };
-                            row(id, "Startup reminders", Some(hint.into()),
+                            row(id, "Single notes at sign-in", Some(hint.into()),
                                 button("settings-reminders", label, item, cx).into_any_element(), None, cx).into_any_element()
                         }
                         Item::DataFolder => {
@@ -1172,13 +1197,9 @@ impl Render for SettingsWindow {
                 .flex().flex_col().gap(px(GAP)).children(body))
             .child(div().absolute().right(px(8.)).w(px(8.)).top(px(TOP)).bottom(px(FOOT))
                 .child(super::overflow_thumb(&self.body, t.border_strong)))
-            .child(ring(super::primary_look(div().id("settings-done").absolute().bottom(px(16.)).right(px(PAD))
-                .w(px(96.)).h(px(34.)).flex().items_center().justify_center().gap(px(8.)), &t)
-                .child(super::icon_on("check", 16., t.fill_text, t.fill_text)).child("Done")
-                .on_click(cx.listener(|_, _: &ClickEvent, w, _| w.remove_window())), Item::Done))
             .child(close)
             .when(self.saved.is_none() && !self.save_failed, |d| d.child(
-                div().absolute().left(px(side + PAD)).bottom(px(23.)).right(px(PAD + 108.))
+                div().absolute().left(px(side + PAD)).bottom(px(16.)).right(px(PAD))
                     .text_size(px(13.)).text_color(t.text2).truncate()
                     .child(match self.tab {
                         0 if self.general.reminders.is_some() && !compact => "Notes keep their pin and opacity without taking focus.",
@@ -1195,7 +1216,7 @@ impl Render for SettingsWindow {
             .when(self.saved.is_some() || self.save_failed, |d| {
                 // the quiet note (D18): bottom middle of the window, a moment
                 d.child(
-                    div().absolute().bottom(px(18.0)).left(px(side + PAD)).right(px(PAD + 108.)).flex().justify_center().child(
+                    div().absolute().bottom(px(10.0)).left(px(side + PAD)).right(px(PAD)).flex().justify_center().child(
                         div().h(px(30.0)).px(px(12.0)).flex().items_center().gap(px(6.0)).rounded(px(crate::theme::tokens::radius::CARD))
                             .bg(t.pill).border_1().border_color(t.glass_stroke).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
                             .when(!self.save_failed, |d| d.child(icon("check", 14.0, t.ok)).child("Saved"))
@@ -1255,7 +1276,7 @@ mod tests {
                     assert_eq!(card_index(tab, item), Some(index + usize::from(tab == ABOUT_TAB)));
                 }
             }
-            for item in [Item::Tab(tab), Item::Close, Item::Done] {
+            for item in [Item::Tab(tab), Item::Close] {
                 assert_eq!(card_index(tab, item), None);
             }
         }

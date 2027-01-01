@@ -78,6 +78,13 @@ fn main() {
         notes::restore();
         return;
     }
+    if verb == Some("--notes-again") {
+        if let Some(pid) = args.get(1).and_then(|a| a.to_str()?.parse().ok()) {
+            update::wait_for(pid);
+        }
+        notes::run_files(args.into_iter().skip(2).collect(), true);
+        return;
+    }
     let new_note = verb == Some("--note");
     let force_window = verb == Some("--new-window");
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));

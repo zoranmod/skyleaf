@@ -113,13 +113,11 @@ impl Reader {
             ((ww - width) / 2., self.grip_bottom() + 6.)
         } else {
             let fit = self.title_fit();
-            let theme = if fit.theme { fit.button + 2. } else { 0. };
-            (ww - 3. * fit.caption - 6. - theme - width, self.top_h() + 6.)
+            (ww - 3. * fit.caption - 6. - width, self.top_h() + 6.)
         };
         let left = x.max(8.);
         let y = if self.t.find.open { y + if self.grip_button_rows() > 0 { 86. } else { 52. } } else { y };
         let top = y.min((wh - 44.).max(0.));
-        let relief = self.relief();
         let percent = self.pin_percent();
         let start = if width >= 144. { 38. } else { 14. };
         let run = (width - start - 58.).max(1.);
@@ -163,12 +161,11 @@ impl Reader {
         .absolute()
         .inset_0();
         let rail = |width| div().absolute().left(px(start)).top(px(18.)).h(px(4.)).w(px(width)).rounded_full();
-        div()
+        capsule(div(), t, 40.)
             .absolute()
             .left(px(left))
             .top(px(top))
             .w(px(width))
-            .h(px(40.))
             .id("pinned-opacity")
             .occlude()
             .cursor_pointer()
@@ -191,10 +188,9 @@ impl Reader {
             )
             .child(capture)
             .when(width >= 144., |d| {
-                d.child(div().absolute().left(px(11.)).top(px(12.)).child(relief.sign("fade", 16., false, true, false)))
+                d.child(div().absolute().left(px(11.)).top(px(12.)).child(icon("fade", 16., t.text2)))
             })
-            .child(div().absolute().left(px(start - 1.)).top(px(17.)).h(px(6.)).w(px(run + 2.)).rounded_full().bg(with_alpha(gpui::black(), 0.4)))
-            .child(rail(run).bg(gpui::rgb(0xd1d7df)))
+            .child(rail(run).bg(with_alpha(t.text, 0.24)))
             .child(rail(offset).bg(t.lit))
             .child(slider_knob(start + offset, 20., t))
             .child(
@@ -205,7 +201,7 @@ impl Reader {
                     .bottom_0()
                     .flex()
                     .items_center()
-                    .child(relief.number(format!("{percent}%"), 12.5)),
+                    .child(figure(format!("{percent}%"), 12.5, t.text2)),
             )
     }
 }

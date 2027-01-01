@@ -98,11 +98,20 @@ fn update(group: Group, remove: Option<&Path>) -> io::Result<()> {
 }
 
 pub(in crate::notes) fn forget(path: &Path) {
-    let _ = update(Vec::new(), Some(path));
+    let _ = remove(path);
+}
+
+pub(in crate::notes) fn remove(path: &Path) -> io::Result<()> {
+    update(Vec::new(), Some(path))
 }
 
 fn read_groups() -> Vec<Group> {
     index().and_then(std::fs::read_to_string).map_or_else(|_| vec![], |s| decode(&s))
+}
+
+/// Every note the notebook remembers.
+pub(in crate::notes) fn files() -> Vec<PathBuf> {
+    read_groups().into_iter().flatten().map(|t| t.state.file).filter(|f| local(f)).collect()
 }
 
 fn opened(path: &Path) -> Option<Rc<Note>> {
@@ -212,30 +221,11 @@ impl Note {
             }
         } else if !self.index_failed.replace(true) {
             let modal = self.modal.replace(true);
-            error(Some(self.hwnd), "Couldn't remember the open tabs. Use Open drafts to find saved notes.");
+            error(Some(self.hwnd), "Couldn't remember the open tabs. Use Find a note to see saved ones.");
             self.modal.set(modal);
         }
     }
 
-    pub(in crate::notes) fn remove_tab(&self) -> bool {
-        let Some(file) = self.path.borrow().clone() else { return true };
-        if !self.kept.get() && !self.draft_saved.get() && !self.is_reminder() {
-            return true;
-        }
-        let reminder = self.is_reminder();
-        if !self.confirm_remove(reminder) {
-            return false;
-        }
-        if reminder && let Err(e) = change(&file, None, true) {
-            error(Some(self.hwnd), &e);
-            return false;
-        }
-        if update(vec![], Some(&file)).is_err() {
-            error(Some(self.hwnd), "Couldn't update the list of open tabs. Your note is still saved.");
-            return false;
-        }
-        true
-    }
 }
 
 #[cfg(test)]

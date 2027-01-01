@@ -253,15 +253,9 @@ impl Note {
             return;
         }
         let Some(thumb) = self.thumb(r) else { return };
-        let w = self.px(if hot {
-            6
-        } else if self.clean.get() {
-            4
-        } else {
-            3
-        });
+        let w = self.px(if hot { 6 } else { 4 });
         let x = r.left + (r.right - r.left - w) / 2;
-        let color = if hot || self.clean.get() { self.palette().muted } else { self.palette().border_strong };
+        let color = self.palette().muted;
         paint(dc, x, r.top + thumb.offset, w, thumb.length, color, opacity);
     }
 }
@@ -333,7 +327,57 @@ unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: 
         n.wheel(w);
         return LRESULT(0);
     }
-    unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, w, l) }
+    let pass = || unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, w, l) };
+    let Some(n) = lookup(hwnd).filter(|n| !n.composing.get()) else { return pass() };
+    match msg {
+        // The note paints for the editor, with the glass under its letters.
+        WM_PAINT => {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetUpdateRect(hwnd, Some(&mut r), false);
+                let _ = ValidateRect(Some(hwnd), None);
+                let _ = MapWindowPoints(Some(hwnd), Some(n.hwnd), from_rect(&mut r));
+            }
+            n.compose(r);
+            n.follow_caret();
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == n.edit => {
+            let p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+            if let Some(ch) = n.over_box(p) {
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                n.click_box(ch);
+                return LRESULT(0);
+            }
+        }
+        WM_SETCURSOR if hwnd == n.edit && l.0 & 0xffff == HTCLIENT as isize => {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+                if n.over_box(p).is_some() {
+                    let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                    return LRESULT(1);
+                }
+            }
+        }
+        _ => {}
+    }
+    let result = pass();
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS | WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_SIZE)
+        || (0xb0..=0xf0).contains(&msg) // (the editor's own messages: selecting, replacing, scrolling)
+    {
+        n.follow_caret();
+    }
+    result
+}
+
+fn from_rect(r: &mut RECT) -> &mut [POINT] {
+    // (a rectangle is its two corners, as MapWindowPoints takes it)
+    unsafe { std::slice::from_raw_parts_mut((r as *mut RECT).cast(), 2) }
 }
 pub(super) fn attach(hwnd: HWND) -> bool {
     unsafe { windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(editor), 1, 0).as_bool() }

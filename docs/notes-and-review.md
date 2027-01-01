@@ -1,13 +1,16 @@
-# Notes and reader changes in 0.16.0
+# How the notes and the floating controls work
 
 See [Plain-text notes](manual.md#plain-text-notes) for the controls.
 
-## Design
+## Design, from 0.17.0
 
-- Notes, photos and PDF controls share vector drawings. The floating commands draw a small highlight or contrasting edge on the glyph. The hit areas remain larger than the visible ink. A note caches at most 48 tinted glyphs per UI thread. Document pixels are unchanged.
-- A title underline marks the active note tab. Moving a tab keeps the actual text control alive, including the undo history. Minimize hides the selected window in the tray. Inactive tabs stay hidden when the tray is unavailable.
-- The menu uses Windows keyboard navigation and dismissal with themed rows. F6 moves to the note controls. Tab advances focus and Esc returns to the editor. The opacity thumb is round. A narrow scrollbar expands under the pointer and fades after scrolling.
-- Clean notes use a blurred snapshot refreshed after moving or resizing. OLED, disabled transparency and unavailable capture use a solid surface. The snapshot does not continuously track video behind the note. Low opacity can still reduce text contrast. Full Narrator navigation of the custom toolbar and touch targets on physical hardware need separate testing.
+- **Text is always solid.** A note is a native RichEdit in a window with per-pixel transparency. `src/notes/canvas.rs` has the editor and the controls draw twice, on black and on white. The difference is how much ink a pixel has, and the ink is laid over as much glass as the slider says. Only the part that changed is drawn again.
+- **Readable on anything.** `glass::least_glass` measures how bright and how busy the background is and returns the least glass that keeps a contrast of 4.5 over nearly all of it. The slider cannot go below that. Around the letters a soft ground of the glass's own colour grows as the glass thins out.
+- **Nothing is polled.** The blurred part is taken again after a move or resize and when Windows reports another window in front or moved. The caret is the note's own (Windows would invert its transparency too) and stops blinking when it is left alone.
+- **One floating bar.** The zoom bar, the clean view's controls and the pinned opacity share `widgets::capsule`: a dense tint with a hairline, not a picture of what is under it, because the page scrolls. Signs on it are plain.
+- **One quiet tile** marks the chosen row in every menu. Blue is for what is on, red for deleting and closing.
+- The version and the theme stand in one place, Settings.
+- Full Narrator navigation of a note's controls and touch targets on physical hardware need separate testing.
 
 ## Review of the thirteen reported items
 

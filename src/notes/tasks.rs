@@ -1,6 +1,45 @@
 //! The checkbox is part of the file. Replace just the marker in one undo step.
 use super::*;
-use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SCROLLCARET};
+use windows::Win32::UI::Controls::{
+    EM_CHARFROMPOS, EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_LINEFROMCHAR, EM_LINEINDEX, EM_LINELENGTH, EM_REPLACESEL,
+    EM_SCROLLCARET,
+};
+
+/// RichEdit's own form of EM_POSFROMCHAR, with a pointer (Richedit.h).
+const POS_FROM_CHAR: u32 = WM_USER + 38;
+/// What a new task begins with, by the kind of marker its neighbour has.
+const MARKERS: [(&str, &str); 5] = [("☐", "☐"), ("☑", "☐"), ("[ ]", "[ ]"), ("[x]", "[ ]"), ("[X]", "[ ]")];
+
+/// A task's box on the screen, drawn over its character.
+pub(super) struct Mark {
+    at: i32,
+    box_: RECT,
+    /// What the task says, as far as it is visible, to draw a finished one more quietly.
+    pub(super) line: RECT,
+    pub(super) done: bool,
+}
+
+impl Mark {
+    pub(super) fn draw(&self, note: &Note, dc: HDC, ground: u32) {
+        let p = note.palette();
+        let r = self.box_;
+        chrome::fill(dc, r, ground);
+        // centred on the letters, as large as they are
+        let side = ((r.bottom - r.top) * 7 / 10).max(8);
+        let (x, y) = (r.left, (r.top + r.bottom - side) / 2);
+        let area = RECT { left: x, top: y, right: x + side, bottom: y + side };
+        if self.done {
+            glyph::plain(dc, area, "box-full", p.fill, side);
+            glyph::plain(dc, chrome_inset(area), "check", p.fill_text, side * 3 / 4);
+        } else {
+            glyph::plain(dc, area, "box", p.muted, side);
+        }
+    }
+}
+
+fn chrome_inset(r: RECT) -> RECT {
+    canvas::grow(r, -(r.right - r.left) / 8)
+}
 
 /// RichEdit offsets count UTF-16 units, with one unit per paragraph break.
 /// Work on the logical paragraph, even if the caret is on a wrapped line.
@@ -42,7 +81,180 @@ fn marker(text: &str, caret: i32, markdown: bool) -> (i32, i32, &'static str) {
     )
 }
 
+/// What Enter does at `caret` in a line with a task: Some(None) ends the list (the task is empty),
+/// Some(Some(text)) begins the next one. None leaves the key to the editor.
+fn next_task(text: &str, caret: i32) -> Option<(i32, i32, Option<String>)> {
+    let mut start = 0;
+    for line in text.split('\n') {
+        let len = line.encode_utf16().count() as i32;
+        if caret > start + len {
+            start += len + 1;
+            continue;
+        }
+        let item = line.trim_start_matches([' ', '\t']);
+        let indent = &line[..line.len() - item.len()];
+        let bullet = ["- ", "* ", "+ "].into_iter().find(|b| item.starts_with(b)).unwrap_or("");
+        let content = &item[bullet.len()..];
+        let (old, new) = MARKERS.into_iter().find(|(m, _)| content.starts_with(m))?;
+        let words = &content[old.len()..];
+        if !words.is_empty() && !words.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let marker = (line.len() - words.len()) - indent.len();
+        let first = start + (indent.encode_utf16().count() + line[indent.len()..][..marker].encode_utf16().count()) as i32;
+        if words.trim().is_empty() {
+            return Some((start, start + len, None));
+        }
+        // before the box Enter only moves the task down
+        return (caret > first).then(|| (caret, caret, Some(format!("\r{indent}{bullet}{new} "))));
+    }
+    None
+}
+
 impl Note {
+    fn place_of(&self, ch: i32) -> POINT {
+        let mut p = POINT::default();
+        self.send(POS_FROM_CHAR, &mut p as *mut _ as usize, ch as isize);
+        p
+    }
+
+    fn piece(&self, from: i32, to: i32) -> Vec<u16> {
+        let mut buf = vec![0u16; (to - from).max(0) as usize + 2];
+        let mut range = TEXTRANGEW { chrg: CHARRANGE { cpMin: from, cpMax: to }, lpstrText: windows::core::PWSTR(buf.as_mut_ptr()) };
+        let n = self.send(EM_GETTEXTRANGE, 0, &mut range as *mut _ as isize);
+        buf.truncate(n.max(0) as usize);
+        buf
+    }
+
+    /// The boxes in the visible text that `area` of the window touches.
+    pub(super) fn marks(&self, area: RECT) -> Vec<Mark> {
+        let mut origin = POINT::default();
+        let mut r = RECT::default();
+        unsafe {
+            let _ = ClientToScreen(self.edit, &mut origin);
+            let _ = ScreenToClient(self.hwnd, &mut origin);
+            let _ = GetClientRect(self.edit, &mut r);
+        }
+        let mut all: Vec<Mark> = Vec::new();
+        let lines = self.send(EM_GETLINECOUNT, 0, 0) as i32;
+        let mut n = self.send(EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
+        // the first line on the screen may belong to a task that begins above it
+        let starts = |n: i32| {
+            let at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
+            (at, at == 0 || self.piece(at - 1, at).first() == Some(&13))
+        };
+        for _ in 0..60 {
+            if n <= 0 || starts(n).1 {
+                break;
+            }
+            n -= 1;
+        }
+        let mut task: Option<bool> = None;
+        while n < lines {
+            let (at, first) = starts(n);
+            let y = self.place_of(at).y;
+            if at < 0 || y >= r.bottom {
+                break;
+            }
+            let len = self.send(EM_LINELENGTH, at as usize, 0) as i32;
+            let next = if n + 1 < lines { self.place_of(self.send(EM_LINEINDEX, n as usize + 1, 0) as i32).y } else { 0 };
+            let height = if next > y { next - y } else { self.px(21) * self.zoom.get() / 100 };
+            let mut from = at;
+            let mut mark = None;
+            if first {
+                let text = self.piece(at, at + len.min(64));
+                let skip = text.iter().take_while(|&&c| c == 32 || c == 9).count();
+                task = match text.get(skip) {
+                    Some(0x2610) => Some(false),
+                    Some(0x2611) => Some(true),
+                    _ => None,
+                };
+                if task.is_some() {
+                    let ch = at + skip as i32;
+                    let (a, b) = (self.place_of(ch), self.place_of(ch + 1));
+                    mark = Some((ch, a.x, b.x.max(a.x + height / 2)));
+                    from = ch + 1;
+                }
+            }
+            if let Some(done) = task {
+                let left = self.place_of(from).x;
+                let row = |l: i32, right: i32| RECT { left: origin.x + l, top: origin.y + y, right: origin.x + right, bottom: origin.y + y + height };
+                let line = row(left, r.right);
+                if line.bottom > area.top && line.top < area.bottom {
+                    let (at, box_) = mark.map_or((-1, RECT::default()), |(ch, a, b)| (ch, row(a, b)));
+                    all.push(Mark { at, box_, line, done });
+                }
+            }
+            n += 1;
+        }
+        all
+    }
+
+    /// The task whose box is under `p` (in the window).
+    pub(super) fn box_at(&self, p: POINT) -> Option<i32> {
+        let whole = self.bounds();
+        self.marks(whole).into_iter().find(|m| m.at >= 0 && chrome::inside(m.box_, p)).map(|m| m.at)
+    }
+
+    /// Checks or unchecks a task by its box. The caret stays where it was.
+    pub(super) fn click_box(&self, ch: i32) {
+        let mut sel = CHARRANGE::default();
+        self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+        let new = if self.piece(ch, ch + 1).first() == Some(&0x2611) { w!("☐") } else { w!("☑") };
+        self.send(EM_SETSEL, ch as usize, ch as isize + 1);
+        self.send(EM_REPLACESEL, 1, new.0 as isize);
+        self.send(EM_EXSETSEL, 0, &sel as *const _ as isize);
+    }
+
+    /// Enter in a list of tasks goes on with the list, and on an empty task ends it.
+    pub(super) fn enter(&self) -> bool {
+        let mut sel = CHARRANGE::default();
+        self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
+        if sel.cpMin != sel.cpMax {
+            return false;
+        }
+        // (look at the one paragraph: a long note must not be copied at every Enter)
+        let line = self.send(EM_LINEFROMCHAR, sel.cpMin as usize, 0);
+        let mut n = line;
+        let mut at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
+        while n > 0 && line - n < 200 && self.piece(at - 1, at).first() != Some(&13) {
+            n -= 1;
+            at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
+        }
+        let mut end = sel.cpMin;
+        loop {
+            let more = self.piece(end, end + 256);
+            let stop = more.iter().position(|&c| c == 13);
+            end += stop.unwrap_or(more.len()) as i32;
+            if stop.is_some() || more.len() < 256 {
+                break;
+            }
+        }
+        let text = String::from_utf16_lossy(&self.piece(at, end));
+        let Some((from, to, new)) = next_task(&text, sel.cpMin - at) else { return false };
+        let value = HSTRING::from(new.unwrap_or_default());
+        self.send(EM_SETSEL, (at + from) as usize, (at + to) as isize);
+        self.send(EM_REPLACESEL, 1, value.as_ptr() as isize);
+        self.send(EM_SCROLLCARET, 0, 0);
+        true
+    }
+
+    /// The character nearest to `p` in the editor, to follow a box under the pointer.
+    pub(super) fn over_box(&self, p: POINT) -> Option<i32> {
+        let point = POINTL { x: p.x, y: p.y };
+        let ch = self.send(EM_CHARFROMPOS, 0, &point as *const _ as isize) as i32;
+        let near = self.piece((ch - 1).max(0), ch + 2);
+        if !near.iter().any(|c| matches!(c, 0x2610 | 0x2611)) {
+            return None;
+        }
+        let mut q = p;
+        unsafe {
+            let _ = ClientToScreen(self.edit, &mut q);
+            let _ = ScreenToClient(self.hwnd, &mut q);
+        }
+        self.box_at(q)
+    }
+
     pub(super) fn toggle_task(&self) {
         let text = match self.text() {
             Ok(s) => s,
@@ -68,6 +280,19 @@ impl Note {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_goes_on_with_a_list_and_ends_it_on_an_empty_task() {
+        let next = |t: &str, c| next_task(t, c).map(|(a, b, s)| (a, b, s.unwrap_or_default()));
+        assert_eq!(next("☐ Tea", 5), Some((5, 5, "\r☐ ".into())));
+        assert_eq!(next("one\n  ☑ Tea", 11), Some((11, 11, "\r  ☐ ".into())));
+        assert_eq!(next("- [x] Tea", 9), Some((9, 9, "\r- [ ] ".into())));
+        assert_eq!(next("☐ ", 2), Some((0, 2, String::new())));
+        assert_eq!(next("a\n☐", 3), Some((2, 3, String::new())));
+        assert_eq!(next("☐ Tea", 0), None);
+        assert_eq!(next("Tea", 3), None);
+        assert_eq!(next("[x](url)", 8), None);
+    }
 
     #[test]
     fn toggles_only_the_marker_on_the_current_line() {

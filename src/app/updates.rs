@@ -261,6 +261,8 @@ impl Reader {
                                 u.key = None;
                                 r.installing_update = false;
                                 INSTALLED.store(true, Ordering::Relaxed);
+                                // (notes have a process of their own: it saves them and starts again)
+                                crate::ipc::notify_update();
                                 // (other windows are left as they are: they may hold unsaved work)
                                 if r.printing || r.ask_save.is_some() || super::other_windows(cx) {
                                     u.state = UpdateState::Installed;

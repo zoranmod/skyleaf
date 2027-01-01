@@ -147,6 +147,12 @@ pub(crate) fn at_login(enable: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "test-harness")]
+fn testing() -> bool {
+    std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
+        && std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("simulate")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,10 +185,4 @@ mod tests {
             assert!(associations.iter().any(|x| x == ext));
         }
     }
-}
-
-#[cfg(feature = "test-harness")]
-fn testing() -> bool {
-    std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
-        && std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("simulate")
 }

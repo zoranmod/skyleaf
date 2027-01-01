@@ -2,13 +2,15 @@
 //! The UI thread switches and groups windows without copying their text.
 mod appearance;
 mod autosave;
+mod canvas;
+mod finder;
 mod reminders;
 mod scroll;
 mod tabs;
 mod tray;
 mod voice;
 use reminders::notebook;
-pub use reminders::{reminders, remove_reminder, restore};
+pub use reminders::{at_login, reminders, remove_reminder, restore};
 use std::rc::Rc;
 mod chrome;
 mod find;
@@ -39,7 +41,6 @@ const SAVE: usize = 103;
 const SAVE_AS: usize = 104;
 const PIN: usize = 105;
 const OPACITY: usize = 106;
-const CLEAN: usize = 107;
 const MORE: usize = 108;
 const MINIMIZE: usize = 109;
 const CLOSE: usize = 110;
@@ -53,16 +54,18 @@ const DISMISS: usize = 117;
 const TASK: usize = 118;
 const REMINDER: usize = 119;
 const DETACH: usize = 120;
-const NEXT_TAB: usize = 121;
 const CLOSE_TAB: usize = 122;
-const DRAFTS: usize = 123;
+const FINDER: usize = 123;
+const TEXT_SIZE: usize = 121;
+const UNDO: usize = 107;
 const VOICE: usize = 124;
 const SPEAK: usize = 125;
 const LANGUAGES: usize = 126;
 const RESTORE_NOTES: usize = 135;
-const THEME: usize = 130;
-const THEME_FIRST: usize = 131;
-const THEME_LAST: usize = THEME_FIRST + theme::CHOICES.len() - 1;
+const FADE: usize = 307;
+const CARET: usize = 308;
+/// The slider's far end: the glass is never quite gone, so the sheet can still be found.
+const CLEAREST: u8 = 10;
 const AUTOSAVE: usize = 304;
 const CHECKPOINT: usize = 306;
 const EDIT: usize = 200;
@@ -103,14 +106,25 @@ struct Note {
     path: RefCell<Option<PathBuf>>,
     doc: RefCell<Document>,
     appearance: Cell<Appearance>,
-    icon: HICON,
     pinned: Cell<bool>,
-    pin_notice: Cell<bool>,
+    /// How much glass is under the text, in percent, and the least that keeps it readable here.
     alpha: Cell<u8>,
-    pin_alpha: Cell<u8>,
-    clean: Cell<bool>,
+    least: Cell<f32>,
     paper: RefCell<Option<crate::dib::Dib>>,
+    canvas: RefCell<Option<canvas::Canvas>>,
+    composing: Cell<bool>,
+    /// The note's own caret: where it is, whether it shows, how often it has blinked.
+    caret: Cell<Option<RECT>>,
+    caret_on: Cell<bool>,
+    blinks: Cell<u32>,
+    /// Whether the controls are wanted, and how much of them shows now (0 to 1).
     revealed: Cell<bool>,
+    tools: Cell<f32>,
+    ticked: Cell<Option<std::time::Instant>>,
+    notice: RefCell<Option<chrome::Notice>>,
+    said_saved: Cell<Option<std::time::Instant>>,
+    heading: RefCell<String>,
+    hover_tab: Cell<HWND>,
     zoom: Cell<i32>,
     dirty: Cell<bool>,
     auto_blocked: Cell<bool>,
@@ -187,8 +201,12 @@ fn run_loop(
         if RegisterClassW(&class) == 0 {
             return Err("Couldn’t create a note window.".into());
         }
-        let themes = crate::ipc::listen_theme();
-        tray::init(icon);
+        let news = crate::ipc::listen_news();
+        // (the small frame drawn for it, not the large one scaled down)
+        let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        let small = LoadImageW(Some(instance), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, w, h, LR_SHARED);
+        tray::init(small.map_or(icon, |i| HICON(i.0)));
+        let _behind = material::Behind::watch();
         let mut active: Option<Rc<Note>> = None;
         if startup {
             notebook::startup(&mut paths);
@@ -229,12 +247,41 @@ fn run_loop(
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            if themes.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
-                appearance::reload();
+            while let Some(Ok(what)) = news.as_ref().map(flume::Receiver::try_recv) {
+                match what {
+                    crate::ipc::News::Theme => appearance::reload(),
+                    crate::ipc::News::Update => go_on_updated(),
+                }
             }
         }
     }
     Ok(())
+}
+
+/// After an update the notes continue in the new version, in the same places. Nothing is closed
+/// that could not be saved, or while a question is open.
+fn go_on_updated() {
+    let notes = all();
+    if notes.iter().any(|n| n.modal.get()) {
+        return;
+    }
+    for n in &notes {
+        n.flush_note(false);
+        n.remember();
+    }
+    if notes.iter().any(|n| n.dirty.get()) {
+        return;
+    }
+    let files: Vec<PathBuf> = notes.iter().filter_map(|n| n.path.borrow().clone()).collect();
+    if files.is_empty() || !crate::update::start_notes(&files) {
+        return;
+    }
+    crate::ipc::accept(false);
+    for n in notes {
+        unsafe {
+            let _ = DestroyWindow(n.hwnd);
+        }
+    }
 }
 
 fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result<Rc<Note>, String> {
@@ -273,7 +320,6 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
     let failed = |e: windows::core::Error| format!("Couldn’t create the text editor.\n\n{e}");
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
-        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).map_err(failed)?;
         let hwnd = CreateWindowExW(
             if tray::active() { WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW },
             CLASS,
@@ -291,7 +337,7 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         .map_err(failed)?;
         let guard = Pending(hwnd);
         let edit = CreateWindowExW(
-            // One background owner in every theme, including the solid fallback.
+            // The ground is the note's (see canvas.rs).
             WS_EX_TRANSPARENT,
             MSFTEDIT_CLASS,
             w!(""),
@@ -309,11 +355,8 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             None,
         )
         .map_err(failed)?;
-        if !scroll::attach(edit) {
-            return Err("Couldn’t start note scrolling.".into());
-        }
         let find = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            WS_EX_TRANSPARENT,
             MSFTEDIT_CLASS,
             w!(""),
             WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
@@ -327,6 +370,10 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             None,
         )
         .map_err(failed)?;
+        if !scroll::attach(edit) || !scroll::attach(find) {
+            return Err("Couldn’t start the text editor.".into());
+        }
+        canvas::per_pixel(hwnd);
         let path_is_none = path.is_none();
         let draft = path.as_deref().is_some_and(autosave::is_draft);
         let note = Note {
@@ -338,14 +385,22 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             doc: RefCell::new(doc),
             path: RefCell::new(path),
             appearance: Cell::new(appearance),
-            icon,
             pinned: Cell::new(false),
-            pin_notice: Cell::new(false),
             alpha: Cell::new(100),
-            pin_alpha: Cell::new(if prefs.ghost { prefs.pin_opacity } else { 100 }),
-            clean: Cell::new(true),
+            least: Cell::new(0.),
             paper: RefCell::new(None),
+            canvas: RefCell::new(None),
+            composing: Cell::new(false),
+            caret: Cell::new(None),
+            caret_on: Cell::new(false),
+            blinks: Cell::new(0),
             revealed: Cell::new(false),
+            tools: Cell::new(0.),
+            ticked: Cell::new(None),
+            notice: RefCell::new(None),
+            said_saved: Cell::new(None),
+            heading: RefCell::default(),
+            hover_tab: Cell::default(),
             zoom: Cell::new(100),
             dirty: Cell::new(false),
             auto_blocked: Cell::new(false),
@@ -367,6 +422,7 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         };
         let note = Rc::new(note);
         note.init_text()?;
+        note.take_heading();
         note.title();
         WINDOWS.with(|ns| ns.borrow_mut().push(note.clone()));
         std::mem::forget(guard);
@@ -436,13 +492,12 @@ impl Note {
                     self.repaint();
                 }
             } else if focus == OPACITY && matches!(key, 0x25 | 0x27 | 0x24 | 0x23) {
-                self.change_opacity(match key {
-                    0x25 => self.alpha.get().saturating_sub(5).max(50),
+                self.change_glass(match key {
+                    0x25 => self.alpha.get().saturating_sub(5).max(CLEAREST),
                     0x27 => (self.alpha.get() + 5).min(100),
-                    0x24 => 50,
+                    0x24 => CLEAREST,
                     _ => 100,
                 });
-                self.repaint();
                 self.remember();
             } else if matches!(key, 13 | 32) && !repeated {
                 self.key_focus.set(0);
@@ -461,13 +516,14 @@ impl Note {
         let cmd = if key == 0x1b {
             if self.finding.get() {
                 DISMISS
-            } else if self.clean.get() {
-                CLEAN
             } else {
-                0
+                self.hide_tools();
+                return true;
             }
         } else if msg.hwnd == self.find && key == 13 {
             if shift { PREV } else { NEXT }
+        } else if key == 13 && !ctrl && !shift && msg.hwnd == self.edit && self.enter() {
+            return true;
         } else {
             shortcut(key, ctrl, shift)
         };
@@ -479,6 +535,18 @@ impl Note {
         }
         true
     }
+}
+
+/// The first line that says something, without the marks a list or a title begins with.
+fn heading(text: &str) -> Option<String> {
+    let bare = |line: &str| {
+        let mut s = line.trim();
+        for mark in ["#", "- ", "* ", "+ ", "☐", "☑", "[ ]", "[x]", "[X]"] {
+            s = s.trim_start_matches(mark).trim_start();
+        }
+        s.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim_end().to_owned()
+    };
+    text.lines().map(bare).find(|s| !s.is_empty())
 }
 
 fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
@@ -493,7 +561,7 @@ fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
         (true, false, 0x53) => SAVE,
         (true, true, 0x53) | (false, false, 0x7b) => SAVE_AS,
         (true, true, 0x54) => PIN,
-        (true, true, 0x46) => CLEAN,
+        (true, false, 0x50) => FINDER,
         (true, true, 0x4f) => OPACITY,
         (true, false, 0x57) => CLOSE_TAB,
         (false, false, 0x79) => MORE,
@@ -514,7 +582,6 @@ impl Note {
             return Err("Windows couldn’t enable plain text editing.".into());
         }
         self.send(EM_EXLIMITTEXT, 0, storage::MAX_BYTES as isize);
-        self.send(EM_SETBKGNDCOLOR, 0, chrome::rgb(self.palette().surface).0 as isize);
         let mut format = CHARFORMATW {
             cbSize: size_of::<CHARFORMATW>() as u32,
             dwMask: CFM_FACE | CFM_COLOR | CFM_SIZE,
@@ -523,7 +590,7 @@ impl Note {
             ..Default::default()
         };
         let mut face = [0; 32];
-        for (slot, value) in face.iter_mut().zip("Segoe UI".encode_utf16()) {
+        for (slot, value) in face.iter_mut().zip(chrome::face_name().encode_utf16()) {
             *slot = value;
         }
         format.szFaceName = face;
@@ -531,12 +598,6 @@ impl Note {
         unsafe {
             SendMessageW(self.find, EM_SETTEXTMODE, Some(WPARAM(TM_PLAINTEXT.0 as usize)), None);
             SendMessageW(self.find, EM_EXLIMITTEXT, None, Some(LPARAM(512)));
-            SendMessageW(
-                self.find,
-                EM_SETBKGNDCOLOR,
-                None,
-                Some(LPARAM(chrome::rgb(self.palette().surface).0 as isize)),
-            );
             format.yHeight = 210;
             SendMessageW(self.find, EM_SETCHARFORMAT, None, Some(LPARAM(&format as *const _ as isize)));
             SendMessageW(self.find, EM_SETEVENTMASK, None, Some(LPARAM(ENM_CHANGE as isize)));
@@ -553,7 +614,7 @@ impl Note {
         let spacing = PARAFORMAT2 {
             Base: PARAFORMAT { cbSize: size_of::<PARAFORMAT2>() as u32, dwMask: PFM_LINESPACING, ..Default::default() },
             bLineSpacingRule: 5,
-            dyLineSpacing: 24, // 1.2 lines in twentieths
+            dyLineSpacing: 25, // 1.25 lines in twentieths
             ..Default::default()
         };
         self.send(EM_SETSEL, 0, -1);
@@ -583,13 +644,35 @@ impl Note {
     }
 
     fn name(&self) -> String {
-        if self.draft_saved.get() {
-            return format!("Note {}", self.untitled);
-        }
-        self.path.borrow().as_deref().and_then(Path::file_name).map_or_else(
-            || if self.untitled <= 1 { "Untitled".into() } else { format!("Untitled {}", self.untitled) },
+        let file = self.path.borrow();
+        let file = file.as_deref().filter(|_| !self.draft_saved.get()).and_then(Path::file_name);
+        file.map_or_else(
+            || {
+                let heading = self.heading.borrow();
+                if heading.is_empty() { "New note".into() } else { heading.clone() }
+            },
             |n| n.to_string_lossy().into_owned(),
         )
+    }
+
+    /// A note is called by its first line. Only its beginning is read, at every change.
+    fn take_heading(&self) {
+        let mut buf = vec![0u16; 402];
+        let mut range = TEXTRANGEW {
+            chrg: CHARRANGE { cpMin: 0, cpMax: 400 },
+            lpstrText: windows::core::PWSTR(buf.as_mut_ptr()),
+        };
+        let n = self.send(EM_GETTEXTRANGE, 0, &mut range as *mut _ as isize).clamp(0, 400) as usize;
+        let name = heading(&String::from_utf16_lossy(&buf[..n]).replace('\r', "\n")).unwrap_or_default();
+        if self.heading.replace(name.clone()) != name {
+            self.title();
+        }
+    }
+
+    /// Types `text` at the caret, as one step of Undo.
+    fn insert(&self, text: &str) {
+        let value = HSTRING::from(text);
+        self.send(windows::Win32::UI::Controls::EM_REPLACESEL, 1, value.as_ptr() as isize);
     }
 
     fn title(&self) {
@@ -707,23 +790,10 @@ impl Note {
         }
     }
 
-    fn change_opacity(&self, amount: u8) {
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-            if amount == 100 && style & WS_EX_LAYERED.0 == 0 {
-                return;
-            }
-            if style & WS_EX_LAYERED.0 == 0 {
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, (style | WS_EX_LAYERED.0) as i32);
-            }
-            if SetLayeredWindowAttributes(self.hwnd, COLORREF(0), ((amount as u16 * 255 + 50) / 100) as u8, LWA_ALPHA)
-                .is_ok()
-            {
-                self.alpha.set(amount);
-                if self.pinned.get() {
-                    self.pin_alpha.set(amount);
-                }
-            }
+    /// More or less glass under the text. The text itself never changes.
+    fn change_glass(&self, amount: u8) {
+        if self.alpha.replace(amount) != amount {
+            self.redraw_all();
         }
     }
 
@@ -752,23 +822,16 @@ impl Note {
             return;
         }
         self.key_focus.set(0);
-        self.pin_notice.set(false);
-        if id != CLOSE {
-            self.reveal();
-        }
         match id {
             NEW => {
                 if let Err(e) = create(None, Some(self), false) {
                     error(Some(self.hwnd), &e);
                 }
             }
-            OPEN | DRAFTS => {
-                let path = if id == DRAFTS {
-                    autosave::draft_folder().and_then(|p| crate::dialog::drafts(self.hwnd.0 as isize, &p))
-                } else {
-                    crate::dialog::open_text(self.hwnd.0 as isize)
-                };
-                if let Some(path) = path
+            FINDER => self.open_finder(),
+            UNDO => self.reopen_closed(),
+            OPEN => {
+                if let Some(path) = crate::dialog::open_text(self.hwnd.0 as isize)
                     && let Err(e) = create(Some(path), Some(self), false)
                 {
                     error(Some(self.hwnd), &e);
@@ -781,7 +844,6 @@ impl Note {
             }
             VOICE => self.voice_typing(),
             DETACH => self.detach(None),
-            NEXT_TAB => self.next_tab(false),
             REMINDER => {
                 if let Err(e) = self.toggle_reminder() {
                     error(Some(self.hwnd), &e);
@@ -789,26 +851,21 @@ impl Note {
             }
             CLOSE_TAB => self.close_tabs(false),
             SAVE | SAVE_AS => {
-                self.save(id == SAVE_AS || self.draft_saved.get());
+                // A note in the notebook is saved already: Ctrl+S says so, F12 makes a copy.
+                let ours = id == SAVE && (self.draft_saved.get() || self.path.borrow().is_none());
+                if ours {
+                    self.flush_note(true);
+                }
+                if if ours { !self.dirty.get() } else { self.save(id == SAVE_AS) } && id == SAVE {
+                    self.say(chrome::Said::Saved);
+                }
             }
             PIN => {
-                let on = !self.pinned.get();
-                if self.set_pin(on) {
-                    self.pin_notice.set(self.clean.get());
-                    if on && self.alpha.get() == 100 {
-                        self.change_opacity(self.pin_alpha.get());
-                    }
-                } else {
+                if !self.set_pin(!self.pinned.get()) {
                     error(Some(self.hwnd), "Windows couldn’t change Always on top. Try again.");
                 }
             }
-            OPACITY => self.change_opacity(if self.alpha.get() <= 50 { 100 } else { self.alpha.get() - 10 }),
-            CLEAN => {
-                self.clean.set(!self.clean.get());
-                self.refresh_paper();
-                self.reveal();
-                self.layout();
-            }
+            OPACITY => self.change_glass(if self.alpha.get() <= 25 { 100 } else { self.alpha.get() - 25 }),
             FIND => self.show_find(true),
             TASK => self.toggle_task(),
             NEXT | PREV => self.find_match(id == PREV, false),
@@ -817,11 +874,17 @@ impl Note {
             MINIMIZE => unsafe {
                 let _ = ShowWindow(self.hwnd, if tray::active() { SW_HIDE } else { SW_MINIMIZE });
             },
-            THEME_FIRST..=THEME_LAST => self.choose_theme(theme::CHOICES[id - THEME_FIRST]),
-            MORE | THEME => {
+            MORE => {
                 self.reveal();
-                let choice = if id == THEME { self.theme_menu() } else { self.menu() };
+                let mut choice = self.menu();
                 self.modal.set(false);
+                // (the text size stays at hand until the menu is closed)
+                while matches!(choice, BIGGER | SMALLER | RESET) {
+                    self.command(choice);
+                    self.modal.set(true);
+                    choice = self.menu();
+                    self.modal.set(false);
+                }
                 if choice != 0 {
                     self.command(choice);
                 }
@@ -836,12 +899,13 @@ impl Note {
                 .clamp(60, 300);
                 if self.send(EM_SETZOOM, zoom as usize, 100) != 0 {
                     self.zoom.set(zoom);
+                    self.layout();
                 }
             }
             _ => {}
         }
         self.modal.set(false);
-        if matches!(id, PIN | CLEAN | OPACITY | BIGGER | SMALLER | RESET | REMINDER) {
+        if matches!(id, PIN | OPACITY | BIGGER | SMALLER | RESET | REMINDER) {
             self.remember();
         }
         if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
@@ -876,7 +940,7 @@ impl Note {
         let point = || POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         unsafe {
             match msg {
-                WM_MEASUREITEM | WM_DRAWITEM => return self.menu_item_message(msg, w, l),
+                WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => return self.menu_item_message(msg, w, l),
                 WM_TIMER if matches!(w.0, AUTOSAVE | CHECKPOINT) => {
                     if !self.modal.get() {
                         self.flush_note(true);
@@ -890,12 +954,12 @@ impl Note {
                     let _ = ScreenToClient(hwnd, &mut pt);
                     let hit = self.hit(pt);
                     return Some(LRESULT(
-                        if hit == HTCAPTION && self.hit_tab(pt).is_some() { HTCLIENT } else { hit } as isize
+                        if hit == HTCAPTION && self.on_tab_row(pt) { HTCLIENT } else { hit } as isize
                     ));
                 }
                 WM_GETMINMAXINFO => {
                     let min = &mut *(l.0 as *mut MINMAXINFO);
-                    min.ptMinTrackSize = POINT { x: self.px(342), y: self.px(168) };
+                    min.ptMinTrackSize = POINT { x: self.px(260), y: self.px(150) };
                 }
                 WM_DPICHANGED => {
                     let r = *(l.0 as *const RECT);
@@ -922,11 +986,11 @@ impl Note {
                     appearance::reload();
                 }
                 WM_SIZE if w.0 != SIZE_MINIMIZED as usize => self.layout(),
-                WM_WINDOWPOSCHANGED if self.appearance.get().glass && self.clean.get() => {
+                WM_WINDOWPOSCHANGED if self.appearance.get().glass => {
                     let pos = &*(l.0 as *const WINDOWPOS);
                     if self.selected.get() && !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool()
                     {
-                        SetTimer(Some(hwnd), REFRESH_GLASS, 190, None);
+                        SetTimer(Some(hwnd), REFRESH_GLASS, 120, None);
                     }
                     return None;
                 }
@@ -948,17 +1012,16 @@ impl Note {
                     }
                     self.edit_menu(pt);
                 }
-                WM_ERASEBKGND => {
-                    self.paper_background(HDC(w.0 as *mut _), self.bounds());
-                    return Some(LRESULT(1));
-                }
+                WM_ERASEBKGND => return Some(LRESULT(1)),
                 WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let dc = BeginPaint(hwnd, &mut ps);
-                    self.draw(dc);
-                    let _ = EndPaint(hwnd, &ps);
+                    let mut r = RECT::default();
+                    let _ = GetUpdateRect(hwnd, Some(&mut r), false);
+                    let _ = ValidateRect(Some(hwnd), None);
+                    self.compose(r);
                 }
-                WM_PRINTCLIENT => self.draw(HDC(w.0 as *mut _)),
+                WM_PRINTCLIENT => self.picture(HDC(w.0 as *mut _)),
+                WM_TIMER if w.0 == FADE => self.fade(),
+                WM_TIMER if w.0 == CARET => self.blink(),
                 WM_NCMOUSEMOVE => {
                     if w.0 == HTCAPTION as usize {
                         self.reveal();
@@ -966,9 +1029,6 @@ impl Note {
                     return None;
                 }
                 WM_TIMER if w.0 == HIDE_TOOLS => {
-                    if self.pin_notice.replace(false) {
-                        self.repaint();
-                    }
                     if self.pressed.get() == 0
                         && self.key_focus.get() == 0
                         && self.drag.get().is_none()
@@ -977,13 +1037,17 @@ impl Note {
                         let mut p = POINT::default();
                         let _ = GetCursorPos(&mut p);
                         let _ = ScreenToClient(hwnd, &mut p);
-                        if self.button_at(p) == 0 {
+                        if self.button_at(p) == 0 && !self.on_tab_row(p) {
                             self.hide_tools();
                         }
                     }
                 }
                 WM_MOUSEMOVE => {
                     self.reveal();
+                    let tab = self.hit_tab(point()).map_or(HWND::default(), |(tab, _)| tab);
+                    if self.hover_tab.replace(tab) != tab {
+                        self.repaint();
+                    }
                     if self.pressed.get() == OPACITY {
                         if w.0 & 1 != 0 {
                             self.slide(point().x);
@@ -1004,6 +1068,7 @@ impl Note {
                 }
                 WM_MOUSELEAVE => {
                     self.hover.set(0);
+                    self.hover_tab.set(HWND::default());
                     self.repaint();
                 }
                 WM_LBUTTONDOWN => {
@@ -1032,6 +1097,7 @@ impl Note {
                     }
                     if id == OPACITY {
                         self.slide(point().x);
+                        self.repaint();
                         self.remember();
                     } else if id != 0 && id == self.button_at(point()) {
                         self.command(id);
@@ -1045,6 +1111,7 @@ impl Note {
                 }
                 WM_COMMAND if l.0 == self.edit.0 as isize => match (w.0 >> 16) as u32 {
                     EN_CHANGE => {
+                        self.take_heading();
                         let draft = self.draft_saved.get() || self.path.borrow().is_none();
                         if !self.dirty.replace(true) {
                             self.title();
@@ -1134,5 +1201,16 @@ mod tests {
         assert_eq!(shortcut(0x4e, true, false), NEW);
         assert_eq!(shortcut(0x4e, true, true), DETACH);
         assert_eq!(shortcut(0x57, true, false), CLOSE_TAB);
+        assert_eq!(shortcut(0x50, true, false), FINDER);
+    }
+
+    #[test]
+    fn a_note_is_called_by_its_first_line() {
+        assert_eq!(heading("\n  \nWeekend cabin\nkey").as_deref(), Some("Weekend cabin"));
+        assert_eq!(heading("☐ Book the boat").as_deref(), Some("Book the boat"));
+        assert_eq!(heading("# Plan").as_deref(), Some("Plan"));
+        assert_eq!(heading("- [x] Done").as_deref(), Some("Done"));
+        assert_eq!(heading(" \n☐ \n"), None);
+        assert_eq!(heading(&"a".repeat(90)).unwrap().chars().count(), 60);
     }
 }

@@ -21,7 +21,18 @@ pub(super) struct Drag {
     origin: POINT,
     offset: POINT,
     torn: bool,
+    slid: bool,
 }
+/// Room for the number of tabs that don't fit.
+const MORE_TABS: i32 = 38;
+
+/// A tab just closed, as Undo needs it.
+pub(super) struct Closed {
+    pub(super) name: String,
+    file: PathBuf,
+    reminder: Option<reminders::Item>,
+}
+
 struct Slot {
     tab: HWND,
     r: RECT,
@@ -108,90 +119,104 @@ impl Note {
             .collect()
     }
 
-    fn slots(&self, left: i32, end: i32) -> Vec<Slot> {
+    /// The tabs that fit, and how many more there are.
+    fn slots(&self, left: i32, end: i32) -> (Vec<Slot>, usize) {
         let tabs = self.members();
-        let Some(active) = tabs.iter().position(|n| n.hwnd == self.hwnd) else { return vec![] };
+        let Some(active) = tabs.iter().position(|n| n.hwnd == self.hwnd) else { return (vec![], 0) };
         if tabs.len() < 2 {
-            return vec![];
+            return (vec![], 0);
         }
-        let width = (end - left - self.px(19)).max(1);
-        let count = (width / self.px(86).max(1)).max(2).min(tabs.len() as i32) as usize;
+        let all = (end - left).max(1);
+        let least = self.px(84);
+        let fit = |room: i32| (room / least).max(1).min(tabs.len() as i32) as usize;
+        let mut count = fit(all);
+        let mut width = all;
+        if count < tabs.len() {
+            width = (all - self.px(MORE_TABS)).max(1);
+            count = fit(width);
+        }
         let start = active.saturating_sub(count / 2).min(tabs.len() - count);
-        let stride = (width / count as i32).min(self.px(154));
-        tabs.iter()
+        let stride = (width / count as i32).min(self.px(210));
+        let slots = tabs
+            .iter()
             .skip(start)
             .take(count)
             .enumerate()
             .map(|(i, n)| {
                 let x = left + stride * i as i32;
-                let mut name = n.name();
-                if n.dirty.get() {
-                    name.insert_str(0, "• ");
-                }
                 Slot {
                     tab: n.hwnd,
-                    r: RECT {
-                        left: x,
-                        top: self.px(5),
-                        right: x + stride - self.px(2),
-                        bottom: self.top() - self.px(4),
-                    },
-                    name,
+                    r: RECT { left: x, top: self.px(4), right: x + stride - self.px(4), bottom: self.top() - self.px(4) },
+                    name: n.name(),
                     selected: n.hwnd == self.hwnd,
                 }
             })
-            .collect()
+            .collect();
+        (slots, tabs.len() - count)
     }
+
+    /// Where the number of hidden tabs stands, when there are any.
+    fn more_tabs(&self, left: i32, end: i32) -> Option<(RECT, usize)> {
+        let (slots, hidden) = self.slots(left, end);
+        let last = slots.last()?.r;
+        (hidden > 0).then(|| (RECT { left: last.right, right: last.right + self.px(MORE_TABS), ..last }, hidden))
+    }
+
+    /// The list of every tab, when `p` is on the number of hidden ones.
+    fn open_tab_list(&self, p: POINT) -> bool {
+        let (left, end) = self.tab_span();
+        let Some((r, _)) = self.more_tabs(left, end).filter(|(r, _)| chrome::inside(*r, p)) else { return false };
+        let tabs = self.members();
+        let at = screen(self.hwnd, POINT { x: r.left, y: r.bottom + self.px(4) });
+        if !self.modal.replace(true) {
+            let chosen = self.tab_menu(at, &tabs);
+            self.modal.set(false);
+            if let Some(n) = chosen {
+                n.activate_tab();
+            }
+        }
+        true
+    }
+
     pub(super) fn draw_tabs(&self, dc: HDC, left: i32, end: i32) -> bool {
-        let slots = self.slots(left, end);
+        let (slots, _) = self.slots(left, end);
         if slots.is_empty() {
             return false;
         }
         let p = self.palette();
-        unsafe {
-            let font = CreateFontW(
-                -self.px(13),
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            let old = SelectObject(dc, font.into());
-            for slot in slots {
-                let mut r = slot.r;
-                let selected = slot.selected;
-                let xmark = selected && r.right - r.left > self.px(64);
-                if selected {
-                    chrome::fill(dc, RECT { top: r.bottom - self.px(2), ..r }, p.accent);
-                }
-                SetTextColor(dc, chrome::rgb(if selected { p.text } else { p.muted }));
-                r.left += self.px(4);
-                r.right -= self.px(4);
-                let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
-                if xmark {
-                    let mut cross = RECT { left: r.right - self.px(16), ..r };
-                    DrawTextW(dc, &mut ['×' as u16], &mut cross, flags);
-                    r.right = cross.left;
-                }
-                if r.right > r.left {
-                    let mut chars: Vec<_> = slot.name.encode_utf16().collect();
-                    DrawTextW(dc, &mut chars, &mut r, flags | DT_END_ELLIPSIS);
-                }
+        let font = chrome::Font::new(self.px(13), 400);
+        let bold = chrome::Font::new(self.px(13), 600);
+        for slot in slots {
+            let mut r = slot.r;
+            let hot = self.hover_tab.get() == slot.tab;
+            if slot.selected {
+                let y = r.bottom - self.px(2);
+                let line = RECT { left: r.left + self.px(4), right: r.right - self.px(4), top: y, bottom: r.bottom };
+                chrome::veil(dc, line, self.px(1), p.accent, 1.);
+            } else if hot {
+                chrome::veil(dc, r, self.px(6), p.text, 0.08);
             }
-            SelectObject(dc, old);
-            let _ = DeleteObject(font.into());
+            r.left += self.px(6);
+            r.right -= self.px(6);
+            if hot && self.wide(slot.r) {
+                let cross = RECT { left: r.right - self.px(14), ..r };
+                glyph::plain(dc, cross, "close", p.muted, self.px(14));
+                r.right = cross.left - self.px(2);
+            }
+            let ink = if slot.selected { p.text } else { p.muted };
+            chrome::label(dc, r, &slot.name, if slot.selected { bold.0 } else { font.0 }, ink, DT_LEFT);
+        }
+        if let Some((r, hidden)) = self.more_tabs(left, end) {
+            chrome::label(dc, r, &format!("+{hidden}"), font.0, p.accent_fg, DT_CENTER);
         }
         true
     }
+
+    fn wide(&self, r: RECT) -> bool {
+        r.right - r.left > self.px(56)
+    }
+
+    /// The tab under `p`, and whether `p` is on its closing sign.
     pub(super) fn hit_tab(&self, p: POINT) -> Option<(HWND, bool)> {
         if p.y >= self.top() || !self.tools_visible() {
             return None;
@@ -206,12 +231,37 @@ impl Note {
             return Some((self.hwnd, false));
         }
         self.slots(left, right)
+            .0
             .into_iter()
-            .find(|s| {
-                let r = s.r;
-                (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
-            })
-            .map(|s| (s.tab, s.selected && s.r.right - s.r.left > self.px(64) && p.x >= s.r.right - self.px(20)))
+            .find(|s| chrome::inside(s.r, p))
+            .map(|s| (s.tab, self.wide(s.r) && p.x >= s.r.right - self.px(22)))
+    }
+
+    pub(super) fn on_tab_row(&self, p: POINT) -> bool {
+        let (left, right) = self.tab_span();
+        self.hit_tab(p).is_some()
+            || self.tools_visible() && self.more_tabs(left, right).is_some_and(|(r, _)| chrome::inside(r, p))
+    }
+
+    /// Takes the place of the tab at `p` in the row, among the tabs of this window.
+    fn move_to(&self, over: &Note, p: POINT) {
+        let (left, right) = over.tab_span();
+        let Some(slot) = over.slots(left, right).0.into_iter().find(|s| (s.r.left..s.r.right).contains(&p.x)) else { return };
+        if slot.tab == self.hwnd {
+            return;
+        }
+        // (wait for the middle of the neighbour, or a wide one would keep jumping back)
+        WINDOWS.with(|list| {
+            let mut list = list.borrow_mut();
+            let place = |h: HWND, l: &[Rc<Note>]| l.iter().position(|n| n.hwnd == h);
+            let (Some(from), Some(to)) = (place(self.hwnd, &list), place(slot.tab, &list)) else { return };
+            let middle = (slot.r.left + slot.r.right) / 2;
+            if (from < to && p.x > middle) || (from > to && p.x < middle) {
+                let note = list.remove(from);
+                list.insert(to, note);
+            }
+        });
+        over.repaint();
     }
 
     fn present(&self, focus: bool) {
@@ -242,10 +292,12 @@ impl Note {
         self.group.set(other.group.get());
         self.selected.set(true);
         other.selected.set(false);
-        self.clean.set(other.clean.get());
         self.pinned.set(other.pinned.get());
-        self.pin_alpha.set(other.pin_alpha.get());
-        self.change_opacity(other.alpha.get());
+        self.alpha.set(other.alpha.get());
+        self.least.set(other.least.get());
+        self.tools.set(other.tools.get());
+        other.canvas.take();
+        other.caret.set(None);
         unsafe {
             if IsIconic(other.hwnd).as_bool() {
                 let _ = ShowWindow(other.hwnd, SW_RESTORE);
@@ -274,7 +326,7 @@ impl Note {
             let _ = KillTimer(Some(self.hwnd), REFRESH_GLASS);
             let pending = KillTimer(Some(other.hwnd), REFRESH_GLASS).is_ok();
             let paper = other.paper.take();
-            let reusable = !pending && self.appearance.get() == other.appearance.get() && self.clean.get();
+            let reusable = !pending && self.appearance.get() == other.appearance.get();
             self.paper.replace(paper.filter(|_| reusable));
             let _ = ShowWindow(other.hwnd, SW_HIDE);
         }
@@ -339,6 +391,29 @@ impl Note {
         self.remember();
     }
 
+    /// Closes a tab that may not be the one shown.
+    fn close_from(&self, shown: &Note) {
+        if self.hwnd == shown.hwnd {
+            return self.command(CLOSE_TAB);
+        }
+        self.flush_note(false);
+        if self.dirty.get() {
+            return self.activate_tab();
+        }
+        match self.forget_tab() {
+            Ok(closed) => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                shown.remember_tabs();
+                if let Some(closed) = closed {
+                    shown.say(chrome::Said::Closed(closed));
+                }
+            }
+            Err(e) => error(Some(shown.hwnd), &e),
+        }
+    }
+
     pub(super) fn close_tabs(&self, window: bool) {
         let tabs = self.members();
         self.remember();
@@ -366,11 +441,18 @@ impl Note {
                     let _ = DestroyWindow(n.hwnd);
                 }
             }
-        } else if self.confirm_close() && self.remove_tab() {
+        } else if self.confirm_close() {
+            let closed = match self.forget_tab() {
+                Ok(closed) => closed,
+                Err(e) => return error(Some(self.hwnd), &e),
+            };
             if self.selected.get()
                 && let Some(next) = tabs.iter().find(|n| n.hwnd != self.hwnd)
             {
                 next.take_frame(self, true);
+                if let Some(closed) = closed {
+                    next.say(chrome::Said::Closed(closed));
+                }
             }
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -381,6 +463,24 @@ impl Note {
                     n.repaint();
                 }
             }
+        }
+    }
+
+    /// Takes the tab out of the notebook and stops its reminder. The text stays on disk.
+    fn forget_tab(&self) -> Result<Option<Closed>, String> {
+        let Some(file) = self.path.borrow().clone() else { return Ok(None) };
+        let reminder = self.stop_reminder(&file)?;
+        notebook::remove(&file).map_err(|_| "Couldn't update the list of open notes. Your note is still saved.")?;
+        Ok(Some(Closed { name: self.name(), file, reminder }))
+    }
+
+    pub(super) fn reopen_closed(&self) {
+        let Some(chrome::Notice { said: chrome::Said::Closed(closed), .. }) = self.notice.take() else { return };
+        if let Err(e) = create(Some(closed.file.clone()), Some(self), false) {
+            return error(Some(self.hwnd), &e);
+        }
+        if let Some(item) = closed.reminder {
+            let _ = reminders::change(&closed.file, Some(item), true);
         }
     }
 
@@ -420,14 +520,25 @@ impl Note {
                 }
                 WM_LBUTTONDOWN => {
                     self.key_focus.set(0);
+                    if self.tools_visible() && self.button_at(p) == 0 && self.open_tab_list(p) {
+                        return true;
+                    }
                     if let Some((tab, close)) = self.hit_tab(p) {
                         if close {
-                            self.command(CLOSE_TAB);
+                            if let Some(n) = lookup(tab) {
+                                n.close_from(self);
+                            }
                             return true;
                         }
                         let origin = screen(self.hwnd, p);
                         SetCapture(self.hwnd);
-                        self.drag.set(Some(Drag { tab, origin, offset: p, torn: false }));
+                        self.drag.set(Some(Drag { tab, origin, offset: p, torn: false, slid: false }));
+                        return true;
+                    }
+                }
+                WM_MBUTTONUP => {
+                    if let Some(n) = self.hit_tab(p).and_then(|(tab, _)| lookup(tab)) {
+                        n.close_from(self);
                         return true;
                     }
                 }
@@ -439,7 +550,18 @@ impl Note {
                     };
                     let point = screen(self.hwnd, p);
                     let mut pos = POINT { x: point.x - d.offset.x, y: point.y - d.offset.y };
-                    if !d.torn && (point.y - d.origin.y).abs().max((point.x - d.origin.x).abs()) > self.px(12) {
+                    // Along the row a tab takes another place; out of it, it gets a window.
+                    let window = rect(self.hwnd);
+                    let in_row = self.has_tabs()
+                        && (window.left..window.right).contains(&point.x)
+                        && (window.top - self.px(12)..window.top + self.top() + self.px(18)).contains(&point.y);
+                    let far = (point.y - d.origin.y).abs().max((point.x - d.origin.x).abs()) > self.px(8);
+                    if !d.torn && in_row && far && msg == WM_MOUSEMOVE {
+                        note.move_to(self, p);
+                        d.slid = true;
+                        self.drag.set(Some(d));
+                    }
+                    if !d.torn && !in_row && far {
                         d.torn = true;
                         self.drag.set(None);
                         if !note.selected.get() {
@@ -473,7 +595,9 @@ impl Note {
                         if GetCapture() == note.hwnd || GetCapture() == self.hwnd {
                             let _ = ReleaseCapture();
                         }
-                        if !d.torn {
+                        if d.slid && !d.torn {
+                            self.remember_tabs();
+                        } else if !d.torn {
                             note.activate_tab();
                         } else if let Some(target) = note.target(point) {
                             note.join(&target);

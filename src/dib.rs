@@ -60,6 +60,11 @@ impl Dib {
         Some(unsafe { std::slice::from_raw_parts(self.bits.cast(), len) })
     }
 
+    /// The pixels to read, once nothing draws into them any more.
+    pub(crate) fn view(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.size.0 * self.size.1) as usize) }
+    }
+
     pub(crate) fn pixels(&mut self) -> &mut [u32] {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.size.0 * self.size.1) as usize) }
     }

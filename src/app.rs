@@ -1294,15 +1294,6 @@ impl Reader {
         }
     }
 
-    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.settings.theme = self.settings.theme.next();
-        self.system_light = backdrop::system_light();
-        self.applied = None;
-        self.save_settings(cx);
-        let name = self.settings.theme.name();
-        self.show_toast(format!("Theme: {name}"), cx);
-    }
-
     // ---- each frame --------------------------------------------------------------------------
 }
 

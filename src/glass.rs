@@ -56,6 +56,47 @@ pub fn take_screen((x, y, dw, dh): (i32, i32, i32, i32), scale: f32, kind: Kind)
 /// The backdrop behind a window that is on the screen (its client area), taken without the
 /// window in it: it is left out of screen pictures for the moment the picture takes.
 pub fn take_behind(hwnd: HWND, scale: f32, kind: Kind) -> Option<Backdrop> {
+    without(hwnd, |area| take_screen(area, scale, kind))
+}
+
+/// The glass a note is written on, at a quarter of its size, and the least of it that keeps the
+/// text readable over what is behind (0 to 1). `shown` leaves the note itself out of the picture.
+pub struct Sheet {
+    pub size: (i32, i32),
+    /// BGRA, opaque.
+    pub pixels: Vec<u8>,
+    pub least: f32,
+}
+
+pub fn sheet(hwnd: HWND, kind: Kind, shown: bool) -> Option<Sheet> {
+    let take = |(x, y, w, h): (i32, i32, i32, i32)| {
+        let mut shot = grab(x, y, w, h)?;
+        // Until the note is really left out, Windows gives a black picture in its place.
+        if shown && shot.bytes()?.as_chunks::<4>().0.iter().step_by(97).all(|p| p[..3] == [0; 3]) {
+            let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            shot = grab(x, y, w, h)?;
+        }
+        let src = shot.bytes()?;
+        let (w, h) = (w as usize, h as usize);
+        let (bw, bh, mut pixels) = glass(src, w, h, 0., kind);
+        calm_light(&mut pixels, kind);
+        let least = least_glass(src, w, h, &pixels, kind);
+        Some(Sheet { size: (bw as i32, bh as i32), pixels, least })
+    };
+    if shown {
+        return without(hwnd, take);
+    }
+    let mut r = windows::Win32::Foundation::RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut r).ok()?;
+        ClientToScreen(hwnd, &mut origin).as_bool().then_some(())?;
+    }
+    take((origin.x, origin.y, r.right, r.bottom))
+}
+
+fn without<T>(hwnd: HWND, take: impl FnOnce((i32, i32, i32, i32)) -> Option<T>) -> Option<T> {
     use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WINDOW_DISPLAY_AFFINITY,
@@ -78,7 +119,8 @@ pub fn take_behind(hwnd: HWND, scale: f32, kind: Kind) -> Option<Backdrop> {
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).ok()?;
         let _restore = Restore(hwnd, WINDOW_DISPLAY_AFFINITY(previous));
         DwmFlush().ok()?;
-        take_screen((origin.x, origin.y, r.right, r.bottom), scale, kind)
+        DwmFlush().ok()?;
+        take((origin.x, origin.y, r.right, r.bottom))
     }
 }
 
@@ -186,9 +228,66 @@ fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usiz
     (bw, bh, out)
 }
 
+/// Keeps the glass itself dark enough for light text, or light enough for dark text, whatever
+/// shines through it. Its colour stays.
+fn calm_light(pixels: &mut [u8], kind: Kind) {
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let luma = (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
+        let to = match kind {
+            // (past the knee only a fifth of the extra light remains)
+            Kind::Light if luma < 222. => 222. - (222. - luma) * 0.25,
+            Kind::Dark | Kind::Oled if luma > 74. => 74. + (luma - 74.) * 0.2,
+            _ => continue,
+        };
+        for c in &mut p[..3] {
+            *c = (*c as f32 + to - luma).clamp(0., 255.) as u8;
+        }
+    }
+}
+
+/// How much glass the text needs: enough for a contrast of 4.5 over nearly all of what is behind,
+/// and more where that is busy, as another page of text is.
+fn least_glass(src: &[u8], w: usize, h: usize, glass: &[u8], kind: Kind) -> f32 {
+    const BLOCK: usize = 16;
+    let text = if kind == Kind::Light { tokens::LIGHT.text } else { tokens::DARK.text };
+    let luma = |p: &[u8]| (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
+    let ink = luma(&[(text >> 8) as u8, (text >> 16) as u8, (text >> 24) as u8]);
+    let count = (glass.len() / 4).max(1) as f32;
+    let paper = glass.as_chunks::<4>().0.iter().map(|p| luma(p)).sum::<f32>() / count;
+    let linear = |v: f32| {
+        let v = (v / 255.).clamp(0., 1.);
+        if v <= 0.04 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let contrast = |a: f32, b: f32| {
+        let (a, b) = (linear(a) + 0.05, linear(b) + 0.05);
+        a.max(b) / a.min(b)
+    };
+    let (mut blocks, mut rough) = (Vec::with_capacity((w / BLOCK + 1) * (h / BLOCK + 1)), 0.);
+    for y in (0..h).step_by(BLOCK) {
+        for x in (0..w).step_by(BLOCK) {
+            let mut all = [0f32; 16];
+            for (i, v) in all.iter_mut().enumerate() {
+                let (px, py) = ((x + i % 4 * 4 + i / 4).min(w - 1), (y + i / 4 * 4 + i % 4).min(h - 1));
+                *v = luma(&src[(py * w + px) * 4..]);
+            }
+            let mean = all.iter().sum::<f32>() / 16.;
+            rough += all.iter().map(|v| (v - mean).abs()).sum::<f32>() / 16.;
+            blocks.push(mean);
+        }
+    }
+    let n = blocks.len().max(1);
+    let readable = |g: f32| {
+        let good = blocks.iter().filter(|&&b| contrast(ink, paper * g + b * (1. - g)) >= 4.5).count();
+        good * 100 >= n * 97
+    };
+    let needed = (0..=20).map(|i| i as f32 / 20.).find(|&g| readable(g)).unwrap_or(1.);
+    let busy = ((rough / n as f32 - 7.) / 30.).clamp(0., 1.) * 0.8;
+    needed.max(busy)
+}
+
 /// White noise, 0 to 1. Neighbours must not resemble each other: this picture is shown four times
 /// as large, where any pattern along a row turns into visible streaks.
-fn grain(i: u32) -> f32 {
+pub(crate) fn grain(i: u32) -> f32 {
     let mut h = i ^ (i >> 16);
     h = h.wrapping_mul(0x85eb_ca6b);
     h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
@@ -214,6 +313,23 @@ mod tests {
         for lag in 1..40 {
             assert!((of(lag) / all).abs() < 0.05, "{lag}: {}", of(lag) / all);
         }
+    }
+
+    #[test]
+    fn text_gets_more_glass_only_over_what_would_hide_it() {
+        let of = |kind, f: &dyn Fn(usize, usize) -> u8| {
+            let (w, h) = (160, 128);
+            let src: Vec<u8> = (0..w * h).flat_map(|i| [f(i % w, i / w), f(i % w, i / w), f(i % w, i / w), 255]).collect();
+            let (_, _, mut paper) = glass(&src, w, h, 0., kind);
+            calm_light(&mut paper, kind);
+            least_glass(&src, w, h, &paper, kind)
+        };
+        assert_eq!(of(Kind::Dark, &|_, _| 30), 0.);
+        assert_eq!(of(Kind::Light, &|_, _| 235), 0.);
+        assert!(of(Kind::Dark, &|_, _| 255) > 0.5);
+        assert!(of(Kind::Light, &|_, _| 20) > 0.5);
+        // dark lines on a dark ground: no light to hide white letters, but many edges
+        assert!(of(Kind::Dark, &|x, _| if x / 3 % 2 == 0 { 0 } else { 110 }) > 0.4);
     }
 
     #[test]
