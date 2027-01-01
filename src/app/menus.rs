@@ -84,6 +84,7 @@ impl Entry {
             .rounded(px(theme::tokens::radius::MENU_ITEM))
             .text_size(px(13.0 * font)).text_color(ink)
             .group(theme::TILE_GROUP)
+            .border_1().border_color(if self.enabled && lit { t.focus_ring } else { gpui::transparent_black() })
             .when(self.enabled && lit, |d| d.bg(quiet))
             .when(self.enabled && !lit, move |d| d.hover(move |s| if danger { tile.on(s) } else { s.bg(quiet) }))
             .child(div().size(px(symbol)).flex_none()

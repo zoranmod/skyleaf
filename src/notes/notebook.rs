@@ -195,6 +195,9 @@ impl Note {
         }
         let mut group = Vec::new();
         for n in &members {
+            if n.passing.get() {
+                continue;
+            }
             if n.path.borrow().is_none() {
                 if members.len() == 1 && !self.pinned.get() && !n.dirty.get() {
                     continue;

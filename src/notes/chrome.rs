@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 
-/// The controls come in and go out softly (the family's ease-out, sampled at each tick).
+/// The controls come in and go out softly, unless Windows is set to show no animations.
 const IN: f32 = 0.12;
 const OUT: f32 = 0.2;
 const TICK: u32 = 15;
@@ -124,6 +124,7 @@ impl Note {
     }
 
     pub(super) fn redraw_all(&self) {
+        self.ground_changed.set(true);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -261,7 +262,13 @@ impl Note {
         let dt = self.ticked.replace(Some(now)).map_or(0., |t| (now - t).as_secs_f32());
         let goal = f32::from(u8::from(self.tools_visible()));
         let old = self.tools.get();
-        let new = if goal > old { (old + dt / IN).min(1.) } else { (old - dt / OUT).max(0.) };
+        let new = if !animated() {
+            goal
+        } else if goal > old {
+            (old + dt / IN).min(1.)
+        } else {
+            (old - dt / OUT).max(0.)
+        };
         self.tools.set(new);
         let (done, rest) = self.notice.borrow().as_ref().map_or((false, None), |n| {
             let t = n.since.elapsed().as_secs_f32();
@@ -269,6 +276,12 @@ impl Note {
         });
         if done {
             self.notice.take();
+            if self.passing.get() && !self.dirty.get() {
+                // nobody wanted the closed note back: its window goes as well
+                return unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                };
+            }
         }
         self.repaint();
         unsafe {
@@ -283,12 +296,23 @@ impl Note {
     }
 
     pub(super) fn say(&self, said: Said) {
+        // (a way back is worth more than a word that all is well)
+        if matches!(said, Said::Saved)
+            && self.notice.borrow().as_ref().is_some_and(|n| matches!(n.said, Said::Closed(_)))
+        {
+            return;
+        }
         self.notice.replace(Some(Notice { said, since: Instant::now() }));
         self.animate();
     }
 
     pub(super) fn notice_strength(&self) -> f32 {
         self.notice.borrow().as_ref().map_or(0., Notice::strength)
+    }
+
+    /// The foot says that the text is not saved, whenever nothing else is there.
+    pub(super) fn says_failed(&self) -> bool {
+        self.failed.get() && self.tools.get() <= 0. && !self.finding.get() && self.notice.borrow().is_none()
     }
 
     pub(super) fn tools_visible(&self) -> bool {
@@ -366,6 +390,11 @@ impl Note {
             let align = if matches!(n.said, Said::Saved) { DT_CENTER } else { DT_RIGHT };
             label(dc, at(self.px(16), foot, right, r.bottom), &words, small.0, p.text, align);
         }
+        if self.says_failed() {
+            let words = if self.recovery.borrow().is_some() { "Kept as a separate note" } else { "Not saved yet" };
+            let text = Font::new(self.px(13), 600);
+            label(dc, at(self.px(16), foot, r.right - self.px(16), r.bottom), words, text.0, p.err_text, DT_CENTER);
+        }
         if self.tools.get() <= 0. && notice.is_none() {
             return;
         }
@@ -436,13 +465,41 @@ impl Note {
         if knob > x {
             veil(dc, bar(x, knob), h / 2, p.accent, 1.);
         }
+        // Where the background asks for more glass than the slider, a mark shows where that begins.
+        let least = (self.least.get() * 100.).round() as i32;
+        if self.appearance.get().glass && least > i32::from(CLEAREST) {
+            let at = x + (end - x) * (least - i32::from(CLEAREST)) / i32::from(100 - CLEAREST);
+            let half = self.px(5);
+            let w = self.px(2).max(2);
+            veil(dc, RECT { left: at - w / 2, right: at - w / 2 + w, top: center - half, bottom: center + half }, 1, p.muted, 1.);
+        }
         material::thumb(dc, knob, center, self.px(7), self.px(1), p.border_strong);
         if self.pressed.get() == OPACITY || self.key_focus.get() == OPACITY {
             let r = self.bounds();
             let side = RECT { left: rect.right + self.px(8), right: r.right - self.px(10), ..rect };
-            label(dc, side, &format!("{value} %"), font, p.text, DT_LEFT);
+            if side.right - side.left >= self.px(40) {
+                label(dc, side, &format!("{value} %"), font, p.text, DT_LEFT);
+            } else {
+                // (a narrow note has room only above the thumb)
+                let wide = self.px(24);
+                let over = RECT { left: knob - wide, right: knob + wide, top: r.bottom - self.foot(), bottom: center - self.px(7) };
+                label(dc, over, &format!("{value} %"), font, p.text, DT_CENTER);
+            }
         }
     }
+}
+
+fn animated() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut on as *mut windows::core::BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
 }
 
 pub(super) fn inside(r: RECT, p: POINT) -> bool {

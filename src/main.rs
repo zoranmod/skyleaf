@@ -82,7 +82,10 @@ fn main() {
         if let Some(pid) = args.get(1).and_then(|a| a.to_str()?.parse().ok()) {
             update::wait_for(pid);
         }
-        notes::run_files(args.into_iter().skip(2).collect(), true);
+        let mut shown: Vec<PathBuf> = args.into_iter().skip(2).collect();
+        let at = shown.iter().position(|a| a.as_os_str() == "--hidden").unwrap_or(shown.len());
+        let hidden = shown.split_off(at).into_iter().skip(1).collect();
+        notes::run_again(shown, hidden);
         return;
     }
     let new_note = verb == Some("--note");

@@ -13,12 +13,32 @@ pub(super) struct Appearance {
     pub(super) glass: bool,
 }
 
+/// Whether a contrast theme is on in Windows, and if so whether its windows are light.
+fn high_contrast() -> Option<bool> {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let mut info = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let size = info.cbSize;
+    unsafe {
+        let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some((&mut info as *mut HIGHCONTRASTW).cast()), flags).ok()?;
+        if !info.dwFlags.contains(HCF_HIGHCONTRASTON) {
+            return None;
+        }
+        let c = GetSysColor(COLOR_WINDOW);
+        Some((c & 255) + (c >> 8 & 255) + (c >> 16 & 255) > 382)
+    }
+}
+
 pub(super) fn reload() {
     Appearance::new(Settings::load().theme).apply_all();
 }
 
 impl Appearance {
     pub(super) fn new(choice: theme::Choice) -> Self {
+        if let Some(light) = high_contrast() {
+            // A contrast theme of Windows comes first: solid black or white, as its own windows.
+            return Self { choice, kind: if light { Kind::Light } else { Kind::Oled }, glass: false };
+        }
         let kind = theme::kind_for(choice, crate::backdrop::system_light());
         Self { choice, kind, glass: crate::backdrop::transparency_on() }
     }

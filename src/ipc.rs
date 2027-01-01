@@ -267,7 +267,8 @@ fn tell(message: u32) {
         while let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), prev, &class, PCWSTR::null()) {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != std::process::id() {
+            // (the theme is the profile's, an update only this installation's)
+            if pid != std::process::id() && (message != UPDATED || peer_pid(hwnd).is_some()) {
                 let _ = PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0));
             }
             prev = Some(hwnd);

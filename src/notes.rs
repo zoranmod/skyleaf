@@ -64,6 +64,7 @@ const LANGUAGES: usize = 126;
 const RESTORE_NOTES: usize = 135;
 const FADE: usize = 307;
 const CARET: usize = 308;
+const WATCH: usize = 309;
 /// The slider's far end: the glass is never quite gone, so the sheet can still be found.
 const CLEAREST: u8 = 10;
 const AUTOSAVE: usize = 304;
@@ -113,6 +114,10 @@ struct Note {
     paper: RefCell<Option<crate::dib::Dib>>,
     canvas: RefCell<Option<canvas::Canvas>>,
     composing: Cell<bool>,
+    /// The glass, its colour or its strength: every row has to be finished again.
+    ground_changed: Cell<bool>,
+    /// How bright it is round the note, to notice a change behind it that Windows does not tell.
+    around: Cell<Option<f32>>,
     /// The note's own caret: where it is, whether it shows, how often it has blinked.
     caret: Cell<Option<RECT>>,
     caret_on: Cell<bool>,
@@ -128,6 +133,10 @@ struct Note {
     zoom: Cell<i32>,
     dirty: Cell<bool>,
     auto_blocked: Cell<bool>,
+    /// The last save did not work: the foot says so until one does.
+    failed: Cell<bool>,
+    /// An empty note that only holds Undo for the one closed in its place, and goes with it.
+    passing: Cell<bool>,
     tab_delta: Cell<i32>,
     modal: Cell<bool>,
     hover: Cell<usize>,
@@ -148,6 +157,19 @@ struct Note {
 thread_local! {
     // Clone the Rc before calling Windows: messages may run nested event loops.
     static WINDOWS: RefCell<Vec<Rc<Note>>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The program has been replaced and the notes still have to start again.
+    static UPDATED: Cell<bool> = const { Cell::new(false) };
+    /// Notes that were hidden before such a start, and open hidden.
+    static HIDDEN: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Started by the version before (`--notes-again`): the notes it had, and which were hidden.
+pub fn run_again(shown: Vec<PathBuf>, hidden: Vec<PathBuf>) {
+    HIDDEN.set(hidden.clone());
+    run_files([shown, hidden].concat(), true);
 }
 
 fn all() -> Vec<Rc<Note>> {
@@ -227,6 +249,7 @@ fn run_loop(
                 }
             }
         }
+        HIDDEN.take();
         if all().is_empty() {
             return Ok(());
         }
@@ -253,15 +276,20 @@ fn run_loop(
                     crate::ipc::News::Update => go_on_updated(),
                 }
             }
+            if UPDATED.get() && !all().iter().any(|n| n.modal.get() || n.dirty.get()) {
+                go_on_updated();
+            }
         }
     }
     Ok(())
 }
 
-/// After an update the notes continue in the new version, in the same places. Nothing is closed
-/// that could not be saved, or while a question is open.
+/// After an update the notes continue in the new version, in the same places; those hidden by the
+/// clock stay hidden. Nothing is closed that could not be saved, or while a question is open: then
+/// it waits (see `UPDATED`).
 fn go_on_updated() {
     let notes = all();
+    UPDATED.set(true);
     if notes.iter().any(|n| n.modal.get()) {
         return;
     }
@@ -272,8 +300,13 @@ fn go_on_updated() {
     if notes.iter().any(|n| n.dirty.get()) {
         return;
     }
-    let files: Vec<PathBuf> = notes.iter().filter_map(|n| n.path.borrow().clone()).collect();
-    if files.is_empty() || !crate::update::start_notes(&files) {
+    UPDATED.set(false);
+    let hidden = |n: &Note| !n.members().iter().any(|m| unsafe { IsWindowVisible(m.hwnd) }.as_bool());
+    let files = |hide: bool| -> Vec<PathBuf> {
+        notes.iter().filter(|n| hidden(n) == hide).filter_map(|n| n.path.borrow().clone()).collect()
+    };
+    let (shown, hide) = (files(false), files(true));
+    if shown.len() + hide.len() == 0 || !crate::update::start_notes(&shown, &hide) {
         return;
     }
     crate::ipc::accept(false);
@@ -298,9 +331,22 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
             return Ok(open);
         }
     }
+    // A file opened from a note nobody has written in takes its place.
+    let untouched = parent.filter(|p| {
+        path.is_some() && p.path.borrow().is_none() && !p.dirty.get() && p.text().is_ok_and(|t| t.is_empty())
+    });
     let note = build_note(path, 0)?;
     if let Some(parent) = parent {
+        if let Some(empty) = untouched {
+            empty.passing.set(true);
+        }
         note.join(parent);
+        if untouched.is_some() {
+            unsafe {
+                let _ = DestroyWindow(parent.hwnd);
+            }
+            note.repaint();
+        }
     } else {
         note.restore_state();
         note.show_note(!startup);
@@ -391,6 +437,8 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             paper: RefCell::new(None),
             canvas: RefCell::new(None),
             composing: Cell::new(false),
+            ground_changed: Cell::new(true),
+            around: Cell::new(None),
             caret: Cell::new(None),
             caret_on: Cell::new(false),
             blinks: Cell::new(0),
@@ -404,6 +452,8 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             zoom: Cell::new(100),
             dirty: Cell::new(false),
             auto_blocked: Cell::new(false),
+            failed: Cell::new(false),
+            passing: Cell::new(false),
             tab_delta: Cell::new(0),
             modal: Cell::new(false),
             hover: Cell::new(0),
@@ -444,6 +494,16 @@ impl Drop for Pending {
 
 impl Note {
     fn show_note(&self, focus: bool) {
+        let hidden = self.path.borrow().as_ref().is_some_and(|p| {
+            HIDDEN.with_borrow(|all| all.iter().any(|h| crate::forms::same_path(h, p)))
+        });
+        if hidden && !focus {
+            // (without the sign by the clock a minimized window is the way back to it)
+            if !tray::active() {
+                let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE) };
+            }
+            return;
+        }
         self.refresh_paper();
         unsafe {
             let _ = ShowWindow(self.hwnd, if focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
@@ -759,6 +819,7 @@ impl Note {
             }
         }
         self.auto_blocked.set(false);
+        self.failed.set(false);
         self.draft_saved.set(self.path.borrow().as_deref().is_some_and(autosave::is_draft));
         self.recovery.take();
         self.send(EM_SETMODIFY, 0, 0);
@@ -794,6 +855,9 @@ impl Note {
     fn change_glass(&self, amount: u8) {
         if self.alpha.replace(amount) != amount {
             self.redraw_all();
+            unsafe {
+                SetTimer(Some(self.hwnd), WATCH, material::LOOK, None);
+            }
         }
     }
 
@@ -853,10 +917,12 @@ impl Note {
             SAVE | SAVE_AS => {
                 // A note in the notebook is saved already: Ctrl+S says so, F12 makes a copy.
                 let ours = id == SAVE && (self.draft_saved.get() || self.path.borrow().is_none());
-                if ours {
-                    self.flush_note(true);
-                }
-                if if ours { !self.dirty.get() } else { self.save(id == SAVE_AS) } && id == SAVE {
+                let saved = if ours {
+                    self.save_now().map_err(|e| error(Some(self.hwnd), &e)).is_ok() && !self.dirty.get()
+                } else {
+                    self.save(id == SAVE_AS)
+                };
+                if saved && id == SAVE {
                     self.say(chrome::Said::Saved);
                 }
             }
@@ -1014,14 +1080,12 @@ impl Note {
                 }
                 WM_ERASEBKGND => return Some(LRESULT(1)),
                 WM_PAINT => {
-                    let mut r = RECT::default();
-                    let _ = GetUpdateRect(hwnd, Some(&mut r), false);
-                    let _ = ValidateRect(Some(hwnd), None);
-                    self.compose(r);
+                    self.paint();
                 }
                 WM_PRINTCLIENT => self.picture(HDC(w.0 as *mut _)),
                 WM_TIMER if w.0 == FADE => self.fade(),
                 WM_TIMER if w.0 == CARET => self.blink(),
+                WM_TIMER if w.0 == WATCH => self.watch(),
                 WM_NCMOUSEMOVE => {
                     if w.0 == HTCAPTION as usize {
                         self.reveal();
@@ -1112,14 +1176,13 @@ impl Note {
                 WM_COMMAND if l.0 == self.edit.0 as isize => match (w.0 >> 16) as u32 {
                     EN_CHANGE => {
                         self.take_heading();
+                        self.passing.set(false);
                         let draft = self.draft_saved.get() || self.path.borrow().is_none();
                         if !self.dirty.replace(true) {
                             self.title();
-                            // Continuous typing keeps moving the idle deadline.
-                            // Start a separate timer only on the first edit.
-                            if draft {
-                                SetTimer(Some(hwnd), CHECKPOINT, 3000, None);
-                            }
+                            // Continuous typing keeps moving the idle deadline, in a file as in a
+                            // note. Start a separate timer only on the first edit.
+                            SetTimer(Some(hwnd), CHECKPOINT, 3000, None);
                         }
                         SetTimer(Some(hwnd), AUTOSAVE, if draft { 420 } else { 900 }, None);
                     }

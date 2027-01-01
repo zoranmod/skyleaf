@@ -71,10 +71,14 @@ pub struct Sheet {
 pub fn sheet(hwnd: HWND, kind: Kind, shown: bool) -> Option<Sheet> {
     let take = |(x, y, w, h): (i32, i32, i32, i32)| {
         let mut shot = grab(x, y, w, h)?;
-        // Until the note is really left out, Windows gives a black picture in its place.
-        if shown && shot.bytes()?.as_chunks::<4>().0.iter().step_by(97).all(|p| p[..3] == [0; 3]) {
+        // Until the note is really left out, Windows gives black in its place, all but its corners
+        // and edge. It takes a few frames; a background that is black stays so and costs the wait.
+        for _ in 0..6 {
+            if !shown || !blank(shot.bytes()?) {
+                break;
+            }
             let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(12));
             shot = grab(x, y, w, h)?;
         }
         let src = shot.bytes()?;
@@ -94,6 +98,32 @@ pub fn sheet(hwnd: HWND, kind: Kind, shown: bool) -> Option<Sheet> {
         ClientToScreen(hwnd, &mut origin).as_bool().then_some(())?;
     }
     take((origin.x, origin.y, r.right, r.bottom))
+}
+
+/// Whether a picture (BGRA) is black but for a few pixels.
+fn blank(pixels: &[u8]) -> bool {
+    let all = pixels.as_chunks::<4>().0;
+    let lit = all.iter().step_by(97).filter(|p| p[..3] != [0; 3]).count();
+    lit * 20 <= all.len().div_ceil(97)
+}
+
+/// The mean brightness (0 to 255) of thin lines round a rectangle of the screen.
+pub fn light_around((x, y, w, h): (i32, i32, i32, i32)) -> Option<f32> {
+    const OFF: i32 = 6;
+    let (mut sum, mut count) = (0f32, 0f32);
+    for (x, y, w, h) in [(x, y - OFF - 4, w, 4), (x, y + h + OFF, w, 4), (x - OFF - 4, y, 4, h), (x + w + OFF, y, 4, h)] {
+        // (a line past the edge of the screen shows nothing)
+        let Some(mut shot) = grab(x, y, w, h) else { continue };
+        let pixels = shot.bytes()?.as_chunks::<4>().0;
+        if pixels.iter().all(|p| p[..3] == [0; 3]) {
+            continue;
+        }
+        for p in pixels.iter().step_by(5) {
+            sum += (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
+            count += 1.;
+        }
+    }
+    (count > 0.).then(|| sum / count)
 }
 
 fn without<T>(hwnd: HWND, take: impl FnOnce((i32, i32, i32, i32)) -> Option<T>) -> Option<T> {
@@ -303,6 +333,24 @@ fn tint_alpha(bright: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_not_yet_left_out_is_told_from_a_dark_background() {
+        let mut shot = vec![0u8; 400 * 300 * 4];
+        assert!(blank(&shot));
+        // its edge and corners are already the background
+        for x in 0..400 {
+            shot[x * 4] = 90;
+        }
+        assert!(blank(&shot));
+        // a dark window behind, one step from black
+        shot.fill(1);
+        assert!(!blank(&shot));
+        // black below, a light strip above
+        shot.fill(0);
+        shot[..400 * 30 * 4].fill(200);
+        assert!(!blank(&shot));
+    }
 
     #[test]
     fn grain_has_no_pattern_along_a_row() {

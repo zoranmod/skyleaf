@@ -345,11 +345,11 @@ unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: 
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if hwnd == n.edit => {
             let p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
-            if let Some(ch) = n.over_box(p) {
+            if let Some(mark) = n.box_at(p) {
                 unsafe {
                     let _ = SetFocus(Some(hwnd));
                 }
-                n.click_box(ch);
+                n.click_box(mark);
                 return LRESULT(0);
             }
         }
@@ -358,7 +358,7 @@ unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: 
             unsafe {
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(hwnd, &mut p);
-                if n.over_box(p).is_some() {
+                if n.box_at(p).is_some() {
                     let _ = SetCursor(LoadCursorW(None, IDC_HAND).ok());
                     return LRESULT(1);
                 }

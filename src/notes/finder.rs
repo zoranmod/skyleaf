@@ -1,10 +1,14 @@
-//! Find a note by what it says: one field and the notes below it, newest first. The list is read
-//! when the window opens and forgotten when it closes; nothing is indexed or kept running.
+//! Find a note by what it says: one field and the notes below it, newest first. The names are there
+//! at once; the texts are read and searched on a thread of their own, which ends with the window.
+//! Nothing is indexed or kept afterwards.
 use super::*;
 use crate::dib::Dib;
 use crate::search::fold;
 use chrome::{Font, label, veil};
-use std::time::SystemTime;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute};
 
 const FINDER_CLASS: PCWSTR = w!("SkyleafFinder");
@@ -12,25 +16,56 @@ const WIDTH: i32 = 440;
 const FIELD: i32 = 50;
 const ROW: i32 = 48;
 const ROWS: usize = 7;
-/// Only the beginning of a very long file is searched.
-const READ: u64 = 512 * 1024;
+/// Told by the searching thread: there is something new in `Found`.
+const NEWS: u32 = WM_APP + 9;
+/// A note's name and second line are in its first bytes.
+const HEAD: u64 = 4096;
+/// Texts kept for the next letter of the query. The rest are read again.
+const KEEP: usize = 24 * 1024 * 1024;
 
-struct Entry {
+/// A file to look in, before it is opened.
+#[derive(Clone)]
+struct Source {
     file: PathBuf,
-    name: String,
-    text: String,
-    folded: String,
     changed: SystemTime,
     open: bool,
+    draft: bool,
+}
+
+struct Hit {
+    file: PathBuf,
+    name: String,
+    line: String,
+    changed: SystemTime,
+    open: bool,
+}
+
+/// What the thread has found for the query numbered `query` and the window has not taken yet.
+#[derive(Default)]
+struct Found {
+    query: usize,
+    hits: Vec<Hit>,
+    done: bool,
 }
 
 struct Finder {
     hwnd: HWND,
     from: Rc<Note>,
-    notes: Vec<Entry>,
+    ask: flume::Sender<(usize, Vec<String>)>,
+    found: Arc<Mutex<Found>>,
     query: RefCell<String>,
-    hits: RefCell<Vec<usize>>,
+    /// The number of the query typed last, and of the one whose hits are shown.
+    asked: Cell<usize>,
+    shown: Cell<usize>,
+    done: Cell<bool>,
+    hits: RefCell<Vec<Hit>>,
     chosen: Cell<usize>,
+    first: Cell<usize>,
+    wheel: Cell<i32>,
+    /// Enter was pressed before there was anything to open.
+    waiting: Cell<bool>,
+    /// The first half of a character outside the basic plane.
+    half: Cell<u16>,
     glass: RefCell<Option<Dib>>,
 }
 
@@ -39,7 +74,8 @@ thread_local! {
 }
 
 fn folded(s: &str) -> String {
-    s.chars().map(fold).collect()
+    // (plain English text, most of what there is, needs no look at each character)
+    if s.is_ascii() { s.to_ascii_lowercase() } else { s.chars().map(|c| if c == '\n' { c } else { fold(c) }).collect() }
 }
 
 /// Every word of the query, anywhere in the note.
@@ -70,41 +106,111 @@ fn when(t: SystemTime) -> String {
     }
 }
 
-fn collect() -> Vec<Entry> {
-    use std::io::Read;
-    let mut files = reminders::notebook::files();
+/// Every note there is, newest first, without opening any.
+fn sources() -> Vec<Source> {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let open: HashSet<String> = all().iter().filter_map(|n| n.path.borrow().as_ref().map(|p| key(p))).collect();
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    let mut add = |file: PathBuf, changed: Option<SystemTime>, draft: bool| {
+        let key = key(&file);
+        if let Some(changed) = changed
+            && seen.insert(key.clone())
+        {
+            list.push(Source { open: open.contains(&key), file, changed, draft });
+        }
+    };
     if let Some(dir) = autosave::draft_folder().and_then(|d| std::fs::read_dir(d).ok()) {
-        files.extend(dir.flatten().map(|e| e.path()).filter(|p| is_text(p)));
+        for e in dir.flatten() {
+            let file = e.path();
+            if is_text(&file) {
+                // (Windows gives the time with the name: no file is touched)
+                add(file, e.metadata().ok().and_then(|m| m.modified().ok()), true);
+            }
+        }
     }
-    let open = all();
-    let mut notes: Vec<Entry> = Vec::new();
-    for file in files {
-        if notes.iter().any(|n| crate::forms::same_path(&n.file, &file)) {
-            continue;
-        }
-        let Ok(mut f) = std::fs::File::open(&file) else { continue };
-        let Ok(meta) = f.metadata() else { continue };
-        let mut bytes = Vec::with_capacity(meta.len().min(READ) as usize);
-        if f.by_ref().take(READ).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let text = storage::peek(&bytes);
-        if text.trim().is_empty() {
-            continue;
-        }
-        let shown = open.iter().any(|n| n.path.borrow().as_ref().is_some_and(|p| crate::forms::same_path(p, &file)));
-        let name = if autosave::is_draft(&file) {
-            heading(&text).unwrap_or_else(|| "New note".into())
-        } else {
-            file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        };
-        let whole = format!("{}\n{}", folded(&name), folded(&text));
-        let changed = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        notes.push(Entry { file, name, folded: whole, text, changed, open: shown });
+    for file in reminders::notebook::files() {
+        let changed = std::fs::metadata(&file).ok().and_then(|m| m.modified().ok());
+        add(file, changed, false);
     }
-    notes.sort_by_key(|n| std::cmp::Reverse(n.changed));
-    notes.truncate(1000);
-    notes
+    list.sort_by_key(|s| std::cmp::Reverse(s.changed));
+    list
+}
+
+fn read(file: &Path, most: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(file).ok()?.take(most).read_to_end(&mut bytes).ok()?;
+    Some(storage::peek(&bytes))
+}
+
+/// The thread's work: one query after another, dropping one as soon as the next is typed.
+fn search(list: &[Source], asked: &flume::Receiver<(usize, Vec<String>)>, mut tell: impl FnMut(usize, Vec<Hit>, bool) -> bool) {
+    let mut texts: HashMap<usize, (Arc<str>, Arc<str>)> = HashMap::new();
+    let mut kept = 0;
+    let mut heads: HashMap<usize, Arc<str>> = HashMap::new();
+    while let Ok(mut query) = asked.recv() {
+        while let Ok(newer) = asked.try_recv() {
+            query = newer;
+        }
+        let (number, words) = query;
+        let (mut hits, mut last) = (Vec::new(), Instant::now());
+        // (an answer at once, even "nothing yet", ends what the last query showed)
+        let mut told = false;
+        for (i, s) in list.iter().enumerate() {
+            if !asked.is_empty() || asked.is_disconnected() {
+                break;
+            }
+            let text: Arc<str> = if words.is_empty() {
+                match heads.get(&i) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let Some(t) = read(&s.file, HEAD) else { continue };
+                        heads.entry(i).or_insert(t.into()).clone()
+                    }
+                }
+            } else {
+                let (text, low) = match texts.get(&i) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let Some(t) = read(&s.file, storage::MAX_BYTES as u64) else { continue };
+                        let pair: (Arc<str>, Arc<str>) = (t.as_str().into(), folded(&t).into());
+                        if kept + 2 * t.len() <= KEEP {
+                            kept += 2 * t.len();
+                            texts.insert(i, pair.clone());
+                        }
+                        pair
+                    }
+                };
+                // (a file is also found by its name, a note's name is in its text)
+                let named = || {
+                    let name = s.file.file_name().map(|n| folded(&n.to_string_lossy())).unwrap_or_default();
+                    !s.draft && words.iter().all(|w| low.contains(w.as_str()) || name.contains(w.as_str()))
+                };
+                if !matches(&words, &low) && !named() {
+                    continue;
+                }
+                text
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            let name = if s.draft {
+                heading(&text).unwrap_or_else(|| "New note".into())
+            } else {
+                s.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            hits.push(Hit { file: s.file.clone(), name, line: excerpt(&text, &words), changed: s.changed, open: s.open });
+            if (!told && hits.len() >= ROWS) || last.elapsed() > Duration::from_millis(60) {
+                if !tell(number, std::mem::take(&mut hits), false) {
+                    return;
+                }
+                (told, last) = (true, Instant::now());
+            }
+        }
+        if asked.is_empty() && !tell(number, hits, true) {
+            return;
+        }
+    }
 }
 
 impl Note {
@@ -155,13 +261,35 @@ impl Note {
             let look = self.appearance.get();
             let scale = GetDpiForWindow(hwnd) as f32 / 96.;
             let glass = look.glass.then(|| crate::glass::take_screen((x, y, w, h), scale, look.kind)).flatten();
+            let (ask, asked) = flume::unbounded();
+            let found = Arc::new(Mutex::new(Found::default()));
+            let (list, shared, window) = (sources(), found.clone(), hwnd.0 as isize);
+            std::thread::spawn(move || {
+                search(&list, &asked, |query, hits, done| {
+                    let Ok(mut f) = shared.lock() else { return false };
+                    if f.query != query {
+                        *f = Found { query, ..Default::default() };
+                    }
+                    f.hits.extend(hits);
+                    f.done = done;
+                    PostMessageW(Some(HWND(window as *mut _)), NEWS, WPARAM(0), LPARAM(0)).is_ok()
+                });
+            });
             let finder = Rc::new(Finder {
                 hwnd,
                 from: me,
-                notes: collect(),
+                ask,
+                found,
                 query: RefCell::default(),
+                asked: Cell::new(0),
+                shown: Cell::new(0),
+                done: Cell::new(false),
                 hits: RefCell::default(),
                 chosen: Cell::new(0),
+                first: Cell::new(0),
+                wheel: Cell::new(0),
+                waiting: Cell::new(false),
+                half: Cell::new(0),
                 glass: RefCell::new(glass.and_then(|b| material::materialize(&b, w, h))),
             });
             finder.search();
@@ -179,22 +307,73 @@ impl Finder {
     }
 
     fn search(&self) {
-        let words = self.words();
-        let hits = self.notes.iter().enumerate().filter(|(_, n)| matches(&words, &n.folded)).map(|(i, _)| i);
-        // the last row offers to write what was not found
-        let room = if words.is_empty() { ROWS } else { ROWS - 1 };
-        self.hits.replace(hits.take(room).collect());
-        self.chosen.set(0);
-        // as tall as its list: an empty field promises nothing
-        let (w, h) = (self.from.px(WIDTH), self.from.px(FIELD + ROW * self.rows().max(1) as i32 + 8));
+        self.asked.set(self.asked.get() + 1);
+        self.waiting.set(false);
+        let _ = self.ask.send((self.asked.get(), self.words()));
+        self.redraw();
+    }
+
+    /// Takes what the thread has found since the last time.
+    fn take(&self) {
+        let (hits, done) = {
+            let Ok(mut f) = self.found.lock() else { return };
+            if f.query != self.asked.get() {
+                return; // (the answer to an older query)
+            }
+            (std::mem::take(&mut f.hits), f.done)
+        };
+        if self.shown.replace(self.asked.get()) != self.asked.get() {
+            self.hits.borrow_mut().clear();
+            self.chosen.set(0);
+            self.first.set(0);
+        }
+        self.hits.borrow_mut().extend(hits);
+        self.done.set(done);
+        self.fit();
+        self.name_choice();
+        if self.waiting.get() && self.rows() > 0 {
+            self.choose(0);
+        }
+    }
+
+    /// The query has its full answer and there is none: the one row offers to write it.
+    fn offers_new(&self) -> bool {
+        self.settled() && self.hits.borrow().is_empty() && !self.query.borrow().trim().is_empty()
+    }
+
+    fn settled(&self) -> bool {
+        self.done.get() && self.shown.get() == self.asked.get()
+    }
+
+    fn rows(&self) -> usize {
+        self.hits.borrow().len() + usize::from(self.offers_new())
+    }
+
+    /// As tall as its list: an empty field promises nothing.
+    fn fit(&self) {
+        let rows = self.rows().clamp(1, ROWS) as i32;
+        let (w, h) = (self.from.px(WIDTH), self.from.px(FIELD + ROW * rows + 8));
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
-    fn rows(&self) -> usize {
-        self.hits.borrow().len() + usize::from(!self.query.borrow().trim().is_empty())
+    /// The window is called by what is chosen in it, which is what a screen reader says.
+    fn name_choice(&self) {
+        let hits = self.hits.borrow();
+        let name = hits.get(self.chosen.get()).map_or("Find a note".to_owned(), |h| {
+            format!("{}, {} of {}. Find a note", h.name, self.chosen.get() + 1, hits.len())
+        });
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(name));
+        }
     }
 
     fn close(&self) {
@@ -205,16 +384,19 @@ impl Finder {
     }
 
     fn choose(&self, row: usize) {
+        if self.rows() == 0 || self.shown.get() != self.asked.get() {
+            // (a note is never made because the answer is still on its way)
+            self.waiting.set(!self.settled());
+            return;
+        }
         if row >= self.rows() {
             return;
         }
-        let hit = self.hits.borrow().get(row).copied();
+        let file = self.hits.borrow().get(row).map(|h| h.file.clone());
         let from = self.from.clone();
         let query = self.query.borrow().trim().to_owned();
-        let file = hit.map(|i| self.notes[i].file.clone());
         self.close();
-        let result = create(file.clone(), Some(&from), false);
-        match result {
+        match create(file.clone(), Some(&from), false) {
             Ok(note) if file.is_none() => note.insert(&query),
             Ok(_) => {}
             Err(e) => error(Some(from.hwnd), &e),
@@ -260,17 +442,16 @@ impl Finder {
         let x = (words_at.left + size.cx + 1).min(words_at.right);
         veil(dc, RECT { left: x, right: x + px(2).max(2), top: px(15), bottom: px(FIELD - 15) }, 1, p.accent, 1.);
         chrome::fill(dc, RECT { left: px(12), right: r.right - px(12), top: px(FIELD) - 1, bottom: px(FIELD) }, p.border);
-        let words = self.words();
         let hits = self.hits.borrow();
-        for row in 0..self.rows() {
-            let top = px(FIELD + 4 + ROW * row as i32);
+        for (place, row) in (self.first.get()..self.rows()).take(ROWS).enumerate() {
+            let top = px(FIELD + 4 + ROW * place as i32);
             let area = RECT { left: px(6), right: r.right - px(6), top, bottom: top + px(ROW) };
             if row == self.chosen.get() {
                 veil(dc, area, px(6), p.text, 0.1);
             }
             let sign = RECT { left: px(12), right: px(36), ..area };
             let upper = RECT { left: px(44), right: r.right - px(76), top: top + px(5), bottom: top + px(25) };
-            let Some(n) = hits.get(row).map(|&i| &self.notes[i]) else {
+            let Some(n) = hits.get(row) else {
                 glyph::plain(dc, sign, "plus", p.accent_fg, px(17));
                 let middle = RECT { right: r.right - px(16), ..RECT { left: px(44), ..area } };
                 label(dc, middle, &format!("New note “{}”", query.trim()), bold.0, p.text, DT_LEFT);
@@ -279,13 +460,21 @@ impl Finder {
             glyph::plain(dc, sign, "document", if n.open { p.accent_fg } else { p.muted }, px(17));
             label(dc, upper, &n.name, bold.0, p.text, DT_LEFT);
             let lower = RECT { top: top + px(24), bottom: top + px(43), right: r.right - px(16), ..upper };
-            label(dc, lower, &excerpt(&n.text, &words), small.0, p.muted, DT_LEFT);
+            label(dc, lower, &n.line, small.0, p.muted, DT_LEFT);
             let side = RECT { left: r.right - px(74), right: r.right - px(16), ..upper };
             label(dc, side, &if n.open { "open".into() } else { when(n.changed) }, small.0, p.muted, DT_RIGHT);
         }
         if self.rows() == 0 {
             let empty = RECT { top: px(FIELD + 8), bottom: px(FIELD + 40), left: px(44), right: r.right - px(16) };
-            label(dc, empty, "Your notes will be listed here.", small.0, p.muted, DT_LEFT);
+            let words = if self.settled() { "Your notes will be listed here." } else { "Searching…" };
+            label(dc, empty, words, small.0, p.muted, DT_LEFT);
+        } else if self.rows() > ROWS {
+            // where in the list this is
+            let all = px(ROW * ROWS as i32);
+            let (rows, first) = (self.rows() as i32, self.first.get() as i32);
+            let length = (all * ROWS as i32 / rows).max(px(24));
+            let top = px(FIELD + 4) + (all - length) * first / (rows - ROWS as i32);
+            veil(dc, RECT { left: r.right - px(5), right: r.right - px(2), top, bottom: top + length }, px(1), p.muted, 0.7);
         }
         unsafe {
             let _ = BitBlt(screen, 0, 0, r.right, r.bottom, Some(dc), 0, 0, SRCCOPY);
@@ -294,15 +483,28 @@ impl Finder {
 
     fn row_at(&self, l: LPARAM) -> Option<usize> {
         let y = (l.0 >> 16) as i16 as i32 - self.from.px(FIELD + 4);
-        let row = y.div_euclid(self.from.px(ROW).max(1));
-        (row >= 0 && (row as usize) < self.rows()).then_some(row as usize)
+        let place = y.div_euclid(self.from.px(ROW).max(1));
+        let row = self.first.get() + usize::try_from(place).ok().filter(|&p| p < ROWS)?;
+        (row < self.rows()).then_some(row)
     }
 
     fn select(&self, row: usize) {
         if self.chosen.replace(row) != row {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            // (the chosen row is always one that can be seen)
+            self.first.set(self.first.get().clamp((row + 1).saturating_sub(ROWS), row));
+            self.name_choice();
+            self.redraw();
+        }
+    }
+
+    fn scroll(&self, delta: i32) {
+        let sum = self.wheel.get() - delta;
+        self.wheel.set(sum % 40);
+        let last = self.rows().saturating_sub(ROWS) as i32;
+        let first = (self.first.get() as i32 + sum / 40).clamp(0, last) as usize;
+        if self.first.replace(first) != first {
+            self.chosen.set(self.chosen.get().clamp(first, first + ROWS - 1));
+            self.redraw();
         }
     }
 
@@ -310,7 +512,16 @@ impl Finder {
         match msg {
             WM_CHAR => {
                 let mut q = self.query.borrow().clone();
-                match char::from_u32(w.0 as u32) {
+                let unit = w.0 as u16;
+                let typed = match unit {
+                    0xd800..=0xdbff => {
+                        self.half.set(unit);
+                        return true;
+                    }
+                    0xdc00..=0xdfff => char::decode_utf16([self.half.take(), unit]).next().and_then(Result::ok),
+                    _ => char::from_u32(w.0 as u32),
+                };
+                match typed {
                     Some('\u{8}') => drop(q.pop()),
                     // Ctrl+Backspace
                     Some('\u{7f}') => q.truncate(q.trim_end().rfind(' ').map_or(0, |i| i + 1)),
@@ -327,6 +538,8 @@ impl Finder {
                     0x0d => self.choose(self.chosen.get()),
                     0x28 => self.select((self.chosen.get() + 1) % n),
                     0x26 => self.select((self.chosen.get() + n - 1) % n),
+                    0x22 => self.select((self.chosen.get() + ROWS).min(n - 1)),
+                    0x21 => self.select(self.chosen.get().saturating_sub(ROWS)),
                     _ => return false,
                 }
             }
@@ -340,6 +553,8 @@ impl Finder {
                     self.choose(row);
                 }
             }
+            WM_MOUSEWHEEL => self.scroll((w.0 >> 16) as i16 as i32),
+            NEWS => self.take(),
             WM_ACTIVATE if w.0 & 0xffff == 0 => self.close(),
             WM_ERASEBKGND => {}
             WM_PAINT => unsafe {
@@ -375,6 +590,39 @@ mod tests {
         assert!(matches(&words("LUK subotu"), &text));
         assert!(!matches(&words("luk nedjelja"), &text));
         assert!(matches(&words(""), &text));
+    }
+
+    #[test]
+    fn every_note_is_searched_to_its_end_and_an_older_query_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("skyleaf-finder-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let list: Vec<Source> = (0..30)
+            .map(|i| {
+                let file = dir.join(format!("n{i}.txt"));
+                let far = if i == 20 { format!("{}žuta kuća", "x\n".repeat(400_000)) } else { String::new() };
+                std::fs::write(&file, format!("Note {i}\nshared line\n{far}")).unwrap();
+                Source { file, changed: SystemTime::UNIX_EPOCH, open: false, draft: true }
+            })
+            .collect();
+        let run = |queries: &[(usize, &str)]| {
+            let (ask, asked) = flume::unbounded();
+            for (n, q) in queries {
+                ask.send((*n, folded(q).split_whitespace().map(str::to_owned).collect())).unwrap();
+            }
+            let mut found: Vec<(usize, Vec<String>)> = Vec::new();
+            search(&list, &asked, |n, hits, done| {
+                found.push((n, hits.into_iter().map(|h| h.name).collect()));
+                !done
+            });
+            drop(ask);
+            (found.last().unwrap().0, found.into_iter().flat_map(|f| f.1).collect::<Vec<_>>())
+        };
+        assert_eq!(run(&[(1, "")]).1.len(), 30);
+        assert_eq!(run(&[(1, "shared")]).1.len(), 30);
+        assert_eq!(run(&[(1, "zuta kuca")]).1, ["Note 20"]);
+        assert_eq!(run(&[(1, "shared"), (2, "s"), (3, "note 7")]), (3, ["Note 7", "Note 17", "Note 27"].map(str::to_owned).to_vec()));
+        assert!(run(&[(1, "nowhere")]).1.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

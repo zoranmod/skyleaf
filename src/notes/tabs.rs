@@ -453,6 +453,13 @@ impl Note {
                 if let Some(closed) = closed {
                     next.say(chrome::Said::Closed(closed));
                 }
+            } else if let Some(closed) = closed
+                // The last one leaves an empty note behind, as long as Undo can be pressed.
+                && let Ok(empty) = build_note(None, 0)
+            {
+                empty.passing.set(true);
+                empty.take_frame(self, true);
+                empty.say(chrome::Said::Closed(closed));
             }
             unsafe {
                 let _ = DestroyWindow(self.hwnd);

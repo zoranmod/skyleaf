@@ -16,9 +16,9 @@ Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Sky
 ### The glass
 
 - The text is always solid. The slider at the foot of a note changes only the glass under it, from 100% down to 10%, so you can read a note and see what is behind it at the same time. What shows through is live.
-- Over a bright or busy background Skyleaf keeps enough glass for the text to stay readable, whatever the slider says. The letters also get a soft ground of their own as the glass thins out.
-- The blurred part is a picture taken when you move or resize the note or bring another window to the front. Nothing is followed while you read, so a resting note takes no processor time.
-- If **Transparency effects** are off in Windows, notes have a solid background. In the OLED theme the glass is black.
+- Over a bright or busy background Skyleaf keeps enough glass for the text to stay readable, whatever the slider says. A small mark on the slider shows where that begins. The letters also get a soft ground of their own as the glass thins out.
+- The blurred part is a picture taken when you move or resize the note, bring another window to the front, or the light round the note changes. A resting note takes next to no processor time.
+- If **Transparency effects** are off or a contrast theme is on in Windows, notes have a solid background. In the OLED theme the glass is black.
 
 ### Windows and tabs
 
@@ -31,18 +31,19 @@ Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Sky
 
 - **Ctrl+Enter** turns a line into a task. Click its box, or press Ctrl+Enter again, to check it. **Enter** goes on with the list, and on an empty task ends it. Markdown files use `- [ ]` and `- [x]`. **Ctrl+Z** undoes each of these.
 - **Ctrl+F** finds text in this note. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** back.
-- **Ctrl+P** finds a note by any words in it, without regard to case or accents. It lists the open notes, those you closed and the files you kept with them, newest first. If nothing fits, the last row starts a note with what you typed.
+- **Ctrl+P** finds a note by any words in it, without regard to case or accents. It lists the open notes, those you closed and the files you kept with them, newest first. Use the arrow keys, **Page Down** or the wheel to go through them. If nothing fits, **Enter** starts a note with what you typed.
 - **Ctrl++**, **Ctrl+−** and **Ctrl+0** change the text size, as does **Text size** in the menu.
 
 ![The Find a note window with two notes](images/notes-find.png)
 
 ### Saving
 
-- Notes save by themselves, about 0.4 seconds after you stop typing and every 3 seconds while you go on. No file name is needed. **Ctrl+S** says that the note is saved, **F12** or **⋯ → Save a copy…** puts a copy in a file of your choice.
-- **Editing a text file you opened updates that file automatically**, usually after 0.9 seconds. Use **F12** first if you want to keep the original as it is.
-- **Ctrl+W**, a middle click or the **×** on a tab closes a note at once. **Undo** stands at the foot of the window for five seconds. The text stays on disk either way: find it again with Ctrl+P.
+- Notes save by themselves, about 0.4 seconds after you stop typing and every 3 seconds while you go on. No file name is needed. **Ctrl+S** saves at once and says so, **F12** or **⋯ → Save a copy…** puts a copy in a file of your choice.
+- **Editing a text file you opened updates that file automatically**, usually after 0.9 seconds and at least every 3 seconds while you go on. Use **F12** first if you want to keep the original as it is.
+- **Ctrl+W**, a middle click or the **×** on a tab closes a note at once. **Undo** stands at the foot of the window for five seconds. After the last note an empty one stays just as long, and then closes by itself. The text stays on disk either way: find it again with Ctrl+P.
 - Closing a window with the upper-right **×** keeps its tabs for next time. Minimize hides the note beside the Windows clock: click the leaf to bring the notes back, or right-click it for the list.
 - Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Skyleaf reads UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file, and keeps a file's encoding and line endings. If the original changed elsewhere, your edits go to a separate note.
+- If a note can't be saved, **Not saved yet** stays at its foot while Skyleaf keeps trying.
 - Everything is in `%APPDATA%\Skyleaf`: the text in `Drafts`, the windows and tabs in `notebook.txt`. Keep a backup of that folder.
 
 ### At sign-in

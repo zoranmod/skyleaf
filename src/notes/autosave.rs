@@ -69,7 +69,31 @@ impl Note {
         }
     }
 
-    pub(super) fn flush_note(&self, interactive: bool) {
+    /// Writes what has changed. An error means the text is not where it belongs: it may still be
+    /// safe in a separate note (`recovery`).
+    fn keep(&self) -> Result<(), String> {
+        let text = self.text()?;
+        if self.recovery.borrow().is_some() {
+            return self.recover(&text);
+        }
+        let Err(reason) = self.write_note(&text) else {
+            self.dirty.set(false);
+            self.send(EM_SETMODIFY, 0, 0);
+            self.title();
+            if !self.kept.get() && (self.draft_saved.get() || self.pinned.get()) {
+                self.remember_tabs();
+            }
+            return Ok(());
+        };
+        self.recover(&text).map_err(|e| format!("{reason}\n\n{e}"))?;
+        Err(format!(
+            "{reason}\n\nYour edits are safe: choose Find a note to see them, or Save a copy to put them in another file."
+        ))
+    }
+
+    /// Saves now if there is anything to save. Failures stay visible at the foot of the note and
+    /// are tried again; `aloud` also explains the first one in a message.
+    pub(super) fn flush_note(&self, aloud: bool) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), AUTOSAVE);
             let _ = KillTimer(Some(self.hwnd), CHECKPOINT);
@@ -77,48 +101,48 @@ impl Note {
         if !self.dirty.get() || self.auto_blocked.get() {
             return;
         }
-        let first = self.recovery.borrow().is_none();
-        let result = self.text().and_then(|text| {
-            if first {
-                match self.write_note(&text) {
-                    Ok(()) => {
-                        self.dirty.set(false);
-                        self.send(EM_SETMODIFY, 0, 0);
-                        self.title();
-                        // Seldom, and only once the writing pauses: a word that it is kept.
-                        if interactive && self.said_saved.get().is_none_or(|t| t.elapsed().as_secs() > 60) {
-                            self.said_saved.set(Some(std::time::Instant::now()));
-                            self.say(chrome::Said::Saved);
-                        }
-                        if !self.kept.get() && (self.draft_saved.get() || self.pinned.get()) {
-                            self.remember_tabs();
-                        }
-                        return Ok(());
-                    }
-                    Err(reason) => {
-                        self.recover(&text)?;
-                        return Err(format!(
-                            "{reason}\n\nYour edits are safe: choose Find a note to see them, or Save a copy to put them in another file."
-                        ));
-                    }
+        let result = self.keep();
+        let first = self.settle(&result);
+        match result {
+            // Seldom, and only once the writing pauses: a word that it is kept.
+            Ok(()) if aloud && !self.dirty.get() => {
+                if self.said_saved.get().is_none_or(|t| t.elapsed().as_secs() > 60) {
+                    self.said_saved.set(Some(std::time::Instant::now()));
+                    self.say(chrome::Said::Saved);
                 }
             }
-            self.recover(&text)
-        });
-        if interactive
-            && let Err(reason) = result
-            && !self.modal.replace(true)
-        {
-            if self.recovery.borrow().is_none() {
-                self.auto_blocked.set(true);
-                error(
-                    Some(self.hwnd),
-                    &format!("{reason}\n\nAutosave paused. Review your changes and press Ctrl+S to resume."),
-                );
-            } else {
-                error(Some(self.hwnd), &reason);
+            Err(reason) if aloud && first && !self.modal.replace(true) => {
+                error(Some(self.hwnd), &format!("{reason}\n\nSkyleaf will keep trying. Ctrl+S tries at once."));
+                self.modal.set(false);
             }
-            self.modal.set(false);
+            _ => {}
         }
+    }
+
+    /// Ctrl+S on a note of the notebook: tries whatever stopped the automatic saves, and says
+    /// plainly when it did not work. (`command` holds the modal flag, so it asks for no message.)
+    pub(super) fn save_now(&self) -> Result<(), String> {
+        self.auto_blocked.set(false);
+        if !self.dirty.get() {
+            return Ok(());
+        }
+        let result = self.keep();
+        self.settle(&result);
+        result
+    }
+
+    /// Shows or clears "Not saved" and plans the next try. True for the first failure in a row.
+    fn settle(&self, result: &Result<(), String>) -> bool {
+        let failing = result.is_err() || self.dirty.get();
+        let first = !self.failed.replace(failing) && failing;
+        if failing && self.recovery.borrow().is_none() {
+            unsafe {
+                SetTimer(Some(self.hwnd), AUTOSAVE, 5000, None);
+            }
+        }
+        if first || !failing {
+            self.repaint();
+        }
+        first
     }
 }

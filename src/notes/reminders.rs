@@ -5,6 +5,7 @@ pub(super) mod notebook;
 use super::*;
 use crate::profile;
 use std::path::{Component, Prefix};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 const LIMIT: usize = 24;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,7 +98,7 @@ pub(super) fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result
     if !explicit && !file.is_file() {
         return Ok(());
     }
-    let mut undo = None;
+    let mut changed = false;
     let r = profile::update(&file, |old| {
         let mut items = parse(old);
         let before = !items.is_empty();
@@ -120,7 +121,7 @@ pub(super) fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result
                 return (old.to_owned(), Err(e));
             }
             if before != after {
-                undo = Some(before);
+                changed = true;
             }
         }
         (encode(&items), Ok(()))
@@ -128,8 +129,8 @@ pub(super) fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result
     match r {
         Ok(r) => r,
         Err(_) => {
-            if let Some(previous) = undo {
-                let _ = at_login(previous);
+            if changed {
+                let _ = at_login(crate::settings::Settings::load().notes_login);
             }
             Err("Couldn’t update the reminder list.".into())
         }
@@ -160,6 +161,10 @@ pub fn restore() {
     if !files.is_empty() {
         run_files(files, true);
     }
+}
+
+fn rescaled(size: i32, from: u32, to: u32) -> i32 {
+    (i64::from(size) * i64::from(to) / i64::from(from.max(1))) as i32
 }
 
 impl Note {
@@ -275,11 +280,18 @@ impl Note {
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(m, &mut info).as_bool() {
                 let area = info.rcWork;
-                let width = i.w.min(area.right - area.left);
-                let height = i.h.min(area.bottom - area.top);
+                // (the same size to the eye, if the screen's scale has changed)
+                let (mut dpi, mut same) = (i.dpi, i.dpi);
+                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+                let (w, h) = (rescaled(i.w, i.dpi, dpi), rescaled(i.h, i.dpi, dpi));
+                let width = w.min(area.right - area.left);
+                let height = h.min(area.bottom - area.top);
                 let x = i.x.clamp(area.left, area.right - width);
                 let y = i.y.clamp(area.top, area.bottom - height);
-                let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+                // Coming from a screen of another scale Windows resizes it once more on the way.
+                for _ in 0..2 {
+                    let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+                }
             }
         }
         self.layout();
@@ -289,6 +301,14 @@ impl Note {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_keeps_its_size_to_the_eye_on_another_scale() {
+        assert_eq!(rescaled(660, 96, 144), 990);
+        assert_eq!(rescaled(660, 192, 144), 495);
+        assert_eq!(rescaled(660, 144, 144), 660);
+    }
+
     #[test]
     fn restore_checked_local_text_only() {
         let line = "23 -42 840 634 75 130 1 144\tC:\\Notes\\Čaj 1.txt\n";

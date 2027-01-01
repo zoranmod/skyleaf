@@ -13,16 +13,29 @@ const SHARE: usize = 300_000;
 const WHITE: u32 = 0x00ff_ffff;
 
 pub(super) struct Canvas {
-    /// The ink on black, then the finished picture (premultiplied).
+    /// The finished window (premultiplied).
     picture: Dib,
+    /// The ink on black, then the ink itself, and the ink on white.
+    black: Dib,
     white: Dib,
     /// How solid the ink is, for the whole window: the soft ground reaches past what is redrawn.
     ink: Vec<u8>,
+    /// What the ink of each row was when it was last put in the picture, over the columns `span`.
+    /// The editor asks for its whole area at every letter; only rows that differ are finished.
+    rows: Vec<u64>,
+    span: (usize, usize),
 }
 
 impl Canvas {
     fn new(w: i32, h: i32) -> Option<Self> {
-        Some(Self { picture: Dib::new(w, h)?, white: Dib::new(w, h)?, ink: vec![0; (w * h) as usize] })
+        Some(Self {
+            picture: Dib::new(w, h)?,
+            black: Dib::new(w, h)?,
+            white: Dib::new(w, h)?,
+            ink: vec![0; (w * h) as usize],
+            rows: vec![0; h as usize],
+            span: (0, 0),
+        })
     }
 }
 
@@ -56,8 +69,8 @@ pub(super) fn grow(r: RECT, by: i32) -> RECT {
 
 /// The ink of one pixel, premultiplied with its solidity on top, from its two drawings. Windows
 /// smooths letters per colour channel; on glass that shows as coloured edges, so ink of the
-/// text's own colour is made even again.
-fn ink(on_black: u32, on_white: u32, text: u32) -> u32 {
+/// text's own colour is made even again, in the colour `shown`.
+fn ink(on_black: u32, on_white: u32, text: u32, shown: u32) -> u32 {
     let (a, b) = (on_black & WHITE, on_white & WHITE);
     if a == 0 && b == WHITE {
         return 0;
@@ -72,7 +85,7 @@ fn ink(on_black: u32, on_white: u32, text: u32) -> u32 {
     }
     let all = (cover[0] + cover[1] + cover[2]) / 3;
     if plain {
-        return all << 24 | scale(text, all);
+        return all << 24 | scale(shown, all);
     }
     all << 24 | (0..3).fold(0, |v, i| v | (a >> (i * 8) & 255).min(all) << (i * 8))
 }
@@ -168,6 +181,9 @@ impl Note {
             area = bounds;
         }
         let Some(mut c) = canvas else { return };
+        if self.ground_changed.replace(false) {
+            c.span = (0, 0);
+        }
         let radius = self.px(3).max(1);
         let area = clip(grow(area, 4 * radius), bounds);
         if area.left >= area.right || area.top >= area.bottom {
@@ -175,12 +191,14 @@ impl Note {
             return;
         }
         let marks = self.marks(area);
-        for (dc, ground) in [(c.picture.dc, 0), (c.white.dc, WHITE)] {
+        for (dc, ground) in [(c.black.dc, 0), (c.white.dc, WHITE)] {
             unsafe {
                 let saved = SaveDC(dc);
                 IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
                 chrome::fill(dc, area, ground << 8);
-                self.print(self.edit, dc);
+                if area.bottom > self.top() && area.top < h - self.foot() {
+                    self.print(self.edit, dc);
+                }
                 if self.finding.get() {
                     self.print(self.find, dc);
                 }
@@ -194,11 +212,13 @@ impl Note {
         unsafe {
             let _ = GdiFlush();
         }
-        self.merge(&mut c, area, radius as usize, &marks);
+        let done = self.merge(&mut c, area, radius as usize, &marks);
         unsafe {
             let dc = GetDC(Some(self.hwnd));
-            let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-            let _ = BitBlt(dc, area.left, area.top, aw, ah, Some(c.picture.dc), area.left, area.top, SRCCOPY);
+            let (aw, ah) = (done.right - done.left, done.bottom - done.top);
+            if ah > 0 {
+                let _ = BitBlt(dc, done.left, done.top, aw, ah, Some(c.picture.dc), done.left, done.top, SRCCOPY);
+            }
             self.canvas.replace(Some(c));
             self.draw_caret(dc);
             ReleaseDC(Some(self.hwnd), dc);
@@ -221,19 +241,20 @@ impl Note {
         }
     }
 
-    fn merge(&self, c: &mut Canvas, area: RECT, radius: usize, marks: &[tasks::Mark]) {
+    /// Finishes the rows of `area` whose ink has changed. Returns what was finished.
+    fn merge(&self, c: &mut Canvas, area: RECT, radius: usize, marks: &[tasks::Mark]) -> RECT {
         let (w, h) = (c.picture.size.0 as usize, c.picture.size.1 as usize);
-        let text = self.palette().text >> 8;
+        let (text, quieter) = (self.palette().text >> 8, self.palette().muted >> 8);
         let glass = self.glass();
         // the controls fade as a whole; the editor between them never does
         let (head, foot) = (self.top() as usize, h.saturating_sub(self.foot() as usize));
         let tools = (self.tools.get() * 255.) as u32;
-        let low = if self.finding.get() {
+        let low = if self.finding.get() || self.says_failed() {
             255
-        } else if tools > 0 {
-            tools
-        } else {
+        } else if self.notice.borrow().is_some() {
             (self.notice_strength() * 255.) as u32
+        } else {
+            tools
         };
         let row = |y: usize| if y < head { tools } else if y >= foot { low } else { 255 };
         let (x0, x1) = (area.left as usize, area.right as usize);
@@ -245,36 +266,64 @@ impl Note {
             1
         };
         let step = (y1 - y0).div_ceil(workers);
-        // (an edit that hides its done tasks' weight: a finished line is quieter)
+        // (a finished task is quieter, in a colour that can still be read)
         let quiet: Vec<RECT> = marks.iter().filter(|m| m.done).map(|m| m.line).collect();
         let white = &c.white.pixels()[y0 * w..y1 * w];
-        let picture = &mut c.picture.pixels()[y0 * w..y1 * w];
+        let black = &mut c.black.pixels()[y0 * w..y1 * w];
+        // (a narrow strip, as the scroll thumb, says nothing of the rest of its rows)
+        let known = c.span == (x0, x1);
+        if wide * 2 > w && !known {
+            c.span = (x0, x1);
+            c.rows.fill(0);
+        }
+        let whole = c.span == (x0, x1);
+        let mut differs = vec![true; y1 - y0];
         std::thread::scope(|s| {
-            let parts = picture.chunks_mut(step * w).zip(white.chunks(step * w)).zip(c.ink[y0 * w..y1 * w].chunks_mut(step * w));
-            for (i, ((black, white), ink_of)) in parts.enumerate() {
+            let parts = black
+                .chunks_mut(step * w)
+                .zip(white.chunks(step * w))
+                .zip(c.ink[y0 * w..y1 * w].chunks_mut(step * w))
+                .zip(c.rows[y0..y1].chunks_mut(step))
+                .zip(differs.chunks_mut(step));
+            for (i, ((((black, white), ink_of), rows), differs)) in parts.enumerate() {
                 let quiet = &quiet;
                 let mut work = move || {
                     for (j, line) in black.chunks_exact_mut(w).enumerate() {
                         let y = y0 + i * step + j;
                         let k = row(y);
+                        let from = quiet
+                            .iter()
+                            .filter(|r| (r.top..r.bottom).contains(&(y as i32)))
+                            .map(|r| r.left.max(0) as usize)
+                            .min()
+                            .unwrap_or(usize::MAX);
+                        // (never 0, which stands for a row that is not known)
+                        let mut mark = 0xcbf2_9ce4_8422_2325u64;
                         for x in x0..x1 {
-                            let mut v = ink(line[x], white[j * w + x], text);
+                            let shown = if x >= from { quieter } else { text };
+                            let mut v = ink(line[x], white[j * w + x], text, shown);
                             if v != 0 {
                                 v = scale(v, k);
-                                if quiet.iter().any(|r| {
-                                    (r.top..r.bottom).contains(&(y as i32)) && (r.left..r.right).contains(&(x as i32))
-                                }) {
-                                    v = scale(v, 140);
-                                }
+                                mark = (mark ^ (u64::from(v) << 24 ^ x as u64)).wrapping_mul(0x0100_0000_01b3);
                             }
                             line[x] = v;
                             ink_of[j * w + x] = (v >> 24) as u8;
                         }
+                        let mark = if whole { mark | 1 } else { 0 };
+                        differs[j] = !whole || rows[j] != mark;
+                        rows[j] = mark;
                     }
                 };
                 if workers > 1 { drop(s.spawn(work)) } else { work() }
             }
         });
+        let Some(first) = differs.iter().position(|&d| d) else { return RECT::default() };
+        let last = differs.iter().rposition(|&d| d).unwrap_or(first);
+        // (the soft ground of a changed row reaches a little above and below it)
+        let reach = if glass < 255 { 2 * radius } else { 0 };
+        let (y1, y0) = ((y0 + last + 1 + reach).min(y1), (y0 + first).saturating_sub(reach).max(y0));
+        let step = (y1 - y0).div_ceil(if wide * (y1 - y0) > SHARE { workers } else { 1 });
+        let workers = (y1 - y0).div_ceil(step);
         // As the glass thins out, the text keeps a soft ground of its own.
         let hold = (255 - glass) * 215 / 255;
         let paper = self.paper.borrow();
@@ -283,9 +332,10 @@ impl Note {
         let columns: Option<Vec<usize>> =
             sheet.filter(|s| (s.1, s.2) != (w, h)).map(|(_, pw, _)| (x0..x1).map(|x| x * pw / w).collect());
         let picture = &mut c.picture.pixels()[y0 * w..y1 * w];
+        let black = &c.black.view()[y0 * w..y1 * w];
         let (columns, solid_ink) = (&columns, &c.ink);
         std::thread::scope(|s| {
-            for (i, part) in picture.chunks_mut(step * w).enumerate() {
+            for (i, (part, inks)) in picture.chunks_mut(step * w).zip(black.chunks(step * w)).enumerate() {
                 let mut work = move || {
                     let first = y0 + i * step;
                     let band = RECT { top: first as i32, bottom: (first + part.len() / w) as i32, ..area };
@@ -312,13 +362,50 @@ impl Note {
                                     g = g.max(150);
                                 }
                             }
-                            line[x] = blend(under, g, line[x]);
+                            line[x] = blend(under, g, inks[j * w + x]);
                         }
                     }
                 };
                 if workers > 1 { drop(s.spawn(work)) } else { work() }
             }
         });
+        RECT { top: y0 as i32, bottom: y1 as i32, ..area }
+    }
+
+    /// The parts of the window that have to be drawn again, as Windows knows them: the title row
+    /// and the foot are two thin strips, not all that lies between them.
+    pub(super) fn paint(&self) {
+        let mut parts = Vec::new();
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            if GetUpdateRgn(self.hwnd, region, false) != RGN_ERROR {
+                let size = GetRegionData(region, 0, None) as usize;
+                let mut data = vec![0u32; size.div_ceil(4)];
+                if size > size_of::<RGNDATAHEADER>()
+                    && GetRegionData(region, size as u32, Some(data.as_mut_ptr().cast())) as usize == size
+                {
+                    let (count, at) = (data[2] as usize, size_of::<RGNDATAHEADER>() / 4);
+                    parts.extend(data[at..].as_chunks::<4>().0.iter().take(count).map(|r| {
+                        let [left, top, right, bottom] = r.map(|v| v as i32);
+                        RECT { left, top, right, bottom }
+                    }));
+                }
+            }
+            let _ = DeleteObject(region.into());
+            let _ = ValidateRect(Some(self.hwnd), None);
+        }
+        if parts.len() > 4 {
+            let all = parts.iter().copied().reduce(|a, b| RECT {
+                left: a.left.min(b.left),
+                top: a.top.min(b.top),
+                right: a.right.max(b.right),
+                bottom: a.bottom.max(b.bottom),
+            });
+            parts = all.into_iter().collect();
+        }
+        for r in parts {
+            self.compose(r);
+        }
     }
 
     /// Where the editor's own caret is, in this window. Windows inverts the pixels under a caret,
@@ -423,8 +510,10 @@ mod tests {
 
     #[test]
     fn ink_is_found_from_two_drawings_and_loses_its_coloured_edges() {
-        assert_eq!(ink(0, WHITE, 0xf3f5f8), 0);
-        assert_eq!(ink(0xf3f5f8, 0xf3f5f8, 0xf3f5f8), 0xfff3_f5f8);
+        assert_eq!(ink(0, WHITE, 0xf3f5f8, 0xf3f5f8), 0);
+        assert_eq!(ink(0xf3f5f8, 0xf3f5f8, 0xf3f5f8, 0xf3f5f8), 0xfff3_f5f8);
+        // a finished task: the same letters in the quieter colour, just as solid
+        assert_eq!(ink(0xf3f5f8, 0xf3f5f8, 0xf3f5f8, 0xb3bbc6), 0xffb3_bbc6);
         // a letter's edge, smoothed per channel: 40, 50 and 60 % of ink
         let text = 0x00f3_f5f8u32;
         let part = |ground: u32| {
@@ -434,11 +523,11 @@ mod tests {
                 v | (t * k / 255 + g * (255 - k) / 255) << (i * 8)
             })
         };
-        let even = ink(part(0), part(WHITE), text);
+        let even = ink(part(0), part(WHITE), text, text);
         assert!((even >> 24).abs_diff(127) < 3);
         assert!((even & 255).abs_diff(even >> 16 & 255) < 5);
         // another colour (an emoji, a button) stays what it is
-        assert_eq!(ink(0x2466c9, 0x2466c9, text), 0xff24_66c9);
+        assert_eq!(ink(0x2466c9, 0x2466c9, text, 0xb3bbc6), 0xff24_66c9);
     }
 
     #[test]

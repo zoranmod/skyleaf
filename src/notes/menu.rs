@@ -391,6 +391,15 @@ impl Note {
         r.right -= px(4);
         if selected {
             veil(dc, r, px(5), p.text, 0.1);
+            let mut point = POINT::default();
+            let mut row = RECT::default();
+            let pointed = unsafe {
+                GetCursorPos(&mut point).is_ok() && GetMenuItemRect(None, m.handle, i as u32, &mut row).is_ok()
+            } && inside(row, point);
+            if !pointed {
+                // chosen by the keyboard: easier to follow with an outline
+                ring(dc, r, px(5), px(2), p.focus_ring);
+            }
         }
         let ink = if row.enabled { p.text } else { p.muted2 };
         let hint = if selected { p.text } else { p.muted };

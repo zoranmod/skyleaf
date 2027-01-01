@@ -463,7 +463,13 @@ impl Reader {
             _ => return true,
         }
         cx.notify();
-        self.save_settings(cx)
+        let saved = self.save_settings(cx);
+        if !saved && item == Item::Switch(Key::NotesLogin) {
+            // (Windows must not start what the settings on disk know nothing of)
+            self.settings.notes_login = !self.settings.notes_login;
+            let _ = crate::notes::at_login(self.settings.notes_login);
+        }
+        saved
     }
 
     fn settings_snap(&self) -> Snap {

@@ -508,10 +508,10 @@ pub fn restart(paths: &[PathBuf]) -> bool {
 }
 
 /// Starts the new version's notes with these files, once this process is gone.
-pub fn start_notes(files: &[PathBuf]) -> bool {
+pub fn start_notes(shown: &[PathBuf], hidden: &[PathBuf]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--notes-again").arg(std::process::id().to_string()).args(files);
+    cmd.arg("--notes-again").arg(std::process::id().to_string()).args(shown).arg("--hidden").args(hidden);
     cmd.spawn().is_ok()
 }
 

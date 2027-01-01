@@ -4,7 +4,31 @@ use super::*;
 use crate::dib::Dib;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 
+/// How often a note on thin glass looks at the edge of what is round it (ms). A film or a page
+/// that turns white behind it changes without any word from Windows.
+pub(super) const LOOK: u32 = 1500;
+
 impl Note {
+    /// A look at four thin lines just outside the note. Only where the glass is thin enough for it
+    /// to matter, and only to take the glass again when the light has really changed.
+    pub(super) fn watch(&self) {
+        let look = self.appearance.get();
+        let thin = f32::from(self.alpha.get()) / 100. < 0.95;
+        let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        if !look.glass || !thin || !shown || !self.selected.get() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), WATCH);
+            }
+            return;
+        }
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let Some(now) = crate::glass::light_around((r.left, r.top, r.right - r.left, r.bottom - r.top)) else { return };
+        if self.around.replace(Some(now)).is_some_and(|before| (before - now).abs() > 14.) {
+            self.refresh_paper();
+        }
+    }
+
     pub(super) fn refresh_paper(&self) {
         let look = self.appearance.get();
         let r = self.bounds();
@@ -17,7 +41,11 @@ impl Note {
             None
         };
         // (without a picture of what is behind, as on older Windows, a safe middle)
-        self.least.set(sheet.as_ref().map_or(0.6, |s| s.least));
+        self.least.set(sheet.as_ref().map_or(0.75, |s| s.least));
+        self.around.set(None);
+        unsafe {
+            SetTimer(Some(self.hwnd), WATCH, LOOK, None);
+        }
         self.paper.replace(sheet.and_then(|s| {
             let mut paper = stretch(&s.pixels, s.size, (w, h))?;
             finish(&mut paper, look.kind);

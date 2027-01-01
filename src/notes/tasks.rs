@@ -12,7 +12,6 @@ const MARKERS: [(&str, &str); 5] = [("☐", "☐"), ("☑", "☐"), ("[ ]", "[ ]
 
 /// A task's box on the screen, drawn over its character.
 pub(super) struct Mark {
-    at: i32,
     box_: RECT,
     /// What the task says, as far as it is visible, to draw a finished one more quietly.
     pub(super) line: RECT,
@@ -23,6 +22,9 @@ impl Mark {
     pub(super) fn draw(&self, note: &Note, dc: HDC, ground: u32) {
         let p = note.palette();
         let r = self.box_;
+        if r.right <= r.left {
+            return;
+        }
         chrome::fill(dc, r, ground);
         // centred on the letters, as large as they are
         let side = ((r.bottom - r.top) * 7 / 10).max(8);
@@ -172,7 +174,7 @@ impl Note {
                 if task.is_some() {
                     let ch = at + skip as i32;
                     let (a, b) = (self.place_of(ch), self.place_of(ch + 1));
-                    mark = Some((ch, a.x, b.x.max(a.x + height / 2)));
+                    mark = Some((a.x, b.x.max(a.x + height / 2)));
                     from = ch + 1;
                 }
             }
@@ -181,8 +183,8 @@ impl Note {
                 let row = |l: i32, right: i32| RECT { left: origin.x + l, top: origin.y + y, right: origin.x + right, bottom: origin.y + y + height };
                 let line = row(left, r.right);
                 if line.bottom > area.top && line.top < area.bottom {
-                    let (at, box_) = mark.map_or((-1, RECT::default()), |(ch, a, b)| (ch, row(a, b)));
-                    all.push(Mark { at, box_, line, done });
+                    let box_ = mark.map_or(RECT::default(), |(a, b)| row(a, b));
+                    all.push(Mark { box_, line, done });
                 }
             }
             n += 1;
@@ -190,20 +192,56 @@ impl Note {
         all
     }
 
-    /// The task whose box is under `p` (in the window).
-    pub(super) fn box_at(&self, p: POINT) -> Option<i32> {
-        let whole = self.bounds();
-        self.marks(whole).into_iter().find(|m| m.at >= 0 && chrome::inside(m.box_, p)).map(|m| m.at)
+    /// The marker of a task under `p` (in the editor): where it stands and what a click makes of
+    /// it. Boxes and Markdown's `[ ]` alike.
+    pub(super) fn box_at(&self, p: POINT) -> Option<(i32, i32, &'static str)> {
+        let point = POINTL { x: p.x, y: p.y };
+        let ch = self.send(EM_CHARFROMPOS, 0, &point as *const _ as isize) as i32;
+        // most of the text is no marker: look at the few characters here before the paragraph
+        let near = self.piece((ch - 3).max(0), ch + 4);
+        if !near.iter().any(|c| matches!(c, 0x2610 | 0x2611 | 0x5b | 0x5d)) {
+            return None;
+        }
+        let (at, end) = self.paragraph(ch);
+        let text = String::from_utf16_lossy(&self.piece(at, end));
+        let (from, to, new) = marker(&text, 0, false);
+        if from == to {
+            return None;
+        }
+        let (a, b) = (self.place_of(at + from), self.place_of(at + to));
+        let height = self.px(21) * self.zoom.get() / 100;
+        let hit = RECT { left: a.x - self.px(2), right: b.x.max(a.x + height / 2), top: a.y, bottom: a.y + height };
+        chrome::inside(hit, p).then_some((at + from, at + to, new))
     }
 
-    /// Checks or unchecks a task by its box. The caret stays where it was.
-    pub(super) fn click_box(&self, ch: i32) {
+    /// Checks or unchecks a task by its marker. The caret stays where it was.
+    pub(super) fn click_box(&self, (from, to, new): (i32, i32, &str)) {
         let mut sel = CHARRANGE::default();
         self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);
-        let new = if self.piece(ch, ch + 1).first() == Some(&0x2611) { w!("☐") } else { w!("☑") };
-        self.send(EM_SETSEL, ch as usize, ch as isize + 1);
-        self.send(EM_REPLACESEL, 1, new.0 as isize);
+        let value = HSTRING::from(new);
+        self.send(EM_SETSEL, from as usize, to as isize);
+        self.send(EM_REPLACESEL, 1, value.as_ptr() as isize);
         self.send(EM_EXSETSEL, 0, &sel as *const _ as isize);
+    }
+
+    /// The paragraph around `ch`. A long note must not be copied to look at one line of it.
+    fn paragraph(&self, ch: i32) -> (i32, i32) {
+        let line = self.send(EM_LINEFROMCHAR, ch as usize, 0);
+        let mut n = line;
+        let mut at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
+        while n > 0 && line - n < 200 && self.piece(at - 1, at).first() != Some(&13) {
+            n -= 1;
+            at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
+        }
+        let mut end = ch.max(at);
+        loop {
+            let more = self.piece(end, end + 256);
+            let stop = more.iter().position(|&c| c == 13);
+            end += stop.unwrap_or(more.len()) as i32;
+            if stop.is_some() || more.len() < 256 {
+                return (at, end);
+            }
+        }
     }
 
     /// Enter in a list of tasks goes on with the list, and on an empty task ends it.
@@ -213,23 +251,7 @@ impl Note {
         if sel.cpMin != sel.cpMax {
             return false;
         }
-        // (look at the one paragraph: a long note must not be copied at every Enter)
-        let line = self.send(EM_LINEFROMCHAR, sel.cpMin as usize, 0);
-        let mut n = line;
-        let mut at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
-        while n > 0 && line - n < 200 && self.piece(at - 1, at).first() != Some(&13) {
-            n -= 1;
-            at = self.send(EM_LINEINDEX, n as usize, 0) as i32;
-        }
-        let mut end = sel.cpMin;
-        loop {
-            let more = self.piece(end, end + 256);
-            let stop = more.iter().position(|&c| c == 13);
-            end += stop.unwrap_or(more.len()) as i32;
-            if stop.is_some() || more.len() < 256 {
-                break;
-            }
-        }
+        let (at, end) = self.paragraph(sel.cpMin);
         let text = String::from_utf16_lossy(&self.piece(at, end));
         let Some((from, to, new)) = next_task(&text, sel.cpMin - at) else { return false };
         let value = HSTRING::from(new.unwrap_or_default());
@@ -237,22 +259,6 @@ impl Note {
         self.send(EM_REPLACESEL, 1, value.as_ptr() as isize);
         self.send(EM_SCROLLCARET, 0, 0);
         true
-    }
-
-    /// The character nearest to `p` in the editor, to follow a box under the pointer.
-    pub(super) fn over_box(&self, p: POINT) -> Option<i32> {
-        let point = POINTL { x: p.x, y: p.y };
-        let ch = self.send(EM_CHARFROMPOS, 0, &point as *const _ as isize) as i32;
-        let near = self.piece((ch - 1).max(0), ch + 2);
-        if !near.iter().any(|c| matches!(c, 0x2610 | 0x2611)) {
-            return None;
-        }
-        let mut q = p;
-        unsafe {
-            let _ = ClientToScreen(self.edit, &mut q);
-            let _ = ScreenToClient(self.hwnd, &mut q);
-        }
-        self.box_at(q)
     }
 
     pub(super) fn toggle_task(&self) {
