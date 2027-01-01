@@ -156,6 +156,62 @@ pub(super) fn icon_on(name: &str, size_px: f32, color: Hsla, ink: Hsla) -> impl 
         .group_hover(crate::theme::TILE_GROUP, move |s| s.text_color(ink))
 }
 
+/// A narrow cut edge follows the mask, never the hit rectangle. On content we
+/// use paired light/dark contours, so the same symbols work on photos and paper.
+#[derive(Clone, Copy)]
+pub(super) struct Relief {
+    face: Hsla,
+    edge: Hsla,
+    drop: f32,
+}
+
+impl Reader {
+    pub(super) fn relief(&self) -> Relief {
+        let light = self.t.photo.is_some() || self.settings.night;
+        let graphite = gpui::rgb(0x192334).into();
+        Relief {
+            face: if light { gpui::white() } else { graphite },
+            edge: if light { with_alpha(gpui::black(), 0.78) } else { with_alpha(gpui::white(), 0.91) },
+            drop: 1. / self.scale.max(1.),
+        }
+    }
+}
+
+impl Relief {
+    pub(super) fn sign(self, name: &str, size: f32, selected: bool, enabled: bool, danger: bool) -> AnyElement {
+        let ink = if selected { self.accent() } else { self.face };
+        let over = if danger { gpui::rgb(0xe93e4f).into() } else { self.accent() };
+        div().relative().flex_none().size(px(size))
+            .when(!enabled, |d| d.opacity(0.46))
+            .child(svg().absolute().left_0().top(px(self.drop * 0.5)).size_full()
+                .path(icons::path(&format!("rim-{name}"))).text_color(self.edge))
+            .child(svg().absolute().inset_0().size_full().path(icons::path(name)).text_color(ink)
+                .when(enabled, |d| d.group_hover(theme::TILE_GROUP, move |s| s.text_color(over))))
+            .into_any_element()
+    }
+
+    fn accent(self) -> Hsla {
+        gpui::rgb(if self.face.l > 0.5 { 0x97cbff } else { 0x2466c9 }).into()
+    }
+
+    pub(super) fn number(self, text: String, size: f32) -> AnyElement {
+        let unit = self.drop;
+        let mut label = div().relative().font_family(NUM_FONT).text_size(px(size)).font_weight(FontWeight::SEMIBOLD);
+        for (x, y) in [(0., -unit), (-unit, 0.), (unit, 0.), (0., unit)] {
+            label = label.child(div().absolute().left(px(x)).top(px(y)).whitespace_nowrap().text_color(self.edge).child(text.clone()));
+        }
+        label.child(div().relative().whitespace_nowrap().text_color(self.face).child(text)).into_any_element()
+    }
+}
+
+/// On a solid toolbar a single reflected edge is enough.
+pub(super) fn toolbar_icon(name: &str, size: f32, color: Hsla, scale: f32) -> AnyElement {
+    let edge = if color.l > 0.5 { with_alpha(gpui::black(), 0.38) } else { with_alpha(gpui::white(), 0.82) };
+    div().relative().size(px(size)).flex_none()
+        .child(svg().absolute().left_0().top(px(1. / scale.max(1.))).size_full().path(icons::path(name)).text_color(edge))
+        .child(icon(name, size, color)).into_any_element()
+}
+
 pub(super) struct Tip {
     text: SharedString,
     theme: Theme,

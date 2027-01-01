@@ -20,6 +20,13 @@ smallvec = "1.6"
 flume = "0.11"
 memchr = "2"
 raw-window-handle = "0.6"
+flate2 = "1"
+crc32fast = "1"
+zeroize = "1"
+resvg = { version = "0.45", default-features = false }
+
+[features]
+test-harness = []
 
 [dependencies.windows]
 version = "0.61"
@@ -90,6 +97,3 @@ debug = false
 
 [profile.dev.package."*"]
 opt-level = 2
-
-[dev-dependencies]
-resvg = { version = "0.45", default-features = false }

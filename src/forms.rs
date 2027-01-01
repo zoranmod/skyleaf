@@ -81,6 +81,8 @@ pub struct FormState {
 
 /// Timer ids for every document (PDFium looks timers up by id across the process).
 static NEXT_TIMER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+/// Per document, including timers waiting to run while another window has the PDF engine.
+const MAX_FORM_TIMERS: usize = 64;
 
 struct Timer {
     id: i32,
@@ -110,9 +112,13 @@ unsafe extern "C" fn cb_invalidate(this: *mut FormInfo, page: FPage, l: f64, t: 
 unsafe extern "C" fn cb_set_cursor(_: *mut FormInfo, _: i32) {}
 
 unsafe extern "C" fn cb_set_timer(this: *mut FormInfo, ms: i32, call: Option<TimerCallback>) -> i32 {
+    use std::sync::atomic::Ordering::Relaxed;
     let s = state(this);
     let Some(call) = call else { return 0 };
-    let id = NEXT_TIMER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if s.timers.len() >= MAX_FORM_TIMERS || s.timers.try_reserve(1).is_err() {
+        return 0;
+    }
+    let Ok(id) = NEXT_TIMER.try_update(Relaxed, Relaxed, |n| n.checked_add(1)) else { return 0 };
     let every = Duration::from_millis(ms.clamp(10, 60_000) as u64);
     s.timers.push(Timer { id, every, due: Instant::now() + every, call });
     id
@@ -547,6 +553,25 @@ pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), SaveError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_limit_is_per_document_and_killing_a_timer_releases_a_slot() {
+        unsafe extern "C" fn tick(_: i32) {}
+        let mut first = FormInfo::new();
+        let mut second = FormInfo::new();
+        let set = |info: &mut FormInfo| unsafe { cb_set_timer(info, 300, Some(tick)) };
+        let id = set(&mut first);
+        assert!(id > 0);
+        for _ in 1..MAX_FORM_TIMERS {
+            assert!(set(&mut first) > 0);
+        }
+        assert_eq!(set(&mut first), 0);
+        assert!(set(&mut second) > 0);
+        unsafe { cb_kill_timer(&mut *first, id) };
+        let next = set(&mut first);
+        assert!(next > 0 && next != id);
+        assert_eq!(first.state.timers.len(), MAX_FORM_TIMERS);
+    }
 
     #[test]
     fn invalidations_are_bounded_by_open_pages() {

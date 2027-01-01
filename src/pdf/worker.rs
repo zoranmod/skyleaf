@@ -61,11 +61,13 @@ impl CopyJob {
 
 #[derive(Default)]
 pub(super) struct State {
+    /// Keep the error channel alive if Windows could not start this window's worker.
+    pub(super) unavailable: Option<flume::Sender<Msg>>,
     pub(super) batch_print: VecDeque<PrintTask>,
     /// Files to open, in the order asked (one per tab).
-    pub(super) open: VecDeque<(u64, PathBuf, Option<String>)>,
-    /// Those whose file is still coming down from the cloud.
-    pub(super) fetching: HashSet<u64>,
+    pub(super) open: VecDeque<(u64, PathBuf, Option<Zeroizing<String>>)>,
+    /// Keep passwords here so closing a tab erases them even if the cloud fetch stalls.
+    pub(super) fetching: HashMap<u64, Option<Zeroizing<String>>>,
     pub(super) layers: VecDeque<(u64, u32)>,
     pub(super) copy: Option<CopyJob>,
     pub(super) wanted: VecDeque<TileReq>,
@@ -101,7 +103,8 @@ impl Worker {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let (tx, rx) = flume::unbounded();
         let s = shared.clone();
-        std::thread::Builder::new()
+        let errors = tx.clone();
+        let started = std::thread::Builder::new()
             .name("pdf".into())
             .spawn(move || {
                 if photo_start {
@@ -110,8 +113,10 @@ impl Worker {
                     if pending.quit { return }
                 }
                 run(dll_dir, s, tx)
-            })
-            .expect("pdf thread");
+            });
+        if started.is_err() {
+            shared.0.lock().unwrap().unavailable = Some(errors);
+        }
         Worker { shared, rx }
     }
 
@@ -122,7 +127,14 @@ impl Worker {
     }
 
     pub fn open(&self, doc: u64, path: PathBuf, password: Option<String>) {
-        self.with(|s| s.open.push_back((doc, path, password)));
+        let password = password.map(Zeroizing::new);
+        self.with(|s| {
+            if let Some(tx) = &s.unavailable {
+                let _ = tx.send(Msg::OpenFailed { doc, path, error: OpenError::Worker });
+            } else {
+                s.open.push_back((doc, path, password));
+            }
+        });
     }
 
     /// Print work with PDFs runs on the PDF thread, during its turn: long work passes the turn on
@@ -133,15 +145,22 @@ impl Worker {
         f: impl FnOnce(Option<&Api>, Option<&mut Turn>) -> Result<T, String> + Send + 'static,
     ) -> flume::Receiver<Result<T, String>> {
         let (tx, rx) = flume::bounded(1);
+        let errors = tx.clone();
         let task: PrintTask = Box::new(move |api, turn| {
             if !tx.is_disconnected() {
                 let _ = tx.send(f(api, turn));
             }
         });
         if pdf {
-            self.with(|s| s.batch_print.push_back(task));
-        } else {
-            std::thread::spawn(move || task(None, None));
+            self.with(|s| {
+                if s.unavailable.is_some() {
+                    let _ = errors.send(Err(OpenError::Worker.detail()));
+                } else {
+                    s.batch_print.push_back(task);
+                }
+            });
+        } else if std::thread::Builder::new().name("photo-print".into()).spawn(move || task(None, None)).is_err() {
+            let _ = errors.send(Err("The print worker couldn't start. Try closing a few windows.".into()));
         }
         rx
     }
@@ -159,6 +178,7 @@ impl Worker {
     /// Closes document `doc` (its tab closed, or another file opened in it).
     pub fn close(&self, doc: u64) {
         self.with(|s| {
+            if s.unavailable.is_some() { return; }
             // (an open still waiting is dropped; one under way is closed right after it)
             s.open.retain(|(id, _, _)| *id != doc);
             s.fetching.remove(&doc);
@@ -278,7 +298,11 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.with(|s| s.quit = true);
+        self.with(|s| {
+            s.quit = true;
+            s.open.clear();
+            s.fetching.clear();
+        });
     }
 }
 
@@ -299,7 +323,7 @@ enum Task {
     BatchPrint(PrintTask),
     Close(u64),
     Release(u64),
-    Open(u64, PathBuf, Option<String>),
+    Open(u64, PathBuf, Option<Zeroizing<String>>),
     Thumb(u64, u32, i32, i32, u8),
     Outline(Outline),
     Layer(u64, u32),
@@ -405,21 +429,35 @@ fn in_cloud(path: &Path) -> bool {
 
 /// Brings a file down from the cloud on a thread of its own, then opens it: neither this
 /// window's other tabs nor the other windows wait for it.
-fn fetch_then_open(shared: &Arc<(Mutex<State>, Condvar)>, id: u64, path: PathBuf, password: Option<String>) {
+fn fetch_then_open(
+    shared: &Arc<(Mutex<State>, Condvar)>, id: u64, path: PathBuf, password: Option<Zeroizing<String>>,
+) -> std::io::Result<()> {
+    {
+        let mut s = shared.0.lock().unwrap();
+        if s.quit || s.close.contains(&id) { return Ok(()); }
+        s.fetching.insert(id, password);
+    }
     let shared = shared.clone();
-    shared.0.lock().unwrap().fetching.insert(id);
-    std::thread::spawn(move || {
+    std::thread::Builder::new().name("pdf-fetch".into()).spawn(move || {
         if let Ok(file) = File::open(&path) {
             let _ = std::io::copy(&mut std::io::BufReader::with_capacity(1 << 20, file), &mut std::io::sink());
         }
         // (its tab may have closed meanwhile)
         let mut s = shared.0.lock().unwrap();
-        if s.fetching.contains(&id) {
+        if let Some(pending) = s.fetching.get_mut(&id) {
+            let password = pending.take();
             s.open.push_back((id, path, password));
             drop(s);
             shared.1.notify_one();
         }
-    });
+    })?;
+    Ok(())
+}
+
+/// GPUI expects a tightly packed buffer. ImageBuffer alone also accepts trailing bytes.
+pub(super) fn bitmap(w: i32, h: i32, pixels: Vec<u8>) -> Option<image::RgbaImage> {
+    if pixels.len() != bitmap_len(w, h)? { return None; }
+    image::RgbaImage::from_raw(w as u32, h as u32, pixels)
 }
 
 fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender<Msg>) {
@@ -497,9 +535,12 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
         let mut source = None;
         let task = match task {
             Task::Open(id, path, password) => {
-                let fetched = shared.0.lock().unwrap().fetching.remove(&id);
+                let fetched = shared.0.lock().unwrap().fetching.remove(&id).is_some();
                 if !fetched && in_cloud(&path) {
-                    fetch_then_open(&shared, id, path, password);
+                    if let Err(e) = fetch_then_open(&shared, id, path.clone(), password) {
+                        shared.0.lock().unwrap().fetching.remove(&id);
+                        let _ = tx.send(Msg::OpenFailed { doc: id, path, error: OpenError::File(e.to_string()) });
+                    }
                     continue;
                 }
                 source = Some(Source::open(&path));
@@ -532,8 +573,10 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                         continue;
                     }
                 };
-                let source = source.expect("opened before the turn");
-                match source.and_then(|source| Document::load(api, &path, source, password.as_deref())) {
+                let source = source.unwrap_or_else(|| Err(OpenError::File("the source is unavailable".into())));
+                let result = source.and_then(|source| Document::load(api, &path, source, password.as_ref().map(|p| p.as_str())));
+                drop(password);
+                match result {
                     Ok(d) => {
                         trace::mark("document parsed");
                         let (mut widest, mut tallest) = (1.0_f32, 1.0_f32);
@@ -573,9 +616,9 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 if recent.iter().any(|(k, _)| *k == req.key) {
                     continue;
                 }
-                if let Some(bytes) = d.render_tile(&req) {
-                    let n = bytes.len();
-                    let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("tile size");
+                let tile = d.render_tile(&req).and_then(|bytes| bitmap(req.w, req.h, bytes));
+                if let Some(img) = tile {
+                    let n = img.as_raw().len();
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     recent.push_back((req.key, now));
                     let _ = tx.send(Msg::Tile { key: req.key, image, bytes: n });
@@ -588,7 +631,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                 let key = TileKey { doc: d_id, page, page_w: w as u32, page_h: h as u32, tx: 0, ty: 0, look };
                 let valid = (page as usize) < d.pages.len() && (1..=2048).contains(&w) && (1..=2048).contains(&h);
                 let image = valid.then(|| d.render_tile(&TileReq { key, x: 0, y: 0, w, h })).flatten()
-                    .and_then(|buf| image::RgbaImage::from_raw(w as u32, h as u32, buf));
+                    .and_then(|buf| bitmap(w, h, buf));
                 let msg = if let Some(img) = image {
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     Msg::Thumb { doc: d_id, page, w, h, look, image }
@@ -638,8 +681,9 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                     let _ = tx.send(Msg::PreviewFailed { req });
                     continue;
                 }
-                if let Some(bytes) = d.printable().and_then(|doc| doc.render_page(req.page, req.w, req.h, req.rotate, req.gray)) {
-                    let img = image::RgbaImage::from_raw(req.w as u32, req.h as u32, bytes).expect("preview size");
+                let preview = d.printable().and_then(|doc| doc.render_page(req.page, req.w, req.h, req.rotate, req.gray))
+                    .and_then(|bytes| bitmap(req.w, req.h, bytes));
+                if let Some(img) = preview {
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(img)]));
                     let _ = tx.send(Msg::Preview { req, image });
                 } else {

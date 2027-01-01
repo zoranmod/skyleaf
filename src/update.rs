@@ -10,6 +10,8 @@
 //!
 //! Everything here blocks: it runs on a thread of its own.
 
+mod archive;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
@@ -50,12 +52,14 @@ struct Feed {
     downloads: String,
 }
 
+#[cfg(any(test, feature = "test-harness"))]
 fn test_origin(base: &str) -> Option<String> {
     let port = base.trim_end_matches('/').strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
     (port != 0).then(|| format!("http://127.0.0.1:{port}"))
 }
 
 fn feed() -> Feed {
+    #[cfg(feature = "test-harness")]
     if let Some(base) = std::env::var("SKYLEAF_UPDATE_FEED").ok().and_then(|s| test_origin(&s)) {
         return Feed {
             api: format!("{base}/api/latest"),
@@ -306,32 +310,10 @@ pub fn download(rel: &Release, dir: &Path, progress: &mut dyn FnMut(u64, u64) ->
     let stage = dir.join(STAGE).join(format!("update-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&stage).map_err(|e| format!("Couldn't create the update directory ({e})"))?;
     let download = Download { root: stage.clone(), _lock: lock, preserve: false };
-    let file = stage.join("update.zip");
-    std::fs::write(&file, &zip.body).map_err(|e| format!("Couldn't unpack the update ({e})"))?;
-    unzip(&file, &stage)?;
-    let _ = std::fs::remove_file(&file);
+    archive::unpack(&zip.body, &stage)?;
     let new = stage.join("Skyleaf");
     validate_package(&new)?;
     Ok(download)
-}
-
-/// Windows' own tar (in System32 since Windows 10 1803) reads zips; it refuses paths that leave
-/// the folder.
-fn unzip(zip: &Path, into: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let out = std::process::Command::new(root.join("System32").join("tar.exe"))
-        .arg("-xf")
-        .arg(zip)
-        .arg("-C")
-        .arg(into)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("Couldn't unpack the update ({e})"))?;
-    if !out.status.success() {
-        return Err("Couldn't unpack the update".into());
-    }
-    Ok(())
 }
 
 /// Every file under `dir`, as paths relative to it.
@@ -570,24 +552,61 @@ impl Drop for Handle {
     }
 }
 
+const BAD_SOURCE: &str = "GitHub returned an unexpected update address.";
+const MAX_URL: usize = 16 * 1024;
+
+/// Connect to the exact host we checked. Keep the signed request path and
+/// query intact. Only explicit test builds know the loopback feed.
+fn endpoint(url: &str) -> Option<(&str, u16, &str)> {
+    if url.len() > MAX_URL || !url.is_ascii() || url.bytes().any(|b| b <= b' ' || matches!(b, 127 | b'\\' | b'#')) {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let (host, path) = rest.split_at(rest.find('/')?);
+        let allowed = match host {
+            "api.github.com" => path.starts_with("/repos/zoranmod/skyleaf/releases/"),
+            "github.com" => path.starts_with("/zoranmod/skyleaf/releases/"),
+            "release-assets.githubusercontent.com" | "objects.githubusercontent.com"
+                | "github-releases.githubusercontent.com" => true,
+            _ => false,
+        };
+        return allowed.then_some((host, 443, path));
+    }
+    #[cfg(feature = "test-harness")]
+    if let Some(origin) = std::env::var("SKYLEAF_UPDATE_FEED").ok().and_then(|s| test_origin(&s)) {
+        let path = url.strip_prefix(origin.as_str())?;
+        let port = origin.rsplit_once(':')?.1.parse().ok()?;
+        return path.starts_with('/').then_some(("127.0.0.1", port, path));
+    }
+    None
+}
+
+fn redirected(base: &str, location: &str) -> Option<String> {
+    let (_, _, path) = endpoint(base)?;
+    let target = if location.starts_with('/') && !location.starts_with("//") {
+        format!("{}{location}", base.strip_suffix(path)?)
+    } else {
+        location.to_owned()
+    };
+    if base.starts_with("https://") != target.starts_with("https://") { return None; }
+    endpoint(&target)?;
+    Some(target)
+}
+
 fn get(url: &str, max: usize, follow: bool, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Response, String> {
+    let mut url = url.to_owned();
+    for _ in 0..=4 {
+        let response = request(&url, max, progress)?;
+        if !follow || response.location.is_none() { return Ok(response); }
+        url = response.location.ok_or(BAD_SOURCE)?;
+    }
+    Err("Too many redirects while checking for updates.".into())
+}
+
+fn request(url: &str, max: usize, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Response, String> {
     let offline = || "Couldn't reach GitHub. Check the connection and try again.".to_string();
-    let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://127.0.0.1:") {
-        (false, r)
-    } else {
-        return Err("Not a web address".into());
-    };
-    let (host, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = if secure {
-        (host.to_string(), 443u16)
-    } else {
-        ("127.0.0.1".to_string(), host.parse::<u16>().map_err(|_| "Not a web address")?)
-    };
+    let (host, port, path) = endpoint(url).ok_or(BAD_SOURCE)?;
+    let secure = url.starts_with("https://");
     unsafe {
         let agent = HSTRING::from(format!("Skyleaf/{}", current()));
         let session = Handle(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
@@ -604,17 +623,27 @@ fn get(url: &str, max: usize, follow: bool, progress: &mut dyn FnMut(u64, u64) -
         if req.0.is_null() {
             return Err(offline());
         }
-        if !follow {
-            let v = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
-            let _ = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&v));
-        }
+        // Validate each redirect before sending a new request, including
+        // when the releases endpoint is used to read only a Location header.
+        let v = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
+        WinHttpSetOption(Some(req.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&v)).map_err(|_| offline())?;
         let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
         WinHttpSendRequest(req.0, Some(&headers), None, 0, 0, 0).map_err(|_| offline())?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(|_| offline())?;
         let status = query_number(req.0, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let header = query_text(req.0, WINHTTP_QUERY_LOCATION).ok_or(BAD_SOURCE)?;
+            let location = redirected(url, &header).ok_or(BAD_SOURCE)?;
+            return Ok(Response {status, body:Vec::new(), location:Some(location)});
+        }
+        if status != 200 {
+            return Ok(Response {status, body:Vec::new(), location:None});
+        }
         let total = query_number(req.0, WINHTTP_QUERY_CONTENT_LENGTH).unwrap_or(0) as u64;
-        let location = query_text(req.0, WINHTTP_QUERY_LOCATION);
-        let mut body = Vec::with_capacity((total as usize).min(max));
+        if total > max as u64 {
+            return Err("The download is larger than expected".into());
+        }
+        let mut body = Vec::with_capacity(total as usize);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut n = 0u32;
@@ -622,15 +651,15 @@ fn get(url: &str, max: usize, follow: bool, progress: &mut dyn FnMut(u64, u64) -
             if n == 0 {
                 break;
             }
-            body.extend_from_slice(&buf[..n as usize]);
-            if body.len() > max {
+            if n as usize > max - body.len() {
                 return Err("The download is larger than expected".into());
             }
+            body.extend_from_slice(&buf[..n as usize]);
             if !progress(body.len() as u64, total) {
                 return Err(String::new()); // (stopped)
             }
         }
-        Ok(Response { status, body, location })
+        Ok(Response { status, body, location: None })
     }
 }
 
@@ -642,10 +671,11 @@ unsafe fn query_number(req: *mut c_void, what: u32) -> Option<u32> {
 }
 
 unsafe fn query_text(req: *mut c_void, what: u32) -> Option<String> {
-    let mut buf = [0u16; 1024];
+    // Signed asset URLs can exceed 1 KiB. Reserve space for the terminator.
+    let mut buf = vec![0u16; MAX_URL + 1];
     let mut len = (buf.len() * 2) as u32;
     unsafe { WinHttpQueryHeaders(req, what, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut c_void), &mut len, std::ptr::null_mut()) }.ok()?;
-    Some(String::from_utf16_lossy(&buf[..len as usize / 2]))
+    String::from_utf16(buf.get(..len as usize / 2)?).ok()
 }
 
 // ---- a small JSON reader (enough for GitHub's release answer) ------------------------------
@@ -853,6 +883,49 @@ mod tests {
                     "http://127.0.0.1:5000/path", "http://127.0.0.1:5000@other.invalid"] {
             assert!(test_origin(bad).is_none());
         }
+    }
+
+    #[test]
+    fn validates_each_update_location_and_preserves_signed_queries() {
+        let asset = format!("https://release-assets.githubusercontent.com/download?token={}%2F", "a".repeat(2500));
+        assert_eq!(redirected(PAGE, &asset), Some(asset.clone()));
+        assert_eq!(endpoint(&asset).unwrap().1, 443);
+        assert_eq!(redirected(PAGE, "/zoranmod/skyleaf/releases/tag/v1.2.3").as_deref(),
+            Some("https://github.com/zoranmod/skyleaf/releases/tag/v1.2.3"));
+        for other in ["https://example.invalid/file", "//example.invalid/file", "http://github.com/",
+            "https://github.com/other/file", "https://release-assets.githubusercontent.com.invalid/file",
+            "https://github.com:443/zoranmod/skyleaf/releases/latest", "https://github.com@other.invalid/file"] {
+            assert_eq!(redirected(PAGE, other), None);
+        }
+    }
+
+    #[cfg(not(feature = "test-harness"))]
+    #[test]
+    fn production_endpoints_are_https_only() {
+        assert!(endpoint("http://127.0.0.1:9000/api/latest").is_none());
+        let source = feed();
+        for url in [source.api, source.page, source.downloads] {
+            assert!(url.starts_with("https://") && endpoint(&url).is_some());
+        }
+    }
+
+    // Opt-in end-to-end verification of the public asset hosts. Only a
+    // fresh temporary staging directory is used. Never install or launch.
+    #[test]
+    fn check_published_download_if_requested() {
+        let Ok(version) = std::env::var("SKYLEAF_TEST_DOWNLOAD") else { return };
+        assert!(parse_version(&version).is_some() && !version.starts_with('v'));
+        let name = zip_name(&version);
+        let url = format!("https://github.com/{REPO}/releases/download/v{version}/{name}");
+        let sha = get(&format!("{url}.sha256"), 4096, true, &mut |_, _| true).unwrap();
+        assert_eq!(sha.status, 200);
+        let zip = get(&url, MAX_ZIP, true, &mut |_, _| true).unwrap();
+        assert_eq!(zip.status, 200);
+        let hash = sha256_hex(&zip.body);
+        assert_eq!(hash.len(), 64);
+        assert_eq!(String::from_utf8(sha.body).unwrap().split_whitespace().next(), Some(hash.as_str()));
+        println!("{name} SHA-256 {hash}");
+        archive::tests::verify_contents(&zip.body);
     }
 
     #[test]

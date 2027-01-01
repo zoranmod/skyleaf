@@ -1,6 +1,8 @@
 //! Settings uses one stable frame across sections. The header, navigation and
 //! Done button stay put while the cards change. Preferences apply immediately.
 
+mod general;
+
 use gpui::{KeyDownEvent, TitlebarOptions, WeakEntity, WindowOptions};
 
 use super::*;
@@ -43,6 +45,8 @@ enum Item {
     Slider(Slider, u8),
     Shortcut(usize),
     DefaultApps,
+    Reminders,
+    Reminder(usize),
     CheckNow,
     DataFolder,
     Source,
@@ -82,6 +86,7 @@ impl Group {
 /// About and the shortcut reference have denser rows to fit the same frame.
 fn row_height(tab: usize) -> f32 {
     match tab {
+        0 => metrics::ROW_HEIGHT + 12.,
         SHORTCUTS_TAB => metrics::ROW_HEIGHT - 2.,
         ABOUT_TAB => metrics::ROW_HEIGHT + 16.,
         _ => 2. * theme::tokens::size::CONTROL_HEIGHT,
@@ -110,6 +115,7 @@ fn item_icon(item: Item) -> &'static str {
         Item::Slider(Slider::Size, _) => "size",
         Item::Slider(Slider::Opacity, _) => "opacity",
         Item::DefaultApps => "system",
+        Item::Reminders => "pin",
         Item::DataFolder => "open",
         Item::Source => "code",
         Item::License => "license",
@@ -236,7 +242,7 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
         0 => vec![
             vec![Item::Segment(Group::Photos, 0), Item::Segment(Group::Pdf, 0)],
             vec![Item::Switch(Key::CleanImages), Item::Switch(Key::CleanPdfs)],
-            vec![Item::Switch(Key::Recent), Item::DefaultApps],
+            vec![Item::Switch(Key::Recent), Item::DefaultApps, Item::Reminders],
         ],
         1 => vec![
             vec![Item::Segment(Group::Zoom, 0), Item::Switch(Key::FastWheel)],
@@ -260,6 +266,9 @@ fn card_index(tab: usize, item: Item) -> Option<usize> {
     }
     if tab == ABOUT_TAB && item == Item::CheckNow {
         return Some(0);
+    }
+    if tab == 0 && let Item::Reminder(i) = item {
+        return Some(cards(0).len() + i);
     }
     cards(tab).iter().position(|items| items.contains(&item)).map(|i| i + usize::from(tab == ABOUT_TAB))
 }
@@ -298,6 +307,7 @@ pub(super) struct SettingsWindow {
     keyboard: bool,
     dragging: Option<(Slider, u8)>,
     keys: usize,
+    general: general::General,
     body: gpui::ScrollHandle,
     /// Only the latest timer matters while dragging the slider or the window.
     saved: Option<gpui::Task<()>>,
@@ -385,6 +395,10 @@ impl Reader {
             Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
             Item::Switch(Key::Ghost) => {
                 self.settings.ghost = !self.settings.ghost;
+                // Older builds allowed a 100% fade. Give the switch a visible effect.
+                if self.settings.ghost && self.settings.pin_opacity == 100 {
+                    self.settings.pin_opacity = crate::settings::Settings::default().pin_opacity;
+                }
                 self.sync_pin_fade(cx);
             }
             Item::Switch(Key::Night) => {
@@ -410,13 +424,7 @@ impl Reader {
                     enabled: n != 2, edge: n == 0,
                 });
             }
-            Item::Slider(Slider::Opacity, n) => {
-                self.settings.pin_opacity = n;
-                if !self.settings.ghost {
-                    self.settings.ghost = true;
-                    self.sync_pin_fade(cx);
-                }
-            }
+            Item::Slider(Slider::Opacity, n) => self.apply_pin_opacity(n, cx),
             Item::Slider(Slider::Size, n) => self.settings.ui_size = n,
             Item::Segment(Group::Theme, n) => {
                 self.settings.theme = THEMES[n];
@@ -434,7 +442,7 @@ impl Reader {
         Snap { kind: theme::kind_for(self.settings.theme, self.system_light), choice: self.settings.theme,
             windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
             zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
-            opacity: self.settings.pin_opacity, size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
+            opacity: self.saved_pin_percent(), size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
     }
 
     fn setting_on(&self, key: Key) -> bool {
@@ -478,7 +486,7 @@ impl SettingsWindow {
 
     fn release_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((which, n)) = self.dragging.take() {
-            if which.value(&self.snap) != n || (which == Slider::Opacity && self.snap.flags.contains(&(Key::Ghost, false))) {
+            if which.value(&self.snap) != n {
                 self.activate(Item::Slider(which, n), window, cx);
             } else {
                 cx.notify();
@@ -503,6 +511,13 @@ impl SettingsWindow {
             // (closed with the window it belongs to)
             subscriptions.push(cx.observe_release_in(&r, window, |_, _, w, _| w.remove_window()));
         }
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_reminders(None, false, cx);
+            } else if this.dragging.take().is_some() {
+                cx.notify();
+            }
+        }));
         // a window that was moved takes its glass again once it has stood still a moment
         subscriptions.push(cx.observe_window_bounds(window, |this, _, cx| {
             this.moved = Some(cx.spawn(async move |this, cx| {
@@ -513,7 +528,7 @@ impl SettingsWindow {
                 });
             }));
         }));
-        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging: None, keys: 0, body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
+        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging: None, keys: 0, general: general::General::default(), body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
     }
 
     fn items(&self) -> Vec<Item> {
@@ -523,6 +538,9 @@ impl SettingsWindow {
         }
         for card in cards(self.tab) {
             v.extend(card.into_iter().filter(|it| !matches!(it, Item::Shortcut(_))));
+        }
+        if self.tab == 0 {
+            v.extend((0..self.general.entries().len()).map(Item::Reminder));
         }
         v.push(Item::Done);
         v.push(Item::Close);
@@ -538,10 +556,13 @@ impl SettingsWindow {
                     self.tab = i;
                     self.dragging = None;
                     self.body = gpui::ScrollHandle::new();
+                    self.refresh_reminders(None, false, cx);
                 }
             }
             Item::Close | Item::Done => window.remove_window(),
-            Item::DefaultApps => cx.open_url("ms-settings:defaultapps"),
+            Item::DefaultApps => self.open_defaults(cx),
+            Item::Reminders => self.toggle_reminders(cx),
+            Item::Reminder(i) => self.refresh_reminders(Some(i), false, cx),
             Item::Source => cx.open_url("https://github.com/zoranmod/skyleaf"),
             Item::License => cx.open_url("https://github.com/zoranmod/skyleaf/blob/main/LICENSE"),
             Item::Log => {
@@ -725,7 +746,8 @@ impl Render for SettingsWindow {
         let height = f32::from(window.viewport_size().height);
         let width = f32::from(window.viewport_size().width);
         let compact = width < 768.;
-        let narrow = width < 520.;
+        // Allow the longest selector label at the 640 px sidebar breakpoint.
+        let narrow = width < 580. || (width >= metrics::WIDTH && width < 684.);
         let rail = width < metrics::WIDTH;
         // A portrait monitor at high scaling can be narrower than the
         // family's regular 640 px window. Keep the controls on screen.
@@ -803,9 +825,12 @@ impl Render for SettingsWindow {
         };
         let button = |id: &'static str, label: &'static str, item: Item, cx: &mut Context<Self>| {
             let d = div()
-                .id(id)
+                .id((id, if let Item::Reminder(i) = item { i } else { 0 }))
                 .h(px(32.0))
-                .px(px(14.0))
+                .w(px(if compact { 104. } else { 122. }))
+                .flex_none()
+                .justify_center()
+                .cursor_pointer()
                 .flex()
                 .items_center()
                 .rounded(px(crate::theme::tokens::radius::CONTROL))
@@ -851,6 +876,11 @@ impl Render for SettingsWindow {
                         .when_some(sub, |d, s| d.child(div().text_size(px(12.5)).text_color(t.text2).child(s))))
                     .child(div().flex().justify_end().child(control));
             }
+            let failure = match id.1 {
+                Item::DefaultApps => self.general.defaults_error.as_ref(),
+                Item::Reminders => self.general.reminders_error.as_ref(),
+                _ => None,
+            };
             let d = div()
                 .id(id.0)
                 .group(super::ROW_GROUP)
@@ -873,8 +903,12 @@ impl Render for SettingsWindow {
                         // a folder is written in Cascadia, section 4)
                         .children(sub.map(|s| div().text_size(px(13.0)).text_color(t.text2).truncate()
                             .when(title == DATA_TITLE, |d| d.font_family(NUM_FONT))
-                            .group_hover(super::ROW_GROUP, move |st| st.text_color(text)).child(s))),
+                            .group_hover(super::ROW_GROUP, move |st| st.text_color(text))
+                            .when(failure.is_some(), |d| d.flex().items_center().gap(px(5.)).text_color(t.err)
+                                .child(icon("warn", 14., t.err)))
+                            .child(s))),
                 )
+                .when_some(failure, |d, message| d.tooltip(super::tip(message.clone(), &t)))
                 .child(control);
             match click {
                 Some(item) => ring(
@@ -1000,7 +1034,7 @@ impl Render for SettingsWindow {
                             let (name, title, detail) = match which {
                                 Slider::Size => ("menu-size", "Control size", "Menus and toolbars"),
                                 Slider::Opacity => ("pin-opacity", "Pinned opacity",
-                                    if on(Key::Ghost) { "When faded" } else { "Pick a level to fade" }),
+                                    if on(Key::Ghost) { "When faded" } else { "Lower to enable fade" }),
                             };
                             let value = self.dragging.filter(|(active, _)| *active == which)
                                 .map_or_else(|| which.value(&self.snap), |(_, n)| n);
@@ -1017,8 +1051,7 @@ impl Render for SettingsWindow {
                                     .h(px(4.)).rounded_full().bg(t.control_track())
                                     .child(div().h_full().w(px(offset)).rounded_full().bg(t.lit)))
                                 .child(div().absolute().left(px(TRACK / 2.)).top(px(22.)).w(px(1.)).h(px(4.)).bg(t.text3))
-                                .child(div().absolute().left(px(KNOB_PAD + offset - 7.)).top(px(9.))
-                                    .size(px(14.)).rounded_full().bg(gpui::white()).border_1().border_color(t.border_strong));
+                                .child(super::opacity::slider_knob(KNOB_PAD + offset, 16., &t));
                             let control = div().flex().gap(px(10.)).items_center()
                                 .child(div().font_family(NUM_FONT).text_size(px(12.5)).child(format!("{value}%")))
                                 .child(ring(track, item));
@@ -1034,8 +1067,24 @@ impl Render for SettingsWindow {
                             }
                             row(id, name, None, label.into_any_element(), None, cx).into_any_element()
                         }
-                        Item::DefaultApps => row(id, "Default viewer", Some(if compact { "Choose types in Windows" } else { "Choose file types for Skyleaf in Windows" }.into()),
-                            button("settings-default", "Default apps…", item, cx).into_any_element(), None, cx).into_any_element(),
+                        Item::DefaultApps => {
+                            let hint = if self.general.defaults_error.is_some() { "Couldn’t open Default apps" }
+                                else if compact { "PDFs, photos and text files" }
+                                else { "Choose Skyleaf for PDFs, photos and text in Windows" };
+                            let label = if self.general.opening { "Opening…" } else { "Set defaults…" };
+                            row(id, "Default apps", Some(hint.into()),
+                                button("settings-default", label, item, cx).into_any_element(), None, cx).into_any_element()
+                        }
+                        Item::Reminders => {
+                            let open = self.general.reminders.is_some();
+                            let hint = if self.general.reminders_error.is_some() { "Couldn’t disable reminder" }
+                                else if open && !self.general.busy && self.general.entries().is_empty() { "No notes open at sign-in" }
+                                else if compact { "Saved note → Open at sign-in" }
+                                else { "In a saved note, choose ⋯ → Open at sign-in" };
+                            let label = if self.general.busy { "Updating…" } else if open { "Hide list" } else { "Show list" };
+                            row(id, "Startup reminders", Some(hint.into()),
+                                button("settings-reminders", label, item, cx).into_any_element(), None, cx).into_any_element()
+                        }
                         Item::DataFolder => {
                             // (the folder in the second line, the link to it on the right)
                             let path = std::env::var_os("APPDATA").map(|a| format!("{}\\Skyleaf", a.to_string_lossy())).unwrap_or_default();
@@ -1055,6 +1104,25 @@ impl Render for SettingsWindow {
                 })
                 .collect();
             body.push(card(rows).into_any_element());
+        }
+
+        // One scroll child per note keeps Tab navigation and Page Down usable
+        // even when the list is taller than the entire Settings window.
+        if self.tab == 0 {
+            for (i, (_, path)) in self.general.entries().iter().enumerate() {
+                let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                let item = Item::Reminder(i);
+                let row = div().id(("reminder", i)).h(px(row_height(0))).px(px(12.)).flex().items_center().gap(px(12.))
+                    .when(glyphs, |d| d.child(icon("document", 20., t.text2)))
+                    .child(div().flex_1().min_w_0().flex().flex_col()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_owned()))
+                        .child(div().text_size(px(12.5)).text_color(t.text2).truncate()
+                            .child(middle_elide(path, if compact { 32 } else { 50 }))))
+                    .tooltip(super::tip(path.clone(), &t))
+                    .child(button("stop-reminder", "Disable", item, cx)
+                        .tooltip(super::tip("Stop opening this note at sign-in. The file stays on disk.", &t)));
+                body.push(card(vec![row.into_any_element()]).into_any_element());
+            }
         }
 
         let close = ring(
@@ -1116,13 +1184,15 @@ impl Render for SettingsWindow {
                 div().absolute().left(px(side + PAD)).bottom(px(23.)).right(px(PAD + 108.))
                     .text_size(px(13.)).text_color(t.text2).truncate()
                     .child(match self.tab {
+                        0 if self.general.reminders.is_some() && !compact => "Notes open unpinned in the background at sign-in.",
+                        0 if self.general.reminders.is_some() => "Notes open in the background.",
                         0 => "Files opened together share a window.",
                         1 => if compact { "Drag a photo to move. Shift+drag pans." }
                         else { "In clean view, drag to move a photo. Shift+drag pans." },
                         2 if narrow => "Document zoom stays the same.",
                         2 => "Control size leaves document zoom unchanged.",
                         SHORTCUTS_TAB if height < H => "Use Page Up and Page Down to scroll.",
-                    SHORTCUTS_TAB => "Use ← and → to switch categories.",
+                        SHORTCUTS_TAB => "Use ← and → to switch categories.",
                         _ => "Settings are saved on this computer.",
                     })))
             .when(self.saved.is_some() || self.save_failed, |d| {
@@ -1193,6 +1263,9 @@ mod tests {
             }
         }
         assert_eq!(card_index(ABOUT_TAB, Item::CheckNow), Some(0));
+        assert_eq!(card_index(0, Item::Reminders), Some(cards(0).len() - 1));
+        assert_eq!(card_index(0, Item::Reminder(23)), Some(cards(0).len() + 23));
+        assert_eq!(card_index(1, Item::Reminder(0)), None);
     }
 
     #[test]

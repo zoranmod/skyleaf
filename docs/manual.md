@@ -11,16 +11,22 @@ larger page or photo needs more room. Maximizing the window keeps your saved pos
 
 ## Plain-text notes
 
-Press **Ctrl+N** or choose **New note** on the start screen or in the ⋯ menu. Each note opens in an independent window. You can close the PDF or photo and keep the note open.
+Press **Ctrl+N** or choose **New note** on the start screen or in the ⋯ menu. You can close the PDF or photo and keep the note open. In a note, **+** or **Ctrl+N** opens a new tab with the same window size, position and opacity.
 
-- Move to the top or bottom edge to show the controls. Drag the top margin to move the window. Press **Esc** to leave clean view or **Ctrl+Shift+F** to toggle it. **F10** opens the menu.
-- Click the pin or press **Ctrl+Shift+T** to keep a reminder above other windows. Drag the opacity slider from 50% to 100%. You can keep typing while the note is translucent. The slider affects this note only. **Ctrl+Shift+O** cycles opacity.
+- Move to the top or bottom edge to show the controls. Drag the top margin to move the window. Press **Esc** to leave clean view or **Ctrl+Shift+F** to toggle it. **F10** opens the menu. **F6** focuses the controls. Use **Tab** or **Shift+Tab** to move, **Enter** to activate, the arrow keys to adjust opacity and **Esc** to return to the editor.
+- **Ctrl+Tab** and **Ctrl+Shift+Tab** switch notes. Drag a tab out or press **Ctrl+Shift+N** to give it a window. Drag the detached title onto another note’s title bar to join them. Edges snap together as you move notes. Hold **Shift** to bypass edge snapping.
+- Click the pin or press **Ctrl+Shift+T** to keep a reminder above other windows. Drag the opacity slider from 50% to 100%. You can keep typing while the note is translucent. The slider affects every tab in the current note window. You can turn off the pin while keeping the same opacity. **Ctrl+Shift+O** cycles opacity.
 - Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Markdown stays plain text. Notes support UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file.
+- To dictate, put the caret in a note and click **Microphone → Start voice typing** or press **Win+H**. Wait until Windows shows **Listening**. Click the microphone on the Windows panel to stop. Stop before changing apps or tabs. Text entered this way uses the same undo and autosave features as typing.
+- [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc) uses online speech recognition. Windows manages the microphone and recognition model. Skyleaf does not receive or store the audio. Use **Win+Space** to switch input languages, or **Microphone → Language settings…** to add one. Windows 11 lists Croatian (Croatia) as supported. Recognition of Bosnian or Serbian using that setting can vary.
 - **Ctrl+Enter** adds a checkbox to a line. Press it again to check or uncheck the task. Markdown files use standard `- [ ]` and `- [x]` markers. Use **Ctrl+Z** to undo.
 - Clean notes use a softly blurred background where Windows supports it. The material refreshes after moving or resizing the note. OLED and disabled transparency effects use a solid background. A small dot indicates unsaved changes while controls are hidden.
 - **Ctrl+F** opens Find. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** goes back. **Esc** closes Find. **Ctrl++**, **Ctrl+−** and **Ctrl+0** change or reset the text size.
-- **Ctrl+S** saves. **F12** or **Ctrl+Shift+S** opens Save as. New notes use UTF-8. Skyleaf preserves the existing encoding and line endings. If another app changed the file, save a separate copy.
-- **Ctrl+W** closes a note. Skyleaf asks before discarding edits. Pinning lasts while the window is open. Save important reminders to disk before you leave.
+- Skyleaf saves after about 0.9 seconds without typing and before switching or closing a tab. **Editing an existing file updates that file automatically.** Untitled notes go to `%APPDATA%\Skyleaf\Drafts`. Use **⋯ → Open drafts…** to recover them. **Ctrl+S** gives a draft a name and location. **F12** or **Ctrl+Shift+S** saves a copy. The original draft stays available.
+- New notes use UTF-8. Existing files keep their encoding and line endings. If the original changed elsewhere, Skyleaf tries to keep your edits in a separate draft. Use **Save as** to choose a different file. If saving fails or a paste is incomplete, check the text and save before leaving.
+- **Ctrl+W** closes the active tab. **×** closes its window. Minimize hides the note in the Windows notification area. Click the Skyleaf Notes icon to restore it or right-click to choose a note or exit. If the tray is unavailable, each visible note window gets a taskbar button.
+- Use **⋯ → Open at sign-in** on up to 24 local notes. They reopen unpinned without requesting focus. Manage them in **Settings → General → Startup reminders → Show list**. Disabling a reminder leaves the file intact.
+- In the reader, **Settings → General → Default apps → Set defaults…** opens Windows Settings. Choose which supported PDFs, images and plain-text formats to open with Skyleaf.
 
 You can also run `skyleaf.exe --note` to open a blank note directly.
 

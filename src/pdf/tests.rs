@@ -113,6 +113,8 @@ fn finds_text_and_where_it_is() {
     let api = Api::load(&dll_dir()).expect("pdfium");
     let path = std::env::temp_dir().join(format!("skyleaf-text-test-{}.pdf", std::process::id()));
     std::fs::write(&path, text_pdf()).unwrap();
+    // A password containing NUL must never silently become "no password".
+    assert_eq!(Document::open(&api, &path, Some("ignored\0bad")).err(), Some(OpenError::Password));
     let mut doc = Document::open(&api, &path, None).expect("open");
     use crate::select::Caret;
     assert_eq!(doc.text_between(Caret { page: 0, pos: 0 }, Caret { page: 0, pos: 5 }), "Hello");
@@ -134,6 +136,27 @@ fn finds_text_and_where_it_is() {
 
 fn dll_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/pdfium")
+}
+
+#[test]
+fn a_worker_that_could_not_start_reports_errors_instead_of_queuing_requests() {
+    let (tx, rx) = flume::unbounded();
+    let state = State { unavailable: Some(tx), ..Default::default() };
+    let worker = Worker { shared: Arc::new((Mutex::new(state), Condvar::new())), rx };
+    worker.open(34, PathBuf::from("test.pdf"), Some("example".into()));
+    assert!(matches!(worker.rx.try_recv(), Ok(Msg::OpenFailed { doc: 34, error: OpenError::Worker, .. })));
+    assert!(worker.print_work(true, |_, _| Ok(())).try_recv().unwrap().is_err());
+    worker.with(|s| assert!(s.open.is_empty() && s.batch_print.is_empty()));
+}
+
+#[test]
+fn closing_a_tab_releases_queued_passwords_including_cloud_fetches() {
+    let worker = Worker { shared: Arc::new((Mutex::new(State::default()), Condvar::new())), rx: flume::unbounded().1 };
+    worker.open(1, PathBuf::from("test.pdf"), Some("example".into()));
+    worker.with(|s| { s.fetching.insert(2, Some(Zeroizing::new("example".into()))); });
+    worker.close(1);
+    worker.close(2);
+    worker.with(|s| assert!(s.open.is_empty() && s.fetching.is_empty()));
 }
 
 #[test]
@@ -199,6 +222,9 @@ fn bitmap_bounds_are_checked_before_rendering() {
     assert!(white_bitmap(0, 100).is_none());
     assert!(white_bitmap(65536, 65536).is_none());
     assert_eq!(white_bitmap(2, 1).unwrap(), [255; 8]);
+    assert!(worker::bitmap(2, 1, vec![0; 7]).is_none());
+    assert!(worker::bitmap(2, 1, vec![0; 9]).is_none());
+    assert!(worker::bitmap(2, 1, vec![0; 8]).is_some());
 }
 
 #[test]
@@ -323,6 +349,8 @@ mod password {
         assert_eq!(Document::open(&api, &path, None).err(), Some(OpenError::Password));
         assert_eq!(Document::open(&api, &path, Some("wrong")).err(), Some(OpenError::Password));
         let mut doc = Document::open(&api, &path, Some("skyleaf")).expect("opens with the password");
+        assert!(doc.password.is_none(), "ordinary PDFs do not retain the password");
+        assert!(doc.printable().is_some());
         let layer = doc.layer(0);
         let text: String = layer.chars.iter().collect();
         assert!(text.contains("Unlocked: Skyleaf"), "{text:?}");
@@ -335,6 +363,25 @@ mod password {
 mod links {
     use super::*;
     use crate::select::Target;
+
+    #[test]
+    fn caps_link_count_and_aggregate_url_bytes_per_page() {
+        let _one = super::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).unwrap();
+        let path = std::env::temp_dir().join(format!("skyleaf-links-{}.pdf", std::process::id()));
+        for (suffix, count) in [(0, MAX_LINKS + 5), (8192, 100)] {
+            let uri = format!("https://example.com/{}", "a".repeat(suffix));
+            let expected = count.min(MAX_LINKS).min(MAX_LINK_BYTES / uri.len());
+            let link = format!("<< /Subtype /Link /Rect [10 10 30 30] /A << /S /URI /URI ({uri}) >> >> ");
+            let page = format!("/MediaBox [0 0 200 100] /Annots [{}]", link.repeat(count));
+            std::fs::write(&path, tiny_pdf_with_boxes(&page)).unwrap();
+            let mut doc = Document::open(&api, &path, None).unwrap();
+            let layer = doc.layer(0);
+            assert_eq!(layer.links.len(), expected);
+            assert!(layer.links.iter().all(|l| matches!(&l.target, Target::Uri(u) if u == &uri)));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 
     /// tools/make_test_pdf.py writes target/testpdf/links.pdf: on page 1 a link to page 3 and a
     /// web address written in the text.
@@ -388,6 +435,20 @@ mod outlines {
 
 mod form {
     use super::*;
+
+    #[test]
+    fn form_print_snapshot_can_reopen_with_a_supplied_password() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/testpdf/form.pdf");
+        crate::pdf::tests::fixtures(&path);
+        let _one = super::PDFIUM.lock().unwrap_or_else(|e| e.into_inner());
+        let api = Api::load(&dll_dir()).unwrap();
+        // This fixture accepts any password. Exercise the same C buffer used for an encrypted form.
+        let mut doc = Document::open(&api, &path, Some("example")).unwrap();
+        assert_eq!(doc.password.as_ref().unwrap().as_slice(), b"example\0");
+        assert!(doc.printable().is_some());
+        doc.drop_print_copy();
+        assert!(doc.printable().is_some());
+    }
 
     /// form.pdf (tools/make_test_pdf.py): Name (text) at 140..420 × 118..138 pt from the top,
     /// Note (multi-line), "I agree" (check box), City (combo box).

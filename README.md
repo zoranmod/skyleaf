@@ -26,11 +26,11 @@ Free and open source. No account, no ads, nothing to install.</p>
 
 ### Keep a note beside your work
 
-Press **Ctrl+N** to start a note without leaving a document. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Each note opens in its own window.
+Press **Ctrl+N** to start a note without leaving a document. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Type or use the microphone button for [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc). Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Add tabs with **+**, drag a tab out to make a separate window or drop it on another note’s title to join it. Minimized notes stay in the notification area.
 
-![A pinned note with the opacity slider and editing controls visible](docs/images/skyleaf-notes.png)
+![Two note tabs with the microphone, pin and opacity slider visible](docs/images/skyleaf-notes.png)
 
-Open **.txt**, **.md** and **.log** files as plain text. Find with **Ctrl+F**, save with **Ctrl+S**, or save a copy with **F12**. [Read the notes guide](docs/manual.md#plain-text-notes).
+Open **.txt**, **.md** and **.log** files as plain text. Edits save automatically after a short pause. Use **⋯ → Open drafts** for untitled notes, **Ctrl+S** to name a draft and **F12** to save a copy. Enable **Open at sign-in** on individual reminders. Choose supported file types in **Settings → General → Set defaults**. [Read the notes guide](docs/manual.md#plain-text-notes).
 
 ### Clean view: just the page, just the photo
 

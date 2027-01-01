@@ -8,17 +8,42 @@ pub(super) struct Popup {
     pub(super) preview: Option<u8>,
 }
 
+/// A fixed square and half-diameter radius keep the thumb circular at any DPI.
+/// The surrounding track owns the larger pointer target, including the endpoints.
+pub(super) fn slider_knob(x: f32, y: f32, t: &Theme) -> Div {
+    const R: f32 = 8.;
+    div()
+        .absolute()
+        .left(px(x - R))
+        .top(px(y - R))
+        .size(px(R * 2.))
+        .rounded(px(R))
+        .bg(gpui::white())
+        .border_1()
+        .border_color(t.border_strong)
+}
+
 impl Reader {
     pub(super) fn corner_opacity(&self) -> bool {
         self.pinned && self.corner_controls() && self.win.0 >= self.grip_button() * 4. + 32.
     }
 
     pub(super) fn pin_percent(&self) -> u8 {
-        self.opacity.as_ref().and_then(|p| p.preview).unwrap_or(if self.settings.ghost {
-            self.settings.pin_opacity
-        } else {
-            100
-        })
+        self.opacity.as_ref().and_then(|p| p.preview).unwrap_or_else(|| self.saved_pin_percent())
+    }
+
+    pub(super) fn saved_pin_percent(&self) -> u8 {
+        if self.settings.ghost { self.settings.pin_opacity } else { 100 }
+    }
+
+    pub(super) fn apply_pin_opacity(&mut self, value: u8, cx: &mut Context<Self>) {
+        // A fully opaque reader no longer needs the pointer watcher. Keep
+        // the previous fade level so switching it back on restores the choice.
+        self.settings.ghost = value < 100;
+        if self.settings.ghost {
+            self.settings.pin_opacity = value;
+        }
+        self.sync_pin_fade(cx);
     }
 
     pub(super) fn show_opacity(&mut self, cx: &mut Context<Self>) {
@@ -72,9 +97,7 @@ impl Reader {
         let Some(p) = self.opacity.as_mut() else { return };
         let Some(value) = p.preview.take() else { return };
         p.until = Instant::now() + Duration::from_millis(850);
-        self.settings.pin_opacity = value;
-        self.settings.ghost = value < 100;
-        self.sync_pin_fade(cx);
+        self.apply_pin_opacity(value, cx);
         if !self.save_settings(cx) {
             self.show_error("Couldn’t save pinned opacity.".into(), cx);
         }
@@ -96,7 +119,7 @@ impl Reader {
         let left = x.max(8.);
         let y = if self.t.find.open { y + if self.grip_button_rows() > 0 { 86. } else { 52. } } else { y };
         let top = y.min((wh - 44.).max(0.));
-        let bd = self.panel_glass("opacity", (left, top, width, 40.), t);
+        let relief = self.relief();
         let percent = self.pin_percent();
         let start = if width >= 144. { 38. } else { 14. };
         let run = (width - start - 58.).max(1.);
@@ -139,8 +162,8 @@ impl Reader {
         )
         .absolute()
         .inset_0();
-        let rail = |width| div().absolute().left(px(start - 1.)).top(px(17.)).h(px(4.)).w(px(width)).rounded_full();
-        super::glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
+        let rail = |width| div().absolute().left(px(start)).top(px(18.)).h(px(4.)).w(px(width)).rounded_full();
+        div()
             .absolute()
             .left(px(left))
             .top(px(top))
@@ -160,26 +183,20 @@ impl Reader {
                 cx.listener(move |r, ev: &MouseDownEvent, w, cx| {
                     w.prevent_default();
                     cx.stop_propagation();
-                    r.preview_opacity(fraction(ev.position.x), cx);
+                    let x = f32::from(ev.position.x) - left - start;
+                    if (-10.0..=run + 10.0).contains(&x) {
+                        r.preview_opacity(fraction(ev.position.x), cx);
+                    }
                 }),
             )
             .child(capture)
             .when(width >= 144., |d| {
-                d.child(div().absolute().left(px(10.)).top(px(11.)).child(icon("fade", 16., t.text2)))
+                d.child(div().absolute().left(px(11.)).top(px(12.)).child(relief.sign("fade", 16., false, true, false)))
             })
-            .child(rail(run).bg(t.control_track()))
+            .child(div().absolute().left(px(start - 1.)).top(px(17.)).h(px(6.)).w(px(run + 2.)).rounded_full().bg(with_alpha(gpui::black(), 0.4)))
+            .child(rail(run).bg(gpui::rgb(0xd1d7df)))
             .child(rail(offset).bg(t.lit))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(start + offset - 8.))
-                    .top(px(12.))
-                    .size(px(14.))
-                    .rounded_full()
-                    .bg(gpui::white())
-                    .border_1()
-                    .border_color(t.border_strong),
-            )
+            .child(slider_knob(start + offset, 20., t))
             .child(
                 div()
                     .absolute()
@@ -188,10 +205,7 @@ impl Reader {
                     .bottom_0()
                     .flex()
                     .items_center()
-                    .font_family(NUM_FONT)
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(format!("{percent}%")),
+                    .child(relief.number(format!("{percent}%"), 12.5)),
             )
     }
 }

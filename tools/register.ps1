@@ -115,6 +115,12 @@ $textId = 'Skyleaf.Text'
 foreach ($ext in '.txt','.md','.log') { $associations[$ext] = $textId }
 
 if ($Remove) {
+    # Leave another copy's startup entry and the user's reminder files alone.
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $entry = Get-ItemPropertyValue -LiteralPath $runKey -Name 'Skyleaf Reminders' -ErrorAction SilentlyContinue
+    if ($entry -eq ('"{0}" --reminders' -f [IO.Path]::GetFullPath($Exe))) {
+        Remove-ItemProperty -LiteralPath $runKey -Name 'Skyleaf Reminders'
+    }
     Remove-Item "$classes\$textId" -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$classes\$progId" -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$classes\$imageId" -Recurse -ErrorAction SilentlyContinue

@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
+use zeroize::Zeroizing;
 
 mod api;
 mod blocks;
@@ -70,6 +71,7 @@ type FForm = *mut c_void;
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpenError {
     Engine(String),
+    Worker,
     File(String),
     NotPdf,
     Password,
@@ -81,7 +83,7 @@ impl OpenError {
     pub fn title(&self) -> &'static str {
         match self {
             OpenError::Password => "This PDF is protected with a password",
-            OpenError::Engine(_) => "Skyleaf can't read PDFs right now",
+            OpenError::Engine(_) | OpenError::Worker => "Skyleaf can't read PDFs right now",
             _ => "This file can't be opened",
         }
     }
@@ -89,6 +91,7 @@ impl OpenError {
     pub fn detail(&self) -> String {
         match self {
             OpenError::Engine(e) => format!("Its PDF engine is missing or damaged: {e}. Reinstalling Skyleaf should fix this."),
+            OpenError::Worker => "The PDF worker couldn't start. Close a few windows and reopen Skyleaf.".into(),
             OpenError::File(e) => format!("Windows couldn't read it: {e}"),
             OpenError::NotPdf => "It isn't a PDF, or the PDF is damaged.".into(),
             OpenError::Password => "It needs its password. Open it again to enter it.".into(),
@@ -133,7 +136,7 @@ pub struct Document<'api> {
     /// changed it meanwhile), and the password it opened with (a copy to print is opened with it).
     path: PathBuf,
     pub(crate) stamp: Option<crate::forms::FileStamp>,
-    password: Option<std::ffi::CString>,
+    password: Option<Zeroizing<Vec<u8>>>,
     /// A document with a form prints from a copy of itself in memory, its fields flattened into
     /// the pages as a printer gets them (fields marked not to print stay off paper).
     print_copy: Option<Box<Document<'api>>>,
@@ -153,12 +156,20 @@ const MAX_CHARS: i32 = 200_000;
 const TEXT_BUDGET: usize = 32 << 20;
 /// Longest web address or title taken from a file (bytes).
 const MAX_TEXT_BYTES: u64 = 16 * 1024;
+/// Per page, across both clickable annotations and URLs inferred from the text.
+const MAX_LINKS: usize = 4096;
+const MAX_LINK_BYTES: usize = 512 * 1024;
+const MAX_WEB_RECTS: i32 = 8192;
+const MAX_RECTS_PER_URL: i32 = 128;
 
-/// PDFium draws into this owned, opaque white BGRA buffer. Both the stride
-/// and the byte count must fit before handing it to native code.
-fn white_bitmap(w: i32, h: i32) -> Option<Vec<u8>> {
+/// Both the BGRA stride and total byte count must fit before handing them to native code.
+fn bitmap_len(w: i32, h: i32) -> Option<usize> {
     if w <= 0 || h <= 0 { return None; }
-    let bytes = w.checked_mul(4)?.checked_mul(h)? as usize;
+    Some(w.checked_mul(4)?.checked_mul(h)? as usize)
+}
+
+fn white_bitmap(w: i32, h: i32) -> Option<Vec<u8>> {
+    let bytes = bitmap_len(w, h)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(bytes).ok()?;
     pixels.resize(bytes, 255);
@@ -172,12 +183,21 @@ impl<'api> Document<'api> {
 
     /// `path`, already opened as `source`.
     pub fn load(api: &'api Api, path: &Path, source: Source, password: Option<&str>) -> Result<Self, OpenError> {
+        // PDFium takes a C string. Reject embedded NUL rather than retrying with no password.
+        if password.is_some_and(|s| s.as_bytes().contains(&0)) {
+            return Err(OpenError::Password);
+        }
+        let pw = password.map(|s| {
+            let mut bytes = Zeroizing::new(Vec::with_capacity(s.len() + 1));
+            bytes.extend_from_slice(s.as_bytes());
+            bytes.push(0);
+            bytes
+        });
         let Source { file, len, stamp } = source;
         let reader = Box::into_raw(Box::new(Reader { file, len, blocks: RefCell::default() }));
         let access = Box::into_raw(Box::new(FileAccess { len, get_block, param: reader as *mut c_void }));
         let input = Input::File { reader, access };
-        let pw = password.and_then(|p| std::ffi::CString::new(p).ok());
-        let raw = unsafe { (api.load_custom)(access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())) };
+        let raw = unsafe { (api.load_custom)(access, pw.as_ref().map_or(std::ptr::null(), |p| p.as_ptr().cast())) };
         if raw.is_null() {
             let error = unsafe { (api.last_error)() };
             return Err(match error {
@@ -200,7 +220,6 @@ impl<'api> Document<'api> {
         }
         doc.path = path.to_path_buf();
         doc.stamp = stamp;
-        doc.password = pw;
         // Signature fields live in an AcroForm. Skip the extra traversal for
         // ordinary PDFs and keep the worker-side check at mutation time.
         let form_type = unsafe { (api.form_type)(raw) };
@@ -215,6 +234,8 @@ impl<'api> Document<'api> {
                     // (#4a90ff, written as Windows colours are: 0x00BBGGRR)
                     unsafe { (api.form_hl_color)(form, 0, 0x00FF904A) };
                     doc.form = form;
+                    // Only fillable documents reopen a separate print snapshot.
+                    doc.password = pw;
                     doc.form_info = Some(Box::into_raw(info));
                     doc.forms = 1;
                 }
@@ -273,7 +294,7 @@ impl<'api> Document<'api> {
             let ok = unsafe { (api.save_copy)(self.raw, &mut w as *mut MemWriter as *mut c_void, 1) } != 0;
             if ok && !w.failed && !w.out.is_empty() {
                 let data = w.out;
-                let pw = self.password.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+                let pw = self.password.as_ref().map_or(std::ptr::null(), |p| p.as_ptr().cast());
                 let raw = unsafe { (api.load_mem)(data.as_ptr() as *const c_void, data.len(), pw) };
                 if !raw.is_null() {
                     let copy = Self::from_raw(api, raw, Input::Snapshot { _bytes: data }, self.pages.clone());
@@ -505,8 +526,11 @@ impl<'api> Document<'api> {
                 (dx as f32 / sx as f32, dy as f32 / sy as f32)
             };
             let mut out = HitRects::with_capacity(hits.len());
+            // Search matches never overlap. At most one box per character is needed.
+            let mut rects_left = MAX_CHARS;
             for &(start, len) in hits {
-                let n = (api.text_count_rects)(tp, start as i32, len as i32).max(0);
+                let n = (api.text_count_rects)(tp, start as i32, len as i32).clamp(0, rects_left);
+                rects_left -= n;
                 out.push((0..n).filter_map(|i| {
                     let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
                     if (api.text_rect)(tp, i, &mut l, &mut t, &mut r, &mut b) == 0 {
@@ -553,7 +577,12 @@ impl<'api> Document<'api> {
             // link annotations
             let mut pos = 0i32;
             let mut link: FLink = std::ptr::null_mut();
-            while (api.link_enumerate)(p, &mut pos, &mut link) != 0 && !link.is_null() {
+            let mut bytes_left = MAX_LINK_BYTES;
+            for _ in 0..MAX_LINKS {
+                let before = pos;
+                if (api.link_enumerate)(p, &mut pos, &mut link) == 0 || link.is_null() || pos <= before {
+                    break;
+                }
                 let mut r = RectF::default();
                 if (api.link_rect)(link, &mut r) == 0 {
                     continue;
@@ -566,16 +595,22 @@ impl<'api> Document<'api> {
                             1 => dest_target((api.action_dest)(raw, action)),
                             3 => {
                                 let n = (api.action_uri)(raw, action, std::ptr::null_mut(), 0);
-                                let n = if n as u64 > MAX_TEXT_BYTES { 0 } else { n };
+                                if n <= 1 || n as u64 > MAX_TEXT_BYTES || n as usize > bytes_left {
+                                    continue;
+                                }
                                 let mut buf = vec![0u8; n as usize];
-                                if n > 0 {
-                                    (api.action_uri)(raw, action, buf.as_mut_ptr() as *mut c_void, n);
+                                if (api.action_uri)(raw, action, buf.as_mut_ptr() as *mut c_void, n) != n {
+                                    continue;
                                 }
                                 while buf.last() == Some(&0) {
                                     buf.pop();
                                 }
                                 let uri = String::from_utf8_lossy(&buf).trim().to_string();
-                                (!uri.is_empty()).then_some(Target::Uri(uri))
+                                if uri.is_empty() || uri.contains('\0') || uri.len() > bytes_left {
+                                    continue;
+                                }
+                                bytes_left -= uri.len();
+                                Some(Target::Uri(uri))
                             }
                             _ => None,
                         };
@@ -615,7 +650,8 @@ impl<'api> Document<'api> {
             if tp.is_null() {
                 return layer;
             }
-            let n = (api.text_count)(tp).clamp(0, MAX_CHARS);
+            let chars = (api.text_count)(tp);
+            let n = chars.clamp(0, MAX_CHARS);
             layer.boxes.reserve(n as usize);
             layer.chars = crate::select::decode_units(n as usize, |i| (api.text_unicode)(tp, i as i32)).collect();
             for i in 0..n {
@@ -624,26 +660,37 @@ impl<'api> Document<'api> {
                 layer.boxes.push(if ok { rect(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64) } else { [0.0; 4] });
             }
             // web addresses written in the text
-            let web = (api.web_load)(tp);
+            let remaining = (MAX_LINKS - layer.links.len()) as i32;
+            let web = if remaining > 0 && bytes_left > 0 && (1..=MAX_CHARS).contains(&chars) {
+                (api.web_load)(tp)
+            } else {
+                std::ptr::null_mut()
+            };
             if !web.is_null() {
-                for k in 0..(api.web_count)(web) {
+                let mut rects_left = MAX_WEB_RECTS;
+                for k in 0..(api.web_count)(web).clamp(0, remaining) {
+                    if rects_left == 0 || bytes_left == 0 { break; }
                     let len = (api.web_url)(web, k, std::ptr::null_mut(), 0);
-                    if len <= 1 || len as u64 > MAX_TEXT_BYTES / 2 {
+                    if len <= 1 || len as u64 > MAX_TEXT_BYTES / 2 || (len - 1) as usize > bytes_left {
                         continue;
                     }
                     let mut buf = vec![0u16; len as usize];
-                    (api.web_url)(web, k, buf.as_mut_ptr(), len);
+                    if (api.web_url)(web, k, buf.as_mut_ptr(), len) != len { continue; }
                     while buf.last() == Some(&0) {
                         buf.pop();
                     }
                     let url = String::from_utf16_lossy(&buf);
-                    let rects: Vec<[f32; 4]> = (0..(api.web_count_rects)(web, k))
+                    if url.is_empty() || url.contains('\0') || url.len() > bytes_left { continue; }
+                    let count = (api.web_count_rects)(web, k).clamp(0, MAX_RECTS_PER_URL.min(rects_left));
+                    rects_left -= count;
+                    let rects: Vec<[f32; 4]> = (0..count)
                         .filter_map(|j| {
                             let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
                             ((api.web_rect)(web, k, j, &mut l, &mut t, &mut r, &mut b) != 0).then(|| rect(l, t, r, b))
                         })
                         .collect();
                     if !rects.is_empty() {
+                        bytes_left -= url.len();
                         layer.links.push(Link { rects, target: Target::Uri(url) });
                     }
                 }

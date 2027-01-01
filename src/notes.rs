@@ -1,13 +1,22 @@
-//! One plain-text note per process, independent of PDFium and the reader's lifetime.
-//! The thread owns exactly one editor. No Rust pointers escape into HWND user data.
+//! Each tab owns its native editor and undo history for its entire life.
+//! The UI thread switches and groups windows without copying their text.
+mod autosave;
+mod reminders;
+mod scroll;
+mod tabs;
+mod tray;
+mod voice;
+pub use reminders::{reminders, remove_reminder, restore};
+use std::rc::Rc;
 mod chrome;
 mod find;
+mod glyph;
 mod material;
 mod storage;
 mod tasks;
 
 use crate::theme::{self, Kind, tokens};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use storage::Document;
 use windows::Win32::Foundation::*;
@@ -39,6 +48,15 @@ const PREV: usize = 115;
 const NEXT: usize = 116;
 const DISMISS: usize = 117;
 const TASK: usize = 118;
+const REMINDER: usize = 119;
+const DETACH: usize = 120;
+const NEXT_TAB: usize = 121;
+const CLOSE_TAB: usize = 122;
+const DRAFTS: usize = 123;
+const VOICE: usize = 124;
+const SPEAK: usize = 125;
+const LANGUAGES: usize = 126;
+const AUTOSAVE: usize = 304;
 const EDIT: usize = 200;
 const QUERY: usize = 201;
 const CLASS: PCWSTR = w!("SkyleafNote");
@@ -89,41 +107,64 @@ struct Note {
     revealed: Cell<bool>,
     zoom: Cell<i32>,
     dirty: Cell<bool>,
+    auto_blocked: Cell<bool>,
+    tab_delta: Cell<i32>,
     modal: Cell<bool>,
     hover: Cell<usize>,
     pressed: Cell<usize>,
+    scroll: scroll::Scroll,
+    key_focus: Cell<usize>,
+    draft_saved: Cell<bool>,
+    recovery: RefCell<Option<(PathBuf, Document)>>,
+    group: Cell<usize>,
+    selected: Cell<bool>,
+    drag: Cell<Option<tabs::Drag>>,
+    moving: Cell<bool>,
+    untitled: usize,
 }
 
-thread_local! { static NOTE: OnceCell<Note> = const { OnceCell::new() }; }
+thread_local! {
+    // Clone the Rc before calling Windows: messages may run nested event loops.
+    static WINDOWS: RefCell<Vec<Rc<Note>>> = const { RefCell::new(Vec::new()) };
+}
 
+fn all() -> Vec<Rc<Note>> {
+    WINDOWS.with(|list| list.borrow().clone())
+}
+
+fn lookup(hwnd: HWND) -> Option<Rc<Note>> {
+    WINDOWS.with(|list| list.borrow().iter().find(|n| n.hwnd == hwnd || n.edit == hwnd || n.find == hwnd).cloned())
+}
+
+pub fn report(reason: &str) {
+    error(None, reason);
+}
 pub fn run(path: Option<PathBuf>) {
+    run_files(path.into_iter().collect(), false);
+}
+
+pub fn run_files(mut paths: Vec<PathBuf>, startup: bool) {
     let _com = crate::dialog::ComScope::new();
-    let doc = match path.as_deref() {
-        Some(path) => match Document::load(path) {
-            Ok(doc) => doc,
-            Err(e) => {
-                error(None, &e);
-                return;
-            }
-        },
-        None => Document::blank(),
+    let requests = match crate::ipc::start_notes(&mut paths, startup) {
+        crate::ipc::Start::Forwarded => return,
+        crate::ipc::Start::First(rx) => Some(rx),
+        crate::ipc::Start::Alone => None,
     };
-    if let Err(e) = start(path, doc) {
+    if let Err(e) = run_loop(paths, startup, requests)
+        && !startup
+    {
         error(None, &e);
     }
+    tray::shutdown();
 }
 
-fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
-    let prefs = crate::settings::Settings::load();
-    let kind = theme::kind_for(prefs.theme, crate::backdrop::system_light());
-    let palette = match kind {
-        Kind::Light => tokens::LIGHT,
-        Kind::Dark => tokens::DARK,
-        Kind::Oled => tokens::OLED,
-    };
+fn run_loop(
+    paths: Vec<PathBuf>,
+    startup: bool,
+    requests: Option<flume::Receiver<crate::ipc::Request>>,
+) -> Result<(), String> {
     let failed = |e: windows::core::Error| format!("Couldn’t start the text editor.\n\n{e}");
     unsafe {
-        // Keep the registered control class loaded for this process's lifetime.
         LoadLibraryExW(w!("msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(failed)?;
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
         let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).map_err(failed)?;
@@ -138,9 +179,78 @@ fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
         if RegisterClassW(&class) == 0 {
             return Err("Couldn’t create a note window.".into());
         }
+        tray::init(icon);
+        let mut active: Option<Rc<Note>> = None;
+        for path in if paths.is_empty() { vec![None] } else { paths.into_iter().map(Some).collect() } {
+            match create(path, active.as_deref(), startup) {
+                Ok(n) => {
+                    if !startup {
+                        active = Some(n);
+                    }
+                }
+                Err(reason) => {
+                    if !startup {
+                        error(None, &reason);
+                    }
+                }
+            }
+        }
+        if all().is_empty() {
+            return Ok(());
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if let Some(rx) = &requests {
+                while let Ok(p) = rx.try_recv() {
+                    if let Err(e) = create(p, None, false) {
+                        error(None, &e);
+                    }
+                }
+            }
+            if let Some(n) = lookup(msg.hwnd)
+                && n.key_message(&msg)
+            {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result<Rc<Note>, String> {
+    if let Some(p) = path.as_ref() {
+        if !is_text(p) {
+            return Err("Open a .txt, .md or .log file.".into());
+        }
+        if let Some(open) =
+            all().into_iter().find(|n| n.path.borrow().as_ref().is_some_and(|other| crate::forms::same_path(p, other)))
+        {
+            if !startup {
+                open.activate_tab();
+            }
+            return Ok(open);
+        }
+    }
+    let doc = match path.as_deref() {
+        Some(p) => Document::load(p)?,
+        None => Document::blank(),
+    };
+    let prefs = crate::settings::Settings::load();
+    let kind = theme::kind_for(prefs.theme, crate::backdrop::system_light());
+    let palette = match kind {
+        Kind::Light => tokens::LIGHT,
+        Kind::Dark => tokens::DARK,
+        Kind::Oled => tokens::OLED,
+    };
+    let failed = |e: windows::core::Error| format!("Couldn’t create the text editor.\n\n{e}");
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
+        let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).map_err(failed)?;
         let glass = crate::backdrop::transparency_on() && kind != Kind::Oled;
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            if tray::active() { WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW },
             CLASS,
             w!("Skyleaf Notes"),
             WS_OVERLAPPEDWINDOW | if glass { WINDOW_STYLE(0) } else { WS_CLIPCHILDREN },
@@ -154,13 +264,13 @@ fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
             None,
         )
         .map_err(failed)?;
+        let guard = Pending(hwnd);
         let edit = CreateWindowExW(
             if glass { WS_EX_TRANSPARENT } else { WINDOW_EX_STYLE::default() },
             MSFTEDIT_CLASS,
             w!(""),
             WS_CHILD
                 | WS_VISIBLE
-                | WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32),
             0,
@@ -173,6 +283,9 @@ fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
             None,
         )
         .map_err(failed)?;
+        if !scroll::attach(edit) {
+            return Err("Couldn’t start note scrolling.".into());
+        }
         let find = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             MSFTEDIT_CLASS,
@@ -188,6 +301,7 @@ fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
             None,
         )
         .map_err(failed)?;
+        let path_is_none = path.is_none();
         let note = Note {
             find,
             finding: Cell::new(false),
@@ -209,72 +323,134 @@ fn start(path: Option<PathBuf>, doc: Document) -> Result<(), String> {
             revealed: Cell::new(false),
             zoom: Cell::new(100),
             dirty: Cell::new(false),
+            auto_blocked: Cell::new(false),
+            tab_delta: Cell::new(0),
             modal: Cell::new(false),
             hover: Cell::new(0),
             pressed: Cell::new(0),
+            scroll: Default::default(),
+            key_focus: Cell::new(0),
+            draft_saved: Cell::new(false),
+            recovery: RefCell::new(None),
+            group: Cell::new(tabs::new_id()),
+            selected: Cell::new(true),
+            drag: Cell::new(None),
+            moving: Cell::new(false),
+            untitled: if path_is_none { tabs::next_title() } else { 0 },
         };
+        let note = Rc::new(note);
         note.init_text()?;
         note.title();
-        NOTE.with(|n| {
-            let _ = n.set(note);
-        });
+        WINDOWS.with(|ns| ns.borrow_mut().push(note.clone()));
+        std::mem::forget(guard);
         chrome::place(hwnd, kind);
         let _ = KillTimer(Some(hwnd), REFRESH_GLASS);
-        NOTE.with(|n| {
-            if let Some(n) = n.get() {
-                n.refresh_paper();
+        if let Some(parent) = parent {
+            note.join(parent);
+        } else {
+            note.restore_state();
+            note.refresh_paper();
+            let _ = ShowWindow(hwnd, if startup { SW_SHOWNOACTIVATE } else { SW_SHOW });
+            if !startup {
+                let _ = SetFocus(Some(edit));
+                note.reveal();
             }
-        });
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetFocus(Some(edit));
-        NOTE.with(|n| {
-            if let Some(n) = n.get() {
-                n.reveal();
-            }
-        });
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.hwnd == edit && matches!(msg.message, WM_CHAR | WM_PASTE | WM_CUT) {
-                NOTE.with(|n| {
-                    if let Some(n) = n.get() {
-                        n.hide_tools();
-                    }
-                });
-            }
-            if (msg.message == WM_KEYDOWN || (msg.message == WM_SYSKEYDOWN && msg.wParam.0 == 0x79))
-                && (msg.hwnd == edit || msg.hwnd == hwnd || msg.hwnd == find)
-            {
-                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                if GetKeyState(VK_MENU.0 as i32) >= 0 {
-                    let cmd = if msg.wParam.0 == 0x1b {
-                        NOTE.with(|n| match n.get() {
-                            Some(n) if n.finding.get() => DISMISS,
-                            Some(n) if n.clean.get() => CLEAN,
-                            _ => 0,
-                        })
-                    } else if msg.hwnd == find && msg.wParam.0 == 0x0d {
-                        if shift { PREV } else { NEXT }
-                    } else {
-                        shortcut(msg.wParam.0, ctrl, shift)
-                    };
-                    if cmd != 0 {
-                        if msg.lParam.0 & (1 << 30) == 0 || matches!(cmd, BIGGER | SMALLER) {
-                            NOTE.with(|n| {
-                                if let Some(n) = n.get() {
-                                    n.command(cmd);
-                                }
-                            });
-                        }
-                        continue;
-                    }
-                }
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        }
+        Ok(note)
+    }
+}
+
+// Release partially constructed windows when a child creation fails.
+struct Pending(HWND);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
         }
     }
-    Ok(())
+}
+
+impl Note {
+    fn key_message(&self, msg: &MSG) -> bool {
+        if self.modal.get() {
+            return false;
+        }
+        if msg.hwnd == self.edit && matches!(msg.message, WM_CHAR | WM_PASTE | WM_CUT) {
+            self.hide_tools();
+        }
+        if msg.message != WM_KEYDOWN && !(msg.message == WM_SYSKEYDOWN && msg.wParam.0 == 0x79) {
+            return false;
+        }
+        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
+        if down(VK_MENU) {
+            return false;
+        }
+        let (key, ctrl, shift) = (msg.wParam.0, down(VK_CONTROL), down(VK_SHIFT));
+        let repeated = msg.lParam.0 & (1 << 30) != 0;
+        let focus = self.key_focus.get();
+        if key == 0x75 || focus != 0 && !ctrl {
+            if focus != 0 && matches!(key, 0x1b | 0x75) {
+                self.key_focus.set(0);
+                self.repaint();
+                unsafe {
+                    let _ = SetFocus(Some(self.edit));
+                }
+            } else if key == 0x75 || key == 9 || matches!(key, 0x25 | 0x27) && focus != OPACITY {
+                self.reveal();
+                let ids = self.toolbar_order();
+                if !ids.is_empty() {
+                    let i = ids.iter().position(|&x| x == focus);
+                    let prev = shift || key == 0x25;
+                    let next = i.map_or(if prev { ids.len() - 1 } else { 0 }, |i| {
+                        if prev { (i + ids.len() - 1) % ids.len() } else { (i + 1) % ids.len() }
+                    });
+                    self.key_focus.set(ids[next]);
+                    self.repaint();
+                }
+            } else if focus == OPACITY && matches!(key, 0x25 | 0x27 | 0x24 | 0x23) {
+                self.change_opacity(match key {
+                    0x25 => self.alpha.get().saturating_sub(5).max(50),
+                    0x27 => (self.alpha.get() + 5).min(100),
+                    0x24 => 50,
+                    _ => 100,
+                });
+                self.repaint();
+                self.remember();
+            } else if matches!(key, 13 | 32) && !repeated {
+                self.key_focus.set(0);
+                self.command(focus);
+            } else if !matches!(key, 0x10 | 0x11 | 0x12) {
+                self.key_focus.set(0);
+                self.repaint();
+                return false;
+            }
+            return true;
+        }
+        if ctrl && key == 9 {
+            self.next_tab(shift);
+            return true;
+        }
+        let cmd = if key == 0x1b {
+            if self.finding.get() {
+                DISMISS
+            } else if self.clean.get() {
+                CLEAN
+            } else {
+                0
+            }
+        } else if msg.hwnd == self.find && key == 13 {
+            if shift { PREV } else { NEXT }
+        } else {
+            shortcut(key, ctrl, shift)
+        };
+        if cmd == 0 {
+            return false;
+        }
+        if !repeated || matches!(cmd, BIGGER | SMALLER) {
+            self.command(cmd);
+        }
+        true
+    }
 }
 
 fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
@@ -284,13 +460,14 @@ fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
         (false, false, 0x72) => NEXT,
         (false, true, 0x72) => PREV,
         (true, false, 0x4e) => NEW,
+        (true, true, 0x4e) => DETACH,
         (true, false, 0x4f) => OPEN,
         (true, false, 0x53) => SAVE,
         (true, true, 0x53) | (false, false, 0x7b) => SAVE_AS,
         (true, true, 0x54) => PIN,
         (true, true, 0x46) => CLEAN,
         (true, true, 0x4f) => OPACITY,
-        (true, false, 0x57) => CLOSE,
+        (true, false, 0x57) => CLOSE_TAB,
         (false, false, 0x79) => MORE,
         (true, _, 0xbb | 0x6b) => BIGGER,
         (true, _, 0xbd | 0x6d) => SMALLER,
@@ -308,7 +485,7 @@ impl Note {
         if self.send(EM_SETTEXTMODE, TM_PLAINTEXT.0 as usize, 0) != 0 {
             return Err("Windows couldn’t enable plain text editing.".into());
         }
-        self.send(EM_EXLIMITTEXT, 0, 8 * 1024 * 1024);
+        self.send(EM_EXLIMITTEXT, 0, storage::MAX_BYTES as isize);
         self.send(EM_SETBKGNDCOLOR, 0, chrome::rgb(self.palette.surface).0 as isize);
         let mut format = CHARFORMATW {
             cbSize: size_of::<CHARFORMATW>() as u32,
@@ -351,14 +528,14 @@ impl Note {
         self.send(EM_SETSEL, 0, 0);
         self.send(EM_EMPTYUNDOBUFFER, 0, 0);
         self.send(EM_SETMODIFY, 0, 0);
-        self.send(EM_SETEVENTMASK, 0, ENM_CHANGE as isize);
+        self.send(EM_SETEVENTMASK, 0, (ENM_CHANGE | ENM_SCROLL) as isize);
         Ok(())
     }
 
     fn text(&self) -> Result<String, String> {
         let length = GETTEXTLENGTHEX { flags: GTL_PRECISE | GTL_NUMCHARS, codepage: 1200 };
         let n = self.send(EM_GETTEXTLENGTHEX, &length as *const _ as usize, 0);
-        if !(0..=8 * 1024 * 1024).contains(&n) {
+        if !(0..=storage::MAX_BYTES as isize).contains(&n) {
             return Err("Couldn’t read the full note.".into());
         }
         let mut buf = vec![0u16; n as usize + 1];
@@ -373,11 +550,13 @@ impl Note {
     }
 
     fn name(&self) -> String {
-        self.path
-            .borrow()
-            .as_deref()
-            .and_then(Path::file_name)
-            .map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().into_owned())
+        if self.draft_saved.get() {
+            return format!("Note {}", self.untitled);
+        }
+        self.path.borrow().as_deref().and_then(Path::file_name).map_or_else(
+            || if self.untitled <= 1 { "Untitled".into() } else { format!("Untitled {}", self.untitled) },
+            |n| n.to_string_lossy().into_owned(),
+        )
     }
 
     fn title(&self) {
@@ -391,6 +570,7 @@ impl Note {
 
     fn save(&self, choose: bool) -> bool {
         let mut path = self.path.borrow().clone();
+        let choose = choose || self.recovery.borrow().is_some();
         let text = match self.text() {
             Ok(text) => text,
             Err(e) => {
@@ -405,7 +585,13 @@ impl Note {
             self.doc.borrow_mut().save(file, &text)
         } else {
             let folder = path.as_deref().and_then(Path::parent).unwrap_or(Path::new(""));
-            let name = if path.is_some() { self.name() } else { "Note.txt".into() };
+            let name = if self.draft_saved.get() {
+                format!("{}.txt", self.name())
+            } else if path.is_some() {
+                self.name()
+            } else {
+                "Note.txt".into()
+            };
             let Some(crate::forms::SaveTarget::Chosen { path: dest, expected }) =
                 crate::dialog::save_text(self.hwnd.0 as isize, folder, &name)
             else {
@@ -423,14 +609,27 @@ impl Note {
             error(Some(self.hwnd), &e);
             return false;
         }
-        self.path.replace(path);
+        let previous = self.path.replace(path);
+        if self.draft_saved.get()
+            && let Some(old) = previous
+            && let Some(new) = self.path.borrow().clone()
+            && !crate::forms::same_path(&old, &new)
+        {
+            if let Err(e) = self.move_draft_reminder(&old, new) {
+                error(Some(self.hwnd), &e);
+            }
+        }
+        self.auto_blocked.set(false);
+        self.draft_saved.set(false);
+        self.recovery.take();
         self.send(EM_SETMODIFY, 0, 0);
         self.dirty.set(false);
         self.title();
         true
     }
 
-    fn close(&self) {
+    fn confirm_close(&self) -> bool {
+        self.flush_note(false);
         let changed = self.dirty.get() && !self.text().is_ok_and(|s| s == self.doc.borrow().text);
         let discard = if changed {
             let prompt = format!("Save changes to {}?", self.name());
@@ -449,11 +648,7 @@ impl Note {
         } else {
             true
         };
-        if discard {
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
+        discard
     }
 
     fn change_opacity(&self, amount: u8) {
@@ -476,45 +671,74 @@ impl Note {
         }
     }
 
+    /// A frame returning from a hidden tab can accept HWND_TOPMOST without
+    /// gaining WS_EX_TOPMOST. Reset that stale order once and check the HWND.
+    fn set_pin(&self, on: bool) -> bool {
+        let topmost = || unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
+        let order = |z| unsafe {
+            SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok()
+        };
+        if topmost() != on {
+            if on {
+                if order(HWND_TOPMOST) && !topmost() && order(HWND_NOTOPMOST) {
+                    order(HWND_TOPMOST);
+                }
+            } else {
+                order(HWND_NOTOPMOST);
+            }
+        }
+        self.pinned.set(topmost());
+        self.pinned.get() == on
+    }
+
     fn command(&self, id: usize) {
         if self.modal.replace(true) {
             return;
         }
+        self.key_focus.set(0);
         self.pin_notice.set(false);
         if id != CLOSE {
             self.reveal();
         }
         match id {
             NEW => {
-                if let Err(e) = launch(None) {
+                if let Err(e) = create(None, Some(self), false) {
                     error(Some(self.hwnd), &e);
                 }
             }
-            OPEN => {
-                if let Some(path) = crate::dialog::open_text(self.hwnd.0 as isize)
-                    && let Err(e) = launch(Some(&path))
+            OPEN | DRAFTS => {
+                let path = if id == DRAFTS {
+                    autosave::draft_folder().and_then(|p| crate::dialog::drafts(self.hwnd.0 as isize, &p))
+                } else {
+                    crate::dialog::open_text(self.hwnd.0 as isize)
+                };
+                if let Some(path) = path
+                    && let Err(e) = create(Some(path), Some(self), false)
                 {
                     error(Some(self.hwnd), &e);
                 }
             }
+            VOICE => self.voice_typing(),
+            DETACH => self.detach(None),
+            NEXT_TAB => self.next_tab(false),
+            REMINDER => {
+                if let Err(e) = self.toggle_reminder() {
+                    error(Some(self.hwnd), &e);
+                }
+            }
+            CLOSE_TAB => self.close_tabs(false),
             SAVE | SAVE_AS => {
-                self.save(id == SAVE_AS);
+                self.save(id == SAVE_AS || self.draft_saved.get());
             }
             PIN => {
                 let on = !self.pinned.get();
-                let z = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                if unsafe { SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }
-                    .is_ok()
-                {
-                    self.pinned.set(on);
+                if self.set_pin(on) {
                     self.pin_notice.set(self.clean.get());
-                    self.change_opacity(if on && self.alpha.get() != 100 {
-                        self.alpha.get()
-                    } else if on {
-                        self.pin_alpha.get()
-                    } else {
-                        100
-                    });
+                    if on && self.alpha.get() == 100 {
+                        self.change_opacity(self.pin_alpha.get());
+                    }
+                } else {
+                    error(Some(self.hwnd), "Windows couldn’t change Always on top. Try again.");
                 }
             }
             OPACITY => self.change_opacity(if self.alpha.get() <= 50 { 100 } else { self.alpha.get() - 10 }),
@@ -528,9 +752,9 @@ impl Note {
             TASK => self.toggle_task(),
             NEXT | PREV => self.find_match(id == PREV, false),
             DISMISS => self.show_find(false),
-            CLOSE => self.close(),
+            CLOSE => self.close_tabs(true),
             MINIMIZE => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                let _ = ShowWindow(self.hwnd, if tray::active() { SW_HIDE } else { SW_MINIMIZE });
             },
             MORE => {
                 self.reveal();
@@ -555,6 +779,9 @@ impl Note {
             _ => {}
         }
         self.modal.set(false);
+        if matches!(id, PIN | CLEAN | OPACITY | BIGGER | SMALLER | RESET) {
+            self.remember();
+        }
         if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
             self.repaint();
         }
@@ -574,20 +801,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         return LRESULT(0);
     }
-    let handled = NOTE.with(|n| n.get().filter(|n| n.hwnd == hwnd).and_then(|n| n.handle(msg, w, l)));
+    let handled = lookup(hwnd).filter(|n| n.hwnd == hwnd).and_then(|n| n.handle(msg, w, l));
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
 impl Note {
     fn handle(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        if self.tab_event(msg, w, l) || self.scroll_event(msg, w, l) {
+            return Some(LRESULT((msg == WM_MOVING) as isize));
+        }
         let hwnd = self.hwnd;
         let point = || POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         unsafe {
             match msg {
+                WM_MEASUREITEM | WM_DRAWITEM => return self.menu_item_message(msg, w, l),
+                WM_TIMER if w.0 == AUTOSAVE => {
+                    if !self.modal.get() {
+                        self.flush_note(true);
+                    }
+                }
+                WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize && tray::active() => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 WM_NCHITTEST => {
                     let mut pt = point();
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    return Some(LRESULT(self.hit(pt) as isize));
+                    let hit = self.hit(pt);
+                    return Some(LRESULT(
+                        if hit == HTCAPTION && self.hit_tab(pt).is_some() { HTCLIENT } else { hit } as isize
+                    ));
                 }
                 WM_GETMINMAXINFO => {
                     let min = &mut *(l.0 as *mut MINMAXINFO);
@@ -609,18 +851,20 @@ impl Note {
                 WM_SIZE if w.0 != SIZE_MINIMIZED as usize => self.layout(),
                 WM_WINDOWPOSCHANGED if self.glass && self.clean.get() => {
                     let pos = &*(l.0 as *const WINDOWPOS);
-                    if !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool() {
+                    if self.selected.get() && !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool()
+                    {
                         SetTimer(Some(hwnd), REFRESH_GLASS, 190, None);
                     }
                     return None;
                 }
                 WM_TIMER if w.0 == REFRESH_GLASS => {
                     let _ = KillTimer(Some(hwnd), REFRESH_GLASS);
-                    if !IsIconic(hwnd).as_bool() {
+                    if self.selected.get() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
                         self.refresh_paper();
                     }
                 }
                 WM_SETFOCUS => {
+                    tray::focused(self.hwnd);
                     let _ = SetFocus(Some(self.edit));
                 }
                 WM_CONTEXTMENU if w.0 == self.edit.0 as usize => {
@@ -654,7 +898,11 @@ impl Note {
                     if self.pin_notice.replace(false) {
                         self.repaint();
                     }
-                    if self.pressed.get() == 0 && !self.modal.get() {
+                    if self.pressed.get() == 0
+                        && self.key_focus.get() == 0
+                        && self.drag.get().is_none()
+                        && !self.modal.get()
+                    {
                         let mut p = POINT::default();
                         let _ = GetCursorPos(&mut p);
                         let _ = ScreenToClient(hwnd, &mut p);
@@ -688,6 +936,7 @@ impl Note {
                     self.repaint();
                 }
                 WM_LBUTTONDOWN => {
+                    self.key_focus.set(0);
                     let id = if self.tools_visible() {
                         self.button_at(point())
                     } else {
@@ -712,6 +961,7 @@ impl Note {
                     }
                     if id == OPACITY {
                         self.slide(point().x);
+                        self.remember();
                     } else if id != 0 && id == self.button_at(point()) {
                         self.command(id);
                     }
@@ -723,14 +973,45 @@ impl Note {
                     }
                 }
                 WM_COMMAND if l.0 == self.edit.0 as isize => match (w.0 >> 16) as u32 {
-                    EN_CHANGE if !self.dirty.replace(true) => self.title(),
-                    EN_MAXTEXT => error(Some(hwnd), "This note is full. Some of the text couldn’t be inserted."),
+                    EN_CHANGE => {
+                        if !self.dirty.replace(true) {
+                            self.title();
+                        }
+                        SetTimer(Some(hwnd), AUTOSAVE, 900, None);
+                    }
+                    EN_MAXTEXT => {
+                        self.auto_blocked.set(true);
+                        let _ = KillTimer(Some(hwnd), AUTOSAVE);
+                        if !self.modal.replace(true) {
+                            error(
+                                Some(hwnd),
+                                "This note is full. Some text may be missing. Autosave is paused until you review and save your changes.",
+                            );
+                            self.modal.set(false);
+                        }
+                    }
                     _ => {}
                 },
                 WM_COMMAND if l.0 == 0 => self.command(w.0 & 0xffff),
                 WM_CLOSE => self.command(CLOSE),
-                WM_QUERYENDSESSION if self.dirty.get() || self.modal.get() => return Some(LRESULT(0)),
-                WM_DESTROY => PostQuitMessage(0),
+                WM_QUERYENDSESSION => {
+                    if !self.modal.get() {
+                        self.flush_note(false);
+                        self.remember();
+                    }
+                    return Some(LRESULT((!self.dirty.get() && !self.modal.get()) as isize));
+                }
+                WM_DESTROY => {
+                    let empty = WINDOWS.with(|ns| {
+                        let mut ns = ns.borrow_mut();
+                        ns.retain(|n| n.hwnd != hwnd);
+                        ns.is_empty()
+                    });
+                    if empty {
+                        crate::ipc::accept(false);
+                        PostQuitMessage(0);
+                    }
+                }
                 _ => return None,
             }
         }
@@ -765,5 +1046,8 @@ mod tests {
         assert_eq!(shortcut(0x53, true, false), SAVE);
         assert_eq!(shortcut(0x53, true, true), SAVE_AS);
         assert_eq!(shortcut(0x54, true, true), PIN);
+        assert_eq!(shortcut(0x4e, true, false), NEW);
+        assert_eq!(shortcut(0x4e, true, true), DETACH);
+        assert_eq!(shortcut(0x57, true, false), CLOSE_TAB);
     }
 }

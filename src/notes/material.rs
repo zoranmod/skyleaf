@@ -52,7 +52,7 @@ impl Note {
     }
 }
 
-fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
+pub(super) fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
     let data = b.image.as_bytes(0)?;
     let size = b.image.size(0);
     let (bw, bh) = (size.width.0, size.height.0);
@@ -94,49 +94,26 @@ fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
     Some(surface)
 }
 
-/// Premultiplied overlay, so the light and the shadow follow the colours of
-/// the material under the buttons. The highlight is one device pixel wide.
-pub(super) fn plate(dc: HDC, rect: RECT, radius: i32, margin: i32, dark: bool) -> bool {
-    let w = rect.right - rect.left + margin * 2;
-    let h = rect.bottom - rect.top + margin * 2;
-    let Some(mut layer) = Dib::new(w, h) else {
-        return false;
+/// Sample at pixel centres. Two overlapping GDI rounded rectangles have
+/// different outlines on odd sizes and leave spikes around the handle.
+fn thumb_pixel(x: f32, y: f32, radius: f32, stroke: f32, edge: u32) -> u32 {
+    let distance = (x * x + y * y).sqrt();
+    let outer = (radius + 0.5 - distance).clamp(0., 1.);
+    let inner = (radius - stroke + 0.5 - distance).clamp(0., 1.);
+    let component = |shift: u32| ((edge >> shift & 255) as f32 * (outer - inner) + 255. * inner).round() as u32;
+    ((outer * 255.).round() as u32) << 24 | component(24) << 16 | component(16) << 8 | component(8)
+}
+
+pub(super) fn thumb(dc: HDC, x: i32, y: i32, radius: i32, stroke: i32, edge: u32) {
+    let d = radius * 2;
+    let Some(mut layer) = Dib::new(d, d) else {
+        return;
     };
-    let r = radius as f32;
-    let small = margin == 0;
-    let (hw, hh) = (w as f32 / 2., h as f32 / 2.);
     let pixels = layer.pixels();
-    for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
-        let dy = ((y as f32 + 0.5 - hh).abs() - hh + margin as f32 + r).max(0.);
-        for x in 0..w {
-            let dx = ((x as f32 + 0.5 - hw).abs() - hw + margin as f32 + r).max(0.);
-            let dist = (dx * dx + dy * dy).sqrt() - r;
-            let inside = (0.5 - dist).clamp(0., 1.);
-            let rim = (1.0 - (dist + 0.5).abs()).max(0.);
-            let falloff = 1. - v;
-            let strength = if small {
-                0.08
-            } else if dark {
-                0.63
-            } else {
-                0.79
-            };
-            let edge = if dark { 0.14 + 0.32 * falloff } else { 0.18 };
-            let sheen = if small { 0.035 } else { 0.09 * falloff * falloff };
-            let highlight = (rim * edge + sheen) * inside;
-            let tint = strength * inside * (1. - highlight);
-            let shadow = if small {
-                0.
-            } else {
-                (1. - inside) * (1. - dist.max(0.) / margin as f32).max(0.).powi(2) * (0.04 + v * 0.15)
-            };
-            let ink = if dark { [21., 25., 35.] } else { [246., 249., 255.] };
-            let glint = if dark { [212., 229., 255.] } else { [100., 129., 163.] };
-            let base = if small { glint } else { ink };
-            let channel = |i: usize| (base[i] * tint + glint[i] * highlight + 0.5) as u32;
-            let alpha = ((highlight + tint + shadow).min(1.) * 255. + 0.5) as u32;
-            pixels[(y * w + x) as usize] = alpha << 24 | channel(0) << 16 | channel(1) << 8 | channel(2);
+    let r = radius as f32;
+    for j in 0..d {
+        for i in 0..d {
+            pixels[(j * d + i) as usize] = thumb_pixel(i as f32 + 0.5 - r, j as f32 + 0.5 - r, r, stroke as f32, edge);
         }
     }
     let blend = BLENDFUNCTION {
@@ -145,5 +122,32 @@ pub(super) fn plate(dc: HDC, rect: RECT, radius: i32, margin: i32, dark: bool) -
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    unsafe { GdiAlphaBlend(dc, rect.left - margin, rect.top - margin, w, h, layer.dc, 0, 0, w, h, blend).as_bool() }
+    unsafe {
+        let _ = GdiAlphaBlend(dc, x - radius, y - radius, d, d, layer.dc, 0, 0, d, d, blend);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_handle_is_round_at_fractional_scales() {
+        for r in [7, 9, 11, 12, 14, 21] {
+            let pixel = |x, y| thumb_pixel(x, y, r as f32, 1., 0x8a93a0ff);
+            assert_eq!(pixel(0.5, 0.5), 0xffffffff);
+            assert_eq!(pixel(r as f32 - 0.5, r as f32 - 0.5), 0);
+            for x in 0..r {
+                let d = x as f32 + 0.5;
+                let mut prev = 255;
+                for y in 0..r {
+                    let h = y as f32 + 0.5;
+                    let p = pixel(d, h);
+                    assert_eq!(p, pixel(-h, d));
+                    assert!(p >> 24 <= prev);
+                    prev = p >> 24;
+                }
+            }
+        }
+    }
 }

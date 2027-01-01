@@ -889,6 +889,7 @@ impl Reader {
             .or_else(|| Some(file_name(&self.t.photo.as_ref()?.path)))
             .unwrap_or_else(|| "Skyleaf".into());
         let corner = self.corner_controls();
+        let relief = self.relief();
         let compact = !corner && self.grip_button_rows() != 0;
         let b = if compact { 24.0 } else { self.grip_button() };
         let glyph = (16.0 * self.ui_scale()).round().clamp(10.0, b - 6.0);
@@ -905,7 +906,11 @@ impl Reader {
             .child(icon(if maximized { "restore" } else { "maximize" }, glyph, t.text2));
         let button = |id: &'static str, icon_name: &'static str, tip_text: &str, on: bool, cx: &mut Context<Self>, f: fn(&mut Reader, &mut Window, &mut Context<Reader>)| {
             let (w, h) = (b, b);
-            if id == "grip-close" {
+            if corner {
+                let close = id == "grip-close";
+                self.ghost_tile(id, t, w, h, true, false, close, tip_text.into(),
+                    |_| relief.sign(icon_name, glyph + 1., on, true, close), cx, f)
+            } else if id == "grip-close" {
                 // (closing: the red tile, D21)
                 self.ghost_close(id, t, w, h, tip_text.into(), cx, f)
             } else {
@@ -954,7 +959,7 @@ impl Reader {
                     })
                     .items_center()
                     .gap(px(2.0))
-                    .rounded(px(crate::theme::tokens::radius::WINDOW))
+                    .when(!corner, |d| d.rounded(px(crate::theme::tokens::radius::WINDOW))
                     // (solid: a name over a moving page stays readable, DESIGN-NOTES)
                     .bg(t.pill)
                     .border_1()
@@ -962,7 +967,7 @@ impl Reader {
                     .shadow(vec![
                         BoxShadow { color: t.shadow2, offset: point(px(0.), px(6.)), blur_radius: px(18.), spread_radius: px(0.) },
                         BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-                    ])
+                    ]))
                     // the name: holding it moves the window (double-click maximizes)
                     .when(!corner, |d| d.child(
                         div()

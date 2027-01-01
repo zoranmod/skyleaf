@@ -5,6 +5,7 @@ mod app;
 mod backdrop;
 mod clipboard;
 mod dialog;
+mod defaults;
 mod dib;
 mod forms;
 mod glass;
@@ -73,6 +74,10 @@ fn main() {
     // started by an update: the old Skyleaf finishes closing first
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let verb = args.first().and_then(|a| a.to_str());
+    if verb == Some("--reminders") {
+        notes::restore();
+        return;
+    }
     let new_note = verb == Some("--note");
     let force_window = verb == Some("--new-window");
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));
@@ -97,18 +102,15 @@ fn main() {
             notes::run(None);
             return;
         }
-        let mut text = take_notes(&mut paths).into_iter();
-        let first = if paths.is_empty() { text.next() } else { None };
-        for path in text {
-            if let Err(error) = notes::launch(Some(&path)) {
-                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-                use windows::core::{HSTRING, w};
-                unsafe { let _ = MessageBoxW(None, &HSTRING::from(error), w!("Skyleaf"), MB_ICONERROR | MB_OK); }
-            }
-        }
-        if let Some(path) = first {
-            notes::run(Some(path));
+        let text = take_notes(&mut paths);
+        if paths.is_empty() && !text.is_empty() {
+            notes::run_files(text, false);
             return;
+        }
+        for path in text {
+            if let Err(reason) = notes::launch(Some(&path)) {
+                notes::report(&reason);
+            }
         }
     }
     // A file is handed to the Skyleaf that runs, which opens a window or a tab for it. A

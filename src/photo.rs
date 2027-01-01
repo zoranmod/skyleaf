@@ -50,12 +50,16 @@ pub enum Msg {
 }
 
 impl Pixels {
-    fn image(self) -> Arc<RenderImage> {
-        Arc::new(self.render())
+    fn image(self) -> Option<Arc<RenderImage>> {
+        self.render().map(Arc::new)
     }
-    fn render(self) -> RenderImage {
-        let image = image::RgbaImage::from_raw(self.width, self.height, self.bytes).expect("WIC output size");
-        RenderImage::new(smallvec::smallvec![image::Frame::new(image)])
+    fn render(self) -> Option<RenderImage> {
+        let size = u64::from(self.width) * u64::from(self.height);
+        if size == 0 || size.checked_mul(4)? != self.bytes.len() as u64 {
+            return None;
+        }
+        let image = image::RgbaImage::from_raw(self.width, self.height, self.bytes)?;
+        Some(RenderImage::new(smallvec::smallvec![image::Frame::new(image)]))
     }
 }
 
@@ -444,9 +448,13 @@ impl Worker {
         let (tx, rx) = flume::unbounded();
         let shared = Arc::new(Shared { first_size: Default::default(), state: Mutex::new(State::default()), fg: Condvar::new(), bg: Condvar::new(), tx });
         let fg = shared.clone();
-        thread::spawn(move || run_foreground(&fg));
         let bg = shared.clone();
-        thread::spawn(move || run_background(&bg));
+        if thread::Builder::new().name("photo-view".into()).spawn(move || run_foreground(&fg)).is_err()
+            || thread::Builder::new().name("photo-cache".into()).spawn(move || run_background(&bg)).is_err()
+        {
+            shared.state().quit = true;
+            shared.fg.notify_one();
+        }
         Self { shared, rx }
     }
     /// The window can use this hint without waiting for a slow file or a folder scan.
@@ -458,6 +466,12 @@ impl Worker {
     /// photo's pending native texture, folder preloads or early replies.
     pub fn open(&self, id: u64, path: PathBuf, viewport: (u32, u32), foreground: bool) {
         let mut s = self.shared.state();
+        if s.quit {
+            let _ = self.shared.tx.send(Msg::Failed {
+                id, path, stamp: None, message: "Windows couldn’t start the photo viewer. Reopen Skyleaf to try again.".into(),
+            });
+            return;
+        }
         s.remove(id);
         s.serial = s.serial.wrapping_add(1);
         let j = Job { id, epoch: s.serial, path, viewport: display_bounds(viewport) };
@@ -588,7 +602,7 @@ fn preview(
         return Err("This photo changed while it was opening. Open it again.".into());
     }
     let dimensions = (pixels.width, pixels.height);
-    let image = pixels.image();
+    let image = pixels.image().ok_or("Windows returned an incomplete photo. Try reopening it.")?;
     if let Some(stamp) = stamp {
         shared.state().cache(Preview { path: path.to_owned(), stamp, size: f.size(), pixels: dimensions, image: image.clone() });
     }
@@ -625,7 +639,7 @@ fn run_foreground(shared: &Shared) {
                 if s.matches(&j) && s.wanted_detail.get(&j.id) == Some(&request) {
                     s.wanted_detail.remove(&j.id);
                     drop(s);
-                    let _ = shared.tx.send(Msg::Detail { id: j.id, path: j.path, request, image: pixels.map(Pixels::image) });
+                    let _ = shared.tx.send(Msg::Detail { id: j.id, path: j.path, request, image: pixels.and_then(Pixels::image) });
                 }
             }
         }
@@ -668,7 +682,7 @@ fn run_background(shared: &Shared) {
                     let stamp = file_stamp(&f.file);
                     Some((stamp, c.decode(&f, None, Some((edge, edge)), 0).ok()?))
                 });
-                let (stamp, image) = read.map_or((None, None), |(stamp, p)| (stamp, Some(p.image())));
+                let (stamp, image) = read.map_or((None, None), |(stamp, p)| (stamp, p.image()));
                 if shared.state().matches(&j) {
                     let _ = shared.tx.send(Msg::Thumb { id: j.id, path, edge, stamp, image });
                 }
@@ -684,7 +698,8 @@ fn run_background(shared: &Shared) {
                         return None;
                     }
                     let pixels = c.native(&f, 0, current).ok()?;
-                    same_file(&f, expected).then(|| pixels.render().photo())
+                    if !same_file(&f, expected) { return None; }
+                    Some(pixels.render()?.photo())
                 });
                 let mut s = shared.state();
                 if !active(&s) { continue; }

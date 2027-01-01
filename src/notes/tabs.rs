@@ -1,0 +1,508 @@
+//! One real RichEdit instance per tab keeps undo, selection and scroll position
+//! across switches, tears and merges. Only the selected frame in a group is shown.
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+pub(super) fn new_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+pub(super) fn next_title() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Drag {
+    tab: HWND,
+    origin: POINT,
+    offset: POINT,
+    torn: bool,
+}
+struct Slot {
+    tab: HWND,
+    r: RECT,
+    name: String,
+    selected: bool,
+}
+
+fn screen(h: HWND, p: POINT) -> POINT {
+    let mut q = p;
+    unsafe {
+        let _ = ClientToScreen(h, &mut q);
+    }
+    q
+}
+fn rect(h: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(h, &mut r);
+    }
+    r
+}
+fn near(r: RECT, others: &[RECT], gap: i32) -> RECT {
+    let (mut dx, mut dy) = (gap + 1, gap + 1);
+    for t in others {
+        let overlap_y = r.bottom >= t.top - gap && r.top <= t.bottom + gap;
+        let overlap_x = r.right >= t.left - gap && r.left <= t.right + gap;
+        if overlap_y {
+            for delta in [t.left - r.right, t.right - r.left] {
+                if delta.abs() < dx.abs() {
+                    dx = delta;
+                }
+            }
+        }
+        if overlap_x {
+            for delta in [t.top - r.bottom, t.bottom - r.top] {
+                if delta.abs() < dy.abs() {
+                    dy = delta;
+                }
+            }
+        }
+        if overlap_y && ((r.right - t.left).abs() <= gap || (r.left - t.right).abs() <= gap) {
+            for delta in [t.top - r.top, t.bottom - r.bottom] {
+                if delta.abs() < dy.abs() {
+                    dy = delta;
+                }
+            }
+        }
+        if overlap_x && ((r.top - t.bottom).abs() <= gap || (r.bottom - t.top).abs() <= gap) {
+            for delta in [t.left - r.left, t.right - r.right] {
+                if delta.abs() < dx.abs() {
+                    dx = delta;
+                }
+            }
+        }
+    }
+    if dx.abs() > gap {
+        dx = 0;
+    }
+    if dy.abs() > gap {
+        dy = 0;
+    }
+    RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
+}
+
+impl Note {
+    pub(super) fn members(&self) -> Vec<Rc<Note>> {
+        all().into_iter().filter(|n| n.group.get() == self.group.get()).collect()
+    }
+    pub(super) fn active_tab(&self) -> bool {
+        self.selected.get()
+    }
+    pub(super) fn has_tabs(&self) -> bool {
+        self.members().len() > 1
+    }
+    fn peers(&self) -> Vec<Rc<Note>> {
+        all()
+            .into_iter()
+            .filter(|n| {
+                n.group.get() != self.group.get()
+                    && n.selected.get()
+                    && !n.modal.get()
+                    && unsafe { IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool() }
+            })
+            .collect()
+    }
+
+    fn slots(&self, left: i32, end: i32) -> Vec<Slot> {
+        let tabs = self.members();
+        let Some(active) = tabs.iter().position(|n| n.hwnd == self.hwnd) else { return vec![] };
+        if tabs.len() < 2 {
+            return vec![];
+        }
+        let width = (end - left - self.px(19)).max(1);
+        let count = (width / self.px(86).max(1)).max(2).min(tabs.len() as i32) as usize;
+        let start = active.saturating_sub(count / 2).min(tabs.len() - count);
+        let stride = (width / count as i32).min(self.px(154));
+        tabs.iter()
+            .skip(start)
+            .take(count)
+            .enumerate()
+            .map(|(i, n)| {
+                let x = left + stride * i as i32;
+                let mut name = n.name();
+                if n.dirty.get() {
+                    name.insert_str(0, "• ");
+                }
+                Slot {
+                    tab: n.hwnd,
+                    r: RECT {
+                        left: x,
+                        top: self.px(5),
+                        right: x + stride - self.px(2),
+                        bottom: self.top() - self.px(4),
+                    },
+                    name,
+                    selected: n.hwnd == self.hwnd,
+                }
+            })
+            .collect()
+    }
+    pub(super) fn draw_tabs(&self, dc: HDC, left: i32, end: i32) -> bool {
+        let slots = self.slots(left, end);
+        if slots.is_empty() {
+            return false;
+        }
+        let p = self.palette;
+        unsafe {
+            let font = CreateFontW(
+                -self.px(13),
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Segoe UI"),
+            );
+            let old = SelectObject(dc, font.into());
+            for slot in slots {
+                let mut r = slot.r;
+                let selected = slot.selected;
+                let xmark = selected && r.right - r.left > self.px(64);
+                if selected {
+                    chrome::fill(dc, RECT { top: r.bottom - self.px(2), ..r }, p.accent);
+                }
+                SetTextColor(dc, chrome::rgb(if selected { p.text } else { p.muted }));
+                r.left += self.px(4);
+                r.right -= self.px(4);
+                let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
+                if xmark {
+                    let mut cross = RECT { left: r.right - self.px(16), ..r };
+                    DrawTextW(dc, &mut ['×' as u16], &mut cross, flags);
+                    r.right = cross.left;
+                }
+                if r.right > r.left {
+                    let mut chars: Vec<_> = slot.name.encode_utf16().collect();
+                    DrawTextW(dc, &mut chars, &mut r, flags | DT_END_ELLIPSIS);
+                }
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+        }
+        true
+    }
+    pub(super) fn hit_tab(&self, p: POINT) -> Option<(HWND, bool)> {
+        if p.y >= self.top() || !self.tools_visible() {
+            return None;
+        }
+        let (left, right) = self.tab_span();
+        if !self.has_tabs()
+            && p.y >= self.px(5)
+            && p.x >= left
+            && p.x < right.min(left + self.px(155))
+            && !unsafe { IsZoomed(self.hwnd) }.as_bool()
+        {
+            return Some((self.hwnd, false));
+        }
+        self.slots(left, right)
+            .into_iter()
+            .find(|s| {
+                let r = s.r;
+                (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
+            })
+            .map(|s| (s.tab, s.selected && s.r.right - s.r.left > self.px(64) && p.x >= s.r.right - self.px(20)))
+    }
+
+    fn present(&self, focus: bool) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOWNOACTIVATE });
+            self.set_pin(self.pinned.get());
+            if focus {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(if self.finding.get() { self.find } else { self.edit }));
+            }
+        }
+        self.reveal();
+        self.redraw_all();
+    }
+
+    fn replace(&self, other: &Note, focus: bool) {
+        if self.hwnd == other.hwnd {
+            self.present(focus);
+            return;
+        }
+        other.flush_note(false);
+        self.group.set(other.group.get());
+        self.selected.set(true);
+        other.selected.set(false);
+        self.clean.set(other.clean.get());
+        self.pinned.set(other.pinned.get());
+        self.pin_alpha.set(other.pin_alpha.get());
+        self.change_opacity(other.alpha.get());
+        unsafe {
+            if IsIconic(other.hwnd).as_bool() {
+                let _ = ShowWindow(other.hwnd, SW_RESTORE);
+            }
+            let r = rect(other.hwnd);
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            if IsZoomed(other.hwnd).as_bool() {
+                let mut placement =
+                    WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                if GetWindowPlacement(other.hwnd, &mut placement).is_ok() {
+                    let _ = SetWindowPlacement(self.hwnd, &placement);
+                }
+            }
+            self.layout();
+            let _ = KillTimer(Some(self.hwnd), REFRESH_GLASS);
+            let _ = KillTimer(Some(other.hwnd), REFRESH_GLASS);
+            self.paper.replace(other.paper.take());
+            let _ = ShowWindow(other.hwnd, SW_HIDE);
+        }
+        self.present(focus);
+    }
+    pub(super) fn join(&self, parent: &Note) {
+        if self.group.get() == parent.group.get() {
+            self.activate_tab();
+            return;
+        }
+        if self.has_tabs() {
+            self.detach(None);
+        }
+        self.replace(parent, true);
+    }
+    pub(super) fn activate_tab(&self) {
+        if let Some(active) = self.members().into_iter().find(|n| n.selected.get() && n.hwnd != self.hwnd) {
+            if active.modal.get() {
+                return;
+            }
+            self.replace(&active, true);
+        } else {
+            self.present(true);
+        }
+    }
+    pub(super) fn next_tab(&self, back: bool) {
+        let tabs = self.members();
+        let count = tabs.len();
+        if let Some(i) = tabs.iter().position(|n| n.hwnd == self.hwnd)
+            && count > 1
+        {
+            tabs[if back { (i + count - 1) % count } else { (i + 1) % count }].replace(self, true);
+        }
+    }
+
+    pub(super) fn detach(&self, at: Option<POINT>) {
+        let Some(next) = self.members().into_iter().find(|n| n.hwnd != self.hwnd) else { return };
+        let r = rect(self.hwnd);
+        if self.selected.get() {
+            next.replace(self, false);
+        }
+        self.group.set(new_id());
+        self.selected.set(true);
+        let mut target = at.unwrap_or(POINT { x: r.left + self.px(32), y: r.top + self.px(32) });
+        if at.is_none() {
+            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if unsafe { GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool() {
+                let w = m.rcWork;
+                target.x = target.x.clamp(w.left, (w.right - (r.right - r.left)).max(w.left));
+                target.y = target.y.clamp(w.top, (w.bottom - (r.bottom - r.top)).max(w.top));
+            }
+        }
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(self.hwnd, None, target.x, target.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        self.present(true);
+        self.layout();
+        self.reveal();
+    }
+
+    pub(super) fn close_tabs(&self, window: bool) {
+        let tabs = self.members();
+        self.remember();
+        if window {
+            for n in &tabs {
+                if n.hwnd != self.hwnd && n.modal.get() {
+                    return;
+                }
+                if n.dirty.get() {
+                    n.flush_note(false);
+                    if n.dirty.get() {
+                        if !n.selected.get() {
+                            if let Some(other) = tabs.iter().find(|other| other.selected.get()) {
+                                n.replace(other, true);
+                            }
+                        }
+                        if !n.confirm_close() {
+                            return;
+                        }
+                    }
+                }
+            }
+            for n in tabs {
+                unsafe {
+                    let _ = DestroyWindow(n.hwnd);
+                }
+            }
+        } else if self.confirm_close() {
+            if self.selected.get() {
+                self.next_tab(false);
+            }
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+            for n in tabs {
+                if n.hwnd != self.hwnd {
+                    n.repaint();
+                }
+            }
+        }
+    }
+
+    fn target(&self, cursor: POINT) -> Option<Rc<Note>> {
+        self.peers().into_iter().find(|n| {
+            let r = rect(n.hwnd);
+            cursor.x >= r.left && cursor.x < r.right && (r.top..r.top + n.top()).contains(&cursor.y)
+        })
+    }
+    fn snap(&self, r: RECT) -> RECT {
+        if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+            return r;
+        }
+        let bounds: Vec<_> = self.peers().iter().map(|n| rect(n.hwnd)).collect();
+        near(r, &bounds, self.px(12))
+    }
+    pub(super) fn tab_event(&self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
+        let p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+        unsafe {
+            match msg {
+                WM_ACTIVATE if w.0 & 0xffff != 0 => tray::focused(self.hwnd),
+                WM_MOUSEWHEEL if self.has_tabs() && !self.modal.get() => {
+                    let mut cursor = p;
+                    if ScreenToClient(self.hwnd, &mut cursor).as_bool()
+                        && (0..self.top()).contains(&cursor.y)
+                        && self.tools_visible()
+                    {
+                        let delta = self.tab_delta.get() + (w.0 >> 16) as i16 as i32;
+                        if delta.abs() >= 120 {
+                            self.tab_delta.set(0);
+                            self.next_tab(delta > 0);
+                        } else {
+                            self.tab_delta.set(delta);
+                        }
+                        return true;
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    self.key_focus.set(0);
+                    if let Some((tab, close)) = self.hit_tab(p) {
+                        if close {
+                            self.command(CLOSE_TAB);
+                            return true;
+                        }
+                        let origin = screen(self.hwnd, p);
+                        SetCapture(self.hwnd);
+                        self.drag.set(Some(Drag { tab, origin, offset: p, torn: false }));
+                        return true;
+                    }
+                }
+                WM_MOUSEMOVE | WM_LBUTTONUP if self.drag.get().is_some() => {
+                    let Some(mut d) = self.drag.get() else { return false };
+                    let Some(note) = lookup(d.tab) else {
+                        self.drag.set(None);
+                        return false;
+                    };
+                    let point = screen(self.hwnd, p);
+                    let mut pos = POINT { x: point.x - d.offset.x, y: point.y - d.offset.y };
+                    if !d.torn && (point.y - d.origin.y).abs().max((point.x - d.origin.x).abs()) > self.px(12) {
+                        d.torn = true;
+                        self.drag.set(None);
+                        if !note.selected.get() {
+                            note.replace(self, true);
+                        }
+                        note.detach(Some(pos));
+                        SetCapture(note.hwnd);
+                    }
+                    if d.torn {
+                        let r = rect(note.hwnd);
+                        let area = note.snap(RECT {
+                            left: pos.x,
+                            top: pos.y,
+                            right: pos.x + r.right - r.left,
+                            bottom: pos.y + r.bottom - r.top,
+                        });
+                        pos = POINT { x: area.left, y: area.top };
+                        let _ = SetWindowPos(
+                            note.hwnd,
+                            None,
+                            pos.x,
+                            pos.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    if msg == WM_LBUTTONUP || w.0 & 1 == 0 {
+                        self.drag.set(None);
+                        note.drag.set(None);
+                        if GetCapture() == note.hwnd || GetCapture() == self.hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                        if !d.torn {
+                            note.activate_tab();
+                        } else if let Some(target) = note.target(point) {
+                            note.join(&target);
+                        }
+                        note.remember();
+                    } else if d.torn {
+                        note.drag.set(Some(d));
+                    }
+                    return true;
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED => self.drag.set(None),
+                WM_MOVING if l.0 != 0 => {
+                    self.moving.set(true);
+                    let r = l.0 as *mut RECT;
+                    *r = self.snap(*r);
+                    return true;
+                }
+                WM_EXITSIZEMOVE => {
+                    if self.moving.replace(false) && !self.has_tabs() {
+                        let mut cursor = POINT::default();
+                        if GetCursorPos(&mut cursor).is_ok()
+                            && let Some(other) = self.target(cursor)
+                        {
+                            self.join(&other);
+                        }
+                    }
+                    self.remember();
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn magnet_only_catches_nearby_edges() {
+        let a = RECT { left: -603, top: 14, right: -3, bottom: 414 };
+        let b = RECT { left: 0, top: 10, right: 500, bottom: 470 };
+        let result = near(a, &[b], 10);
+        assert_eq!((result.left, result.top, result.right, result.bottom), (-600, 10, 0, 410));
+        assert_eq!(near(a, &[b], 2), a);
+        assert_eq!(near(a, &[RECT { top: 500, bottom: 900, ..b }], 10), a);
+    }
+}

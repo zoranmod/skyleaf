@@ -69,33 +69,33 @@ impl Reader {
             .child(div().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2).child(format!("/ {pages}")))
     }
 
-    /// A transient glass toolbar in the clean window. It never changes document geometry.
+    /// A transient toolbar in the clean window. It never changes document geometry.
     pub(super) fn clean_tools(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let width = 244.;
         let height = 42.;
-        let x = self.left + (self.view.0 - width) / 2.;
-        let y = self.view.1 - 16. - height;
-        let bd = self.panel_glass("clean-tools", (x, y, width, height), t);
         let pct = (self.t.zoom * 100.).round() as i32;
-        let sign = |name: &'static str| move |color| icon(name, 16., color).into_any_element();
-        super::glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
+        let relief = self.relief();
+        let sign = |name: &'static str, on: bool, enabled: bool| move |_| relief.sign(name, 18., on, enabled, false);
+        let minus = self.next_stop(-1).is_some();
+        let plus = self.next_stop(1).is_some();
+        div()
             .id("clean-tools").occlude().w(px(width)).h(px(height))
             .flex().justify_center().items_center().gap(px(2.))
             .child(self.ghost("dock-note", t, 32., 32., true, false, "New note (Ctrl+N)".into(),
-                sign("document"), cx, |r,w,cx| r.new_note(w,cx)))
-            .child(self.ghost("dock-pin", t, 32., 32., true, self.pinned,
+                sign("document", false, true), cx, |r,w,cx| r.new_note(w,cx)))
+            .child(self.ghost("dock-pin", t, 32., 32., true, false,
                 if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }.into(),
-                sign("pin"), cx, |r,_,cx| r.toggle_pin(cx)))
+                sign("pin", self.pinned, true), cx, |r,_,cx| r.toggle_pin(cx)))
             .child(div().mx(px(3.)).w(px(1.)).h(px(16.)).bg(t.stroke2))
-            .child(self.ghost("dock-smaller", t, 32., 32., self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
-                sign("minus"), cx, |r,_,cx| r.zoom_step(-1,cx)))
+            .child(self.ghost("dock-smaller", t, 32., 32., minus, false, "Smaller (Ctrl −)".into(),
+                sign("minus", false, minus), cx, |r,_,cx| r.zoom_step(-1,cx)))
             .child(self.ghost("dock-percent", t, 52., 32., true, false, "Actual size (Ctrl+0)".into(),
-                move |color| div().font_family(NUM_FONT).text_size(px(12.)).text_color(color).child(format!("{pct}%")).into_any_element(),
+                move |_| relief.number(format!("{pct}%"), 12.5),
                 cx, |r,_,cx| r.zoom_to(1.,None,cx)))
-            .child(self.ghost("dock-larger", t, 32., 32., self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
-                sign("plus"), cx, |r,_,cx| r.zoom_step(1,cx)))
+            .child(self.ghost("dock-larger", t, 32., 32., plus, false, "Larger (Ctrl +)".into(),
+                sign("plus", false, plus), cx, |r,_,cx| r.zoom_step(1,cx)))
             .child(self.ghost("dock-fit", t, 32., 32., true, false, "Fit (Ctrl+9)".into(),
-                sign("fit-page"), cx, |r,_,cx| r.set_fit(Fit::Page,cx)))
+                sign("fit-page", self.t.fit == Fit::Page, true), cx, |r,_,cx| r.set_fit(Fit::Page,cx)))
     }
 
     pub(super) fn size_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -107,8 +107,9 @@ impl Reader {
         let scale = self.ui_scale().min(room).max(0.75);
         let button = (theme::tokens::size::ICON_BUTTON * scale).round();
         let sep = || div().w(px(1.0)).h(px(16.0 * scale)).mx(px(4.0)).flex_none().bg(t.stroke2);
-        let num = |s: String, c: Hsla| div().font_family(NUM_FONT).text_size(px(12.0 * scale.max(0.85))).text_color(c).child(s).into_any_element();
-        let sign = |name: &'static str| move |c: Hsla| icon(name, 16.0 * scale, c).into_any_element();
+        let relief = self.relief();
+        let num = move |s: String, _: Hsla| relief.number(s, 12.5 * scale.max(0.85));
+        let sign = |name: &'static str, enabled: bool| move |_| relief.sign(name, 17. * scale, false, enabled, false);
         div()
             .id("sizebar")
             .occlude()
@@ -116,26 +117,19 @@ impl Reader {
             .items_center()
             .p(px(4.0))
             .gap(px(2.0))
-            .rounded(px(crate::theme::tokens::radius::WINDOW))
-            .bg(t.pill)
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
-            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, button, button, true, self.t.fit == Fit::Width, "Fit width".into(),
-                |c| icon("fit-width", 16.0 * scale, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
-            .child(self.ghost("fitp", t, button, button, true, self.t.fit == Fit::Page,
+            .when(self.t.page_edit, |d| d.rounded(px(theme::tokens::radius::WINDOW)).bg(t.pill))
+            .when(photo.is_none(), |d| d.child(self.ghost("fitw", t, button, button, true, false, "Fit width".into(),
+                |_| relief.sign("fit-width", 17. * scale, self.t.fit == Fit::Width, true, false), cx, |this, _, cx| this.set_fit(Fit::Width, cx))))
+            .child(self.ghost("fitp", t, button, button, true, false,
                 if photo.is_some() { "Fit photo (Ctrl+9)" } else { "Fit page (Ctrl+9)" }.into(),
-                |c| icon("fit-page", 16.0 * scale, c).into_any_element(), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
+                |_| relief.sign("fit-page", 17. * scale, self.t.fit == Fit::Page, true, false), cx, |this, _, cx| this.set_fit(Fit::Page, cx)))
             .child(sep())
             .child(self.ghost("smaller", t, button, button, self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
-                sign("minus"), cx, |this, _, cx| this.zoom_step(-1, cx)))
+                sign("minus", self.next_stop(-1).is_some()), cx, |this, _, cx| this.zoom_step(-1, cx)))
             .child(self.ghost("percent", t, 52.0 * scale, button, true, false, format!("Actual size is 100% (Ctrl+0); now {pct}%"),
                 move |c| num(format!("{pct}%"), c), cx, |this, _, cx| this.zoom_to(1.0, None, cx)))
             .child(self.ghost("larger", t, button, button, self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
-                sign("plus"), cx, |this, _, cx| this.zoom_step(1, cx)))
+                sign("plus", self.next_stop(1).is_some()), cx, |this, _, cx| this.zoom_step(1, cx)))
             .child(sep())
             .child(if photo.is_some() {
                 div().px(px(8.)).child(num(format!("{page} / {pages}"), t.text2)).into_any_element()

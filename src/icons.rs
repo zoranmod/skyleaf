@@ -65,8 +65,10 @@ const ICONS: &[(&str, &str)] = &[
     icon("check", r#"<path d="M4.5 10.5l3.5 3.5 7.5-8"/>"#),
     icon("more", r#"<circle cx="4.5" cy="10" r="1.25" fill="black" stroke="none"/><circle cx="10" cy="10" r="1.25" fill="black" stroke="none"/><circle cx="15.5" cy="10" r="1.25" fill="black" stroke="none"/>"#),
     // a push pin (pin on top), two pages one behind the other (fade), corners round a page (clean view)
+    icon("unpin", r#"<path d="M3 3l14 14M7.5 3h5.3l-.9 4.6 2.6 2.9M7.1 8.7l-1.6 1.8h5M10 10.5V17"/>"#),
+    icon("mic", r#"<rect x="7" y="2" width="6" height="10.5" rx="3"/><path d="M4 9.5a6 6 0 0 0 12 0M10 15.5V18M7.6 18h4.8"/>"#),
     icon("pin", r#"<path d="M7.2 3h5.6l-.9 4.6 2.6 2.9H5.5l2.6-2.9z"/><path d="M10 10.5V17"/>"#),
-    icon("fade", r#"<rect x="3" y="3" width="9.5" height="11" rx="1.6"/><rect x="7.5" y="6" width="9.5" height="11" rx="1.6" stroke-dasharray="1.6 2.2"/>"#),
+    icon("fade", r#"<circle cx="10" cy="10" r="7"/><path d="M10 3a7 7 0 0 0 0 14Z" fill="black" stroke="none"/>"#),
     icon("clean", r#"<path d="M3 7V4.5A1.5 1.5 0 0 1 4.5 3H7M13 3h2.5A1.5 1.5 0 0 1 17 4.5V7M17 13v2.5a1.5 1.5 0 0 1-1.5 1.5H13M7 17H4.5A1.5 1.5 0 0 1 3 15.5V13"/><path d="M7.5 7.5h5M7.5 10h5M7.5 12.5h3"/>"#),
     // a window with a column on its left (the sidebar)
     icon("sidebar", r#"<rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M7.5 4v12"/>"#),
@@ -74,9 +76,18 @@ const ICONS: &[(&str, &str)] = &[
 ];
 
 pub fn svg(name: &str) -> Option<String> {
+    // A second cached mask around a floating glyph keeps it legible on mixed imagery.
+    // Filled ellipsis dots have no stroke. Expand their silhouette explicitly.
+    let rim_more = name == "rim-more";
+    let (name, stroke) = name.strip_prefix("rim-").map_or((name, "1.6"), |n| (n, "3.9"));
     let body = ICONS.iter().find(|(n, _)| *n == name)?.1;
+    let dots;
+    let body = if rim_more {
+        dots = body.replace("r=\"1.25\"", "r=\"2.35\"");
+        dots.as_str()
+    } else { body };
     Some(format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="black" stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
     ))
 }
 
@@ -124,6 +135,7 @@ mod tests {
     fn every_icon_is_an_svg() {
         for (name, _) in super::ICONS {
             let s = super::svg(name).unwrap();
+            assert!(super::svg(&format!("rim-{name}")).unwrap().contains("stroke-width=\"3.9\""));
             assert!(s.starts_with("<svg") && s.ends_with("</svg>"));
         }
         assert!(super::svg("nope").is_none());

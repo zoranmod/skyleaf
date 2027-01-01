@@ -338,7 +338,7 @@ fn early_replies_follow_the_right_preview_or_are_discarded() {
         tx,
     };
     let stamp = stamp(&std::env::current_exe().unwrap()).unwrap();
-    let pixel = || Pixels { width: 1, height: 1, bytes: vec![255; 4] }.image();
+    let pixel = || Pixels { width: 1, height: 1, bytes: vec![255; 4] }.image().unwrap();
     let job = |epoch| Job { id: 1, epoch, path: format!("photo{epoch}.jpg").into(), viewport: (1, 1) };
     for epoch in 1..=4 {
         let j = job(epoch);
@@ -408,7 +408,7 @@ fn slow_folder_and_hidden_reload_never_delay_or_cancel_the_visible_native_pass()
     assert!(matches!(shared.background(), Some(Background::Folder(_, false))));
     worker.open(2, "saved.png".into(), (100, 100), false);
     assert!(shared.state().current(&j));
-    let pixel = || Pixels { width: 1, height: 1, bytes: vec![255; 4] }.image();
+    let pixel = || Pixels { width: 1, height: 1, bytes: vec![255; 4] }.image().unwrap();
     shared.finish_open(j.clone(), Ok(((8000, 6000), pixel(), Some(stamp))));
     assert!(matches!(worker.rx.try_recv(), Ok(Msg::Opened { whole: true, .. })));
     shared.state().preload.push_back((j, "next.jpg".into()));
@@ -428,4 +428,11 @@ fn slow_folder_and_hidden_reload_never_delay_or_cancel_the_visible_native_pass()
     }
     assert_eq!(s.previews.len(), 1);
     assert_eq!(s.previews[0].path, Path::new("keep"));
+}
+
+#[test]
+fn reject_invalid_image_buffers_before_rendering() {
+    for (width, height, len) in [(0, 1, 0), (2, 1, 4), (1, 1, 8), (u32::MAX, u32::MAX, 4)] {
+        assert!(Pixels { width, height, bytes: vec![0; len] }.image().is_none());
+    }
 }

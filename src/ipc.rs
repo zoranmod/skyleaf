@@ -43,16 +43,30 @@ pub fn accept(on: bool) {
     ACCEPTING.store(on, Ordering::SeqCst);
 }
 
+static NOTES: AtomicBool = AtomicBool::new(false);
+
+fn test_channel() -> Option<String> {
+    #[cfg(any(test,feature="test-harness"))]
+    return std::env::var("SKYLEAF_IPC").ok().filter(|s|!s.is_empty());
+    #[cfg(not(any(test,feature="test-harness")))]
+    None
+}
+
 fn skipped() -> bool {
-    // An explicitly named test channel stays isolated from the normal reader even when the
-    // harness forces a new test window. A missing/invalid name must never use the default.
     std::env::var_os("SKYLEAF_BENCH").is_some()
-        || (std::env::var_os("SKYLEAF_NEW_WINDOW").is_some() && std::env::var("SKYLEAF_IPC").map_or(true, |s| s.is_empty()))
+        || (std::env::var_os("SKYLEAF_NEW_WINDOW").is_some() && test_channel().is_none())
 }
 
 fn names() -> (HSTRING, HSTRING) {
-    let suffix = std::env::var("SKYLEAF_IPC").map(|s| format!("-{s}")).unwrap_or_default();
-    (HSTRING::from(format!("SkyleafIPC{suffix}")), HSTRING::from(format!("Local\\SkyleafOne{suffix}")))
+    let suffix = test_channel().map(|s| format!("-{s}")).unwrap_or_default();
+    let prefix = if NOTES.load(Ordering::Relaxed) { "SkyleafNotes" } else { "Skyleaf" };
+    (HSTRING::from(format!("{prefix}IPC{suffix}")), HSTRING::from(format!("Local\\{prefix}One{suffix}")))
+}
+
+// Note windows share one UI thread, independent of GPUI.
+pub fn start_notes(paths: &mut Vec<PathBuf>, separate: bool) -> Start {
+    NOTES.store(true, Ordering::Relaxed);
+    start(paths, separate)
 }
 
 /// Where this copy stands.
@@ -210,7 +224,7 @@ fn request(units: &[u16]) -> Option<Request> {
     if !path.is_absolute() || path.file_name().is_none() { return None; }
     let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
     match prefix.kind() {
-        Prefix::Disk(_) | Prefix::UNC(..) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..) => Some(Some(path)),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => Some(Some(path)),
         _ => None,
     }
 }
@@ -231,7 +245,13 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe { std::slice::from_raw_parts(ptr, data.cbData as usize / 2) }
         };
         let Some(path) = request(units) else { return LRESULT(0) };
+        let notes = NOTES.load(Ordering::Relaxed);
+        if notes && path.as_ref().is_some_and(|p| !crate::notes::is_text(p)) { return LRESULT(0); }
         let taken = ACCEPTING.load(Ordering::SeqCst) && SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
+        if notes && taken {
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW,WM_NULL};
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+        }
         return LRESULT(taken as isize);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -256,7 +276,10 @@ mod tests {
     #[test]
     fn paths_are_copied_without_opening_them_or_losing_unicode() {
         assert_eq!(request(&[]), Some(None));
-        for path in [r"C:\test\đž 1.pdf", r"\\server\share\image.jpg", r"\\?\D:\image.webp", r"\\?\UNC\host\share\one.pdf"] {
+        for path in [r"\\server\share\file.txt", r"\\?\UNC\server\share\file.txt"] {
+            assert!(request(&path.encode_utf16().collect::<Vec<_>>()).is_none());
+        }
+        for path in [r"C:\test\đž 1.pdf", r"\\?\D:\image.webp"] {
             assert_eq!(request(&path.encode_utf16().collect::<Vec<_>>()), Some(Some(path.into())));
         }
         for path in [r"file.pdf", r"C:relative.pdf", r"\name.pdf", "C:\\ab\0cd.pdf", r"C:\", r"\\.\pipe\example"] {

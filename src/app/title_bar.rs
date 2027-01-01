@@ -80,31 +80,31 @@ impl Reader {
                     .when(self.tabs.len() >= 2, |d| {
                         d.child(self.ghost("split", t, b, b, interactive, self.split.is_some(),
                             "Two side by side (Ctrl+Shift+S)".into(),
-                            |c| icon("split", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_split(cx)))
+                            |c| toolbar_icon("split", glyph, c, self.scale), cx, |this, _, cx| this.toggle_split(cx)))
                     })
                     .when(self.split.is_some(), |d| {
                         let on = self.split.is_some_and(|s| s.sync);
                         d.child(self.ghost("sync", t, b, b, interactive, on,
                             if on { "Sync scroll: on (Ctrl+Shift+L)" } else { "Sync scroll: scroll both together (Ctrl+Shift+L)" }.into(),
-                            |c| icon("link", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sync(cx)))
+                            |c| toolbar_icon("link", glyph, c, self.scale), cx, |this, _, cx| this.toggle_sync(cx)))
                     })
                     .when(self.sidebar_wanted(), |d| {
                         d.child(self.ghost("sidebar", t, b, b, interactive, self.sidebar_open(),
                             if self.sidebar_open() { "Hide sidebar (F9)" } else { "Show sidebar (F9)" }.into(),
-                            |c| icon("sidebar", glyph, c).into_any_element(), cx, |this, _, cx| this.toggle_sidebar(cx)))
+                            |c| toolbar_icon("sidebar", glyph, c, self.scale), cx, |this, _, cx| this.toggle_sidebar(cx)))
                     })
                     .when(self.t.photo.is_some(), |d| d.child(self.ghost("turn", t, b, b,
                         interactive && self.photo_ready(), false, "Rotate right (Ctrl+R)".into(),
-                        |c| icon("rotate-right", glyph, c).into_any_element(), cx, |this, _, cx| this.rotate(1, cx))))
+                        |c| toolbar_icon("rotate-right", glyph, c, self.scale), cx, |this, _, cx| this.rotate(1, cx))))
                     .when(has_doc, |d| d.child(self.ghost("find", t, b, b, interactive, self.t.find.open, "Find (Ctrl+F)".into(),
-                        |c| icon("search", glyph, c).into_any_element(), cx, |this, w, cx| {
+                        |c| toolbar_icon("search", glyph, c, self.scale), cx, |this, w, cx| {
                             if this.t.find.open { this.close_find(w, cx) } else { this.open_find(w, cx) }
                         })))
                     .child(self.ghost("open", t, b, b, interactive, false, "Open a file (Ctrl+O)".into(),
-                        |c| icon("open", glyph, c).into_any_element(), cx, |this, w, cx| this.ask_open(w, cx)))
+                        |c| toolbar_icon("open", glyph, c, self.scale), cx, |this, w, cx| this.ask_open(w, cx)))
                     .when(has_doc || self.t.photo.is_some(), |d| d.child(self.ghost("print", t, b, b, (interactive || self.print.is_some()) && !self.printing && (self.t.doc.as_ref().is_some_and(|d| d.can_print) || self.photo_ready()), self.print.is_some(),
                         if self.print.is_some() { "Close print (Esc)" } else if self.t.doc.as_ref().is_some_and(|d| !d.can_print) { "This PDF doesn't allow printing" } else { "Print (Ctrl+P)" }.into(),
-                        |c| icon("print", glyph, c).into_any_element(), cx, |this, _, cx| this.ask_print(cx))))
+                        |c| toolbar_icon("print", glyph, c, self.scale), cx, |this, _, cx| this.ask_print(cx))))
                 ).child(drag()))
             .when(self.tabs.len() < 2 || !interactive, |d| d.child(
                 div().h_full().min_w_0().flex_1().flex().items_center().justify_center().gap(px(6.0))
@@ -118,10 +118,10 @@ impl Reader {
                     .when(fit.opacity, |d| {
                         d.child(self.ghost("opacity", t, b, b, interactive, self.opacity.is_some(),
                             format!("Pinned opacity · {}%", self.pin_percent()),
-                            |c| icon("fade", glyph, c).into_any_element(), cx, |r, _, cx| r.show_opacity(cx)))
+                            |c| toolbar_icon("fade", glyph, c, self.scale), cx, |r, _, cx| r.show_opacity(cx)))
                     })
                     .child(self.ghost("more", t, b, b, interactive, self.more, "More (F10)".into(),
-                        |c| icon("more", glyph, c).into_any_element(), cx, |this, w, cx| {
+                        |c| toolbar_icon("more", glyph, c, self.scale), cx, |this, w, cx| {
                             let just_closed = this.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
                             this.more = !this.more && !just_closed;
                             this.menu = None;
@@ -134,7 +134,7 @@ impl Reader {
                     .when(fit.theme, |d| {
                         d.child(self.ghost("theme", t, b, b, interactive, false,
                             format!("{} theme · Switch to {}", self.settings.theme.name(), self.settings.theme.next().name()),
-                            |c| icon(self.settings.theme.glyph(), glyph, c).into_any_element(), cx, |this, _, cx| this.cycle_theme(cx)))
+                            |c| toolbar_icon(self.settings.theme.glyph(), glyph, c, self.scale), cx, |this, _, cx| this.cycle_theme(cx)))
                     })
                 ))
                 .child(caption("min", "minimize", WindowControlArea::Min, false))

@@ -1,0 +1,277 @@
+//! Opt in per saved file. A single user startup entry opens the checked list
+//! without sending paths through a shell or making a reminder topmost.
+use super::*;
+use crate::profile;
+use std::path::{Component, Prefix};
+const LIMIT: usize = 24;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Item {
+    file: PathBuf,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha: u8,
+    zoom: i32,
+    clean: bool,
+    dpi: u32,
+}
+fn eligible(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        && path.to_str().is_some_and(|s| !s.contains(['\n', '\r', '\t', '\0']) && !s[2..].contains(':'))
+        && is_text(path)
+        && !path.components().any(|s| matches!(s, Component::ParentDir))
+}
+fn local(p: &Path) -> bool {
+    if !eligible(p) {
+        return false;
+    }
+    let root = p.ancestors().last().unwrap_or(p);
+    // Only local disks. Never contact a share while signing in.
+    unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&HSTRING::from(root.as_os_str())) == 3 }
+}
+fn parse(s: &str) -> Vec<Item> {
+    s.lines()
+        .filter_map(|r| {
+            let (numbers, file) = r.split_once('\t')?;
+            let file = PathBuf::from(file);
+            if !eligible(&file) {
+                return None;
+            }
+            let [x, y, w, h, a, z, c, d]: [i32; 8] =
+                numbers.split_whitespace().map(str::parse).collect::<Result<Vec<_>, _>>().ok()?.try_into().ok()?;
+            if !(-100000..=100000).contains(&x)
+                || !(-100000..=100000).contains(&y)
+                || !(100..=20000).contains(&w)
+                || !(80..=20000).contains(&h)
+            {
+                return None;
+            }
+            Some(Item {
+                file,
+                x,
+                y,
+                w,
+                h,
+                alpha: a.clamp(50, 100) as u8,
+                zoom: z.clamp(60, 300),
+                clean: c == 1,
+                dpi: d.clamp(72, 768) as u32,
+            })
+        })
+        .take(LIMIT)
+        .collect()
+}
+fn encode(items: &[Item]) -> String {
+    items
+        .iter()
+        .map(|i| {
+            format!(
+                "{} {} {} {} {} {} {} {}\t{}\n",
+                i.x,
+                i.y,
+                i.w,
+                i.h,
+                i.alpha,
+                i.zoom,
+                i.clean as i32,
+                i.dpi,
+                i.file.display()
+            )
+        })
+        .collect()
+}
+fn load() -> Vec<Item> {
+    profile::path("reminders.txt").and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Vec::new, |s| parse(&s))
+}
+fn change(path: &Path, state: Option<Item>, explicit: bool) -> Result<(), String> {
+    let file = profile::path("reminders.txt").ok_or("Your Windows profile is unavailable.")?;
+    if !explicit && !file.is_file() {
+        return Ok(());
+    }
+    let mut undo = None;
+    let r = profile::update(&file, |old| {
+        let mut items = parse(old);
+        let before = !items.is_empty();
+        let index = items.iter().position(|i| crate::forms::same_path(&i.file, path));
+        match (index, state) {
+            (Some(i), Some(item)) => items[i] = item,
+            (None, Some(item)) if explicit && items.len() < LIMIT => items.push(item),
+            (None, Some(_)) if explicit => {
+                return (old.to_owned(), Err("You can have up to 24 startup reminders.".into()));
+            }
+            (Some(i), None) => {
+                items.remove(i);
+            }
+            _ => return (old.to_owned(), Ok(())),
+        }
+        let after = !items.is_empty();
+        if explicit && (before != after || after && index.is_none()) {
+            if let Err(e) = crate::defaults::at_login(after) {
+                return (old.to_owned(), Err(e));
+            }
+            if before != after {
+                undo = Some(before);
+            }
+        }
+        (encode(&items), Ok(()))
+    });
+    match r {
+        Ok(r) => r,
+        Err(_) => {
+            if let Some(previous) = undo {
+                let _ = crate::defaults::at_login(previous);
+            }
+            Err("Couldn’t update the reminder list.".into())
+        }
+    }
+}
+
+pub fn reminders() -> Vec<(String, String)> {
+    load()
+        .into_iter()
+        .map(|i| {
+            let name = i.file.to_string_lossy().into_owned();
+            (name.clone(), name)
+        })
+        .collect()
+}
+pub fn remove_reminder(id: &str) -> Result<(), String> {
+    change(Path::new(id), None, true)
+}
+pub fn restore() {
+    let files: Vec<_> = load().into_iter().filter(|i| local(&i.file) && i.file.is_file()).map(|i| i.file).collect();
+    if !files.is_empty() {
+        run_files(files, true);
+    }
+}
+
+impl Note {
+    pub(super) fn can_remind(&self) -> bool {
+        self.path.borrow().as_ref().is_none_or(|p| local(p))
+    }
+    fn item(&self) -> Option<Item> {
+        let file = self.path.borrow().clone()?;
+        load().into_iter().find(|i| crate::forms::same_path(&i.file, &file))
+    }
+    pub(super) fn is_reminder(&self) -> bool {
+        self.item().is_some()
+    }
+    fn current_state(&self, file: PathBuf) -> Option<Item> {
+        let mut r = RECT::default();
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                return None;
+            }
+            GetWindowRect(self.hwnd, &mut r).ok()?;
+            Some(Item {
+                file,
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
+                alpha: self.alpha.get(),
+                zoom: self.zoom.get(),
+                clean: self.clean.get(),
+                dpi: GetDpiForWindow(self.hwnd),
+            })
+        }
+    }
+    pub(super) fn toggle_reminder(&self) -> Result<(), String> {
+        if self.is_reminder() {
+            return change(&self.path.borrow().clone().unwrap_or_default(), None, true);
+        }
+        self.flush_note(false);
+        if self.dirty.get() {
+            return Err("Save your edits before setting a reminder.".into());
+        }
+        if self.path.borrow().is_none() && !self.save(true) {
+            return Ok(());
+        }
+        let file = self.path.borrow().clone().ok_or("Save your note first.")?;
+        if !local(&file) {
+            return Err("Save this note on a local drive to open it at sign-in.".into());
+        }
+        let state = self.current_state(file.clone()).ok_or("Couldn’t read this window’s position.")?;
+        change(&file, Some(state), true)
+    }
+    // Save as gives an autosaved draft its first user-selected name.
+    // Keep any sign-in reminder pointing to the user's working copy.
+    pub(super) fn move_draft_reminder(&self, old: &Path, new: PathBuf) -> Result<(), String> {
+        if !load().iter().any(|i| crate::forms::same_path(&i.file, old)) {
+            return Ok(());
+        }
+        if !local(&new) {
+            change(old, None, true)?;
+            return Err("Saved. Sign-in reminders need a file on a local drive. This reminder was turned off.".into());
+        }
+        let Some(item) = self.current_state(new) else {
+            return Ok(());
+        };
+        let file = profile::path("reminders.txt").ok_or("Your Windows profile is unavailable.")?;
+        profile::update(&file, |current| {
+            let mut list = parse(current);
+            if let Some(idx) = list.iter().position(|i| crate::forms::same_path(&i.file, old)) {
+                list.remove(idx);
+                if !list.iter().any(|i| crate::forms::same_path(&i.file, &item.file)) {
+                    list.push(item);
+                }
+            }
+            (encode(&list), ())
+        })
+        .map_err(|_| "The file was saved. Check the original reminder in Settings.".to_owned())
+    }
+    pub(super) fn remember(&self) {
+        if !self.selected.get() {
+            return;
+        }
+        for n in self.members() {
+            if let Some(p) = n.path.borrow().clone()
+                && let Some(mut state) = self.current_state(p.clone())
+            {
+                state.zoom = n.zoom.get();
+                let _ = change(&p, Some(state), false);
+            }
+        }
+    }
+    pub(super) fn restore_state(&self) {
+        let Some(i) = self.item() else {
+            return;
+        };
+        self.clean.set(i.clean);
+        self.change_opacity(i.alpha);
+        if self.send(EM_SETZOOM, i.zoom as usize, 100) != 0 {
+            self.zoom.set(i.zoom);
+        }
+        unsafe {
+            let r = RECT { left: i.x, top: i.y, right: i.x + i.w, bottom: i.y + i.h };
+            let m = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(m, &mut info).as_bool() {
+                let area = info.rcWork;
+                let width = i.w.min(area.right - area.left);
+                let height = i.h.min(area.bottom - area.top);
+                let x = i.x.clamp(area.left, area.right - width);
+                let y = i.y.clamp(area.top, area.bottom - height);
+                let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
+        self.layout();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restore_checked_local_text_only() {
+        let line = "23 -42 840 634 75 130 1 144\tC:\\Notes\\Čaj 1.txt\n";
+        assert_eq!(encode(&parse(line)), line);
+        for bad in ["\\\\server\\folder\\x.txt", "D:\\x.pdf", "C:\\a\\..\\x.txt", "C:\\x:other.txt"] {
+            assert!(parse(&format!("0 0 640 480 100 90 1 96\t{bad}")).is_empty());
+        }
+        assert_eq!(parse(&line.repeat(80)).len(), LIMIT);
+    }
+}

@@ -8,7 +8,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
 
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
 const TOO_LARGE: &str = "Notes can open and save up to 4 MB of text.";
 const UNSUPPORTED: &str = "Use a plain text file in UTF-8 or UTF-16 with a byte order mark.";
 const CHANGED: &str = "The file changed on disk. Save your edits as a different file.";
@@ -56,6 +56,10 @@ fn plain(text: &str) -> bool {
 impl Document {
     pub(super) fn blank() -> Self {
         Self { text: String::new(), encoding: Encoding::Utf8, endings: Vec::new(), source: None }
+    }
+
+    pub(super) fn recovery(&self) -> Self {
+        Self { text: String::new(), encoding: self.encoding, endings: self.endings.clone(), source: None }
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -248,6 +252,9 @@ mod tests {
             let doc = Document::decode(&input).unwrap();
             assert_eq!(doc.text, "Ćao\t🌙\nПрва\n第二\nthird");
             assert_eq!(doc.encode(&doc.text).unwrap(), input);
+            let copy = doc.recovery();
+            assert!(copy.source.is_none());
+            assert_eq!(copy.encode(&doc.text).unwrap(), input);
             let edited = "Ćao\t🌙\nПрва\n第二\nthird\nmore";
             assert_eq!(Document::decode(&doc.encode(edited).unwrap()).unwrap().text, edited);
         }
