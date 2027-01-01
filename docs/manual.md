@@ -15,6 +15,8 @@ Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Sky
 
 ### The glass
 
+![A note on clear glass: the words stay solid, the picture behind shows through](images/notes-glass.png)
+
 - The text is always solid. The slider at the foot of a note changes only the glass under it, from 100% down to 10%, so you can read a note and see what is behind it at the same time. What shows through is live.
 - Over a bright or busy background Skyleaf keeps enough glass for the text to stay readable, whatever the slider says. A small mark on the slider shows where that begins. The letters also get a soft ground of their own as the glass thins out.
 - The blurred part is a picture taken when you move or resize the note, bring another window to the front, or the light just outside its edges changes. A change only behind the middle of a note waits for one of these. A resting note takes next to no processor time.
@@ -60,6 +62,8 @@ In the reader, **Settings → General → Default apps → Set defaults…** ope
 
 ## Photos
 
+![A lake at dusk with a strip of photos from the same folder](images/photo-light.png)
+
 Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
 
 - Use **Left / Right** or the arrows at the sides to browse the folder in Explorer name order. **Home / End** jump to the first or last photo. The size bar shows the current photo’s place in the folder.
@@ -73,6 +77,8 @@ Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Ope
 To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text files, run `tools/register.ps1 -Exe <path-to-skyleaf.exe>`. Use `-Remove` to undo the per-user registration.
 
 ## PDFs
+
+![A PDF in Dark theme with thumbnails beside the page and the glass bar below](images/pdf-dark.png)
 
 - **Open:** the folder button or Ctrl+O, drop PDFs on the window, or "Open with → Skyleaf"
   (any PDF path on the command line: `skyleaf.exe file.pdf`). Images and PDFs open in separate windows by default.
