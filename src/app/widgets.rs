@@ -65,7 +65,10 @@ pub(crate) fn primary_look(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
 /// floats; solid `surface` where there is no backdrop. The caller places the returned box
 /// (absolute, left, top, width, max height) and puts the content (scrolling if need be) inside.
 pub(crate) fn glass_box(bd: Option<&crate::glass::Backdrop>, t: &Theme, radius: f32, scale: f32) -> Div {
-    let hairline = if t.dark() { with_alpha(gpui::white(), 30.0 / 255.0) } else { with_alpha(gpui::black(), 30.0 / 255.0) };
+    let lit = bd.is_some() && t.kind == theme::Kind::Dark;
+    let edge = gpui::rgb(0xd4e5ff).into();
+    let hairline = if lit { with_alpha(edge, 0.21) }
+        else if t.dark() { with_alpha(gpui::white(), 30.0 / 255.0) } else { with_alpha(gpui::black(), 30.0 / 255.0) };
     // (the hairline and the contact line are one physical pixel, as Skyshot's, at any scale)
     let one = 1.0 / scale.max(1.0);
     let d = div()
@@ -75,11 +78,13 @@ pub(crate) fn glass_box(bd: Option<&crate::glass::Backdrop>, t: &Theme, radius: 
         .border(px(one))
         .border_color(hairline)
         .shadow(vec![
-            BoxShadow { color: with_alpha(gpui::black(), if t.dark() { 0.36 } else { 0.16 }), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.) },
+            BoxShadow { color: with_alpha(if lit { gpui::rgb(0x050b20).into() } else { gpui::black() }, if t.dark() { 0.36 } else { 0.16 }),
+                offset: point(px(0.), px(if lit { 11. } else { 8. })), blur_radius: px(if lit { 32. } else { 28. }), spread_radius: px(0.) },
             BoxShadow { color: with_alpha(gpui::black(), 70.0 / 255.0 * if t.dark() { 1.0 } else { 0.4 }), offset: point(px(0.), px(0.)), blur_radius: px(0.5 * one), spread_radius: px(one) },
         ]);
     match bd {
-        Some(b) => d.child(img(b.image.clone()).absolute().top(px(-one)).left(px(-one)).w(px(b.size.0)).h(px(b.size.1))),
+        Some(b) => d.child(img(b.image.clone()).absolute().top(px(-one)).left(px(-one)).w(px(b.size.0)).h(px(b.size.1)))
+            .when(lit, |d| d.child(div().absolute().top_0().left(px(radius)).right(px(radius)).h(px(one)).bg(with_alpha(edge, 0.14)))),
         None => d.bg(t.pill),
     }
 }

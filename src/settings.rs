@@ -46,6 +46,11 @@ impl DefaultZoom {
     }
 }
 
+/// Shared by the reader, notes and Settings. Opacity has eleven stops.
+pub(crate) fn opacity_at(fraction: f32) -> u8 {
+    50 + (fraction.clamp(0., 1.) * 10.).round() as u8 * 5
+}
+
 pub fn stepped(value: i32, min: u8, max: u8) -> u8 {
     let value = value.clamp(min.into(), max.into());
     ((value + 2) / 5 * 5) as u8
@@ -201,7 +206,7 @@ impl Settings {
                 "default_zoom" => s.default_zoom = match v {
                     "width" => DefaultZoom::Width, "last" => DefaultZoom::Last, _ => DefaultZoom::Page,
                 },
-                "pin_opacity" => if let Ok(n) = v.parse() { s.pin_opacity = ((i32::clamp(n, 50, 90) + 5) / 10 * 10) as u8; },
+                "pin_opacity" => if let Ok(n) = v.parse() { s.pin_opacity = stepped(n, 50, 100); },
                 "ui_size" => if let Ok(n) = v.parse() { s.ui_size = stepped(n, 50, 150); },
                 "updates" => s.updates = v != "0",
                 "fast_wheel" => s.fast_wheel = v != "0",
@@ -373,6 +378,21 @@ mod tests {
     }
 
     #[test]
+    fn opacity_stops_clamp_and_match_persisted_values() {
+        assert_eq!(opacity_at(-0.1), 50);
+        assert_eq!(opacity_at(1.2), 100);
+        assert_eq!(opacity_at(0.54), 75);
+        assert_eq!(opacity_at(0.55), 80);
+        for step in 0..=10 {
+            let value = opacity_at(step as f32 / 10.);
+            assert_eq!(value, 50 + step * 5);
+            assert_eq!(Settings::parse(&format!("pin_opacity={value}\n")).pin_opacity, value);
+        }
+        assert_eq!(Settings::parse("pin_opacity=108").pin_opacity, 100);
+        assert_eq!(Settings::parse("pin_opacity=48").pin_opacity, 50);
+    }
+
+    #[test]
     fn legacy_sidebar_and_out_of_range_values() {
         let s = Settings::parse("sidebar=1\npin_opacity=61\nui_size=500");
         assert!(!s.text().contains("sidebar="));
@@ -381,7 +401,7 @@ mod tests {
         assert!(s.pdf_side.edge);
         assert_eq!(stepped(-1, 50, 90), 50);
         assert_eq!(stepped(98, 50, 150), 100);
-        for opacity in [50, 60, 70, 80, 90] {
+        for opacity in (50..=100).step_by(5) {
             for size in (50..=150).step_by(5) {
                 let s = Settings { pin_opacity: opacity, ui_size: size, ..Settings::default() };
                 assert_eq!(Settings::parse(&s.text()), s);

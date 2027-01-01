@@ -13,6 +13,7 @@ pub(super) struct RecentFile {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum StartItem {
     Open,
+    BlankNote,
     Settings,
     Recent(usize),
     Clear,
@@ -22,11 +23,12 @@ pub(super) enum StartItem {
 impl StartItem {
     fn step(from: Option<Self>, count: usize, back: bool) -> Self {
         use self::StartItem::*;
-        let n = if count > 0 { count + 4 } else { 2 };
+        let n = if count > 0 { count + 5 } else { 3 };
         let at = match from {
             Some(Open) => 0,
-            Some(Settings) => 1,
-            Some(Recent(i)) if i < count => i + 2,
+            Some(BlankNote) => 1,
+            Some(Settings) => 2,
+            Some(Recent(i)) if i < count => i + 3,
             Some(Clear) if count > 0 => n - 2,
             Some(Hide) if count > 0 => n - 1,
             _ => {
@@ -39,10 +41,11 @@ impl StartItem {
         };
         match (at + if back { n - 1 } else { 1 }) % n {
             0 => Open,
-            1 => Settings,
+            1 => BlankNote,
+            2 => Settings,
             i if i == n - 1 => Hide,
             i if i == n - 2 => Clear,
-            i => Recent(i - 2),
+            i => Recent(i - 3),
         }
     }
 }
@@ -106,6 +109,7 @@ impl Reader {
         self.start_key = None;
         match target {
             StartItem::Open => self.ask_open(window, cx),
+            StartItem::BlankNote => self.new_note(window, cx),
             StartItem::Settings => self.open_settings(window, cx),
             StartItem::Recent(i) if i < self.visible_recent() => {
                 let file = self.recent[i].clone();
@@ -160,14 +164,8 @@ impl Reader {
         .child(icon_on("open", 16., t.fill_text, t.fill_text))
         .child("Open a file…")
         .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.start_action(Open, w, cx)));
-        let settings = self.ghost(
-            "welcome-settings",
-            t,
-            96.,
-            32.,
-            true,
-            false,
-            "Settings (Ctrl+,)".into(),
+        let action = |id: &'static str, label: &'static str, glyph: &'static str, tip: &str, target, cx: &mut Context<Self>| self.ghost(
+            id, t, 100., 32., true, false, tip.into(),
             |color| {
                 div()
                     .flex()
@@ -176,13 +174,15 @@ impl Reader {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color)
-                    .child(icon("gear", 16., color))
-                    .child("Settings")
+                    .child(icon(glyph, 16., color))
+                    .child(label)
                     .into_any_element()
             },
             cx,
-            |r, w, cx| r.start_action(Settings, w, cx),
+            move |r, w, cx| r.start_action(target, w, cx),
         );
+        let note = action("welcome-note", "New note", "document", "New note (Ctrl+N)", BlankNote, cx);
+        let settings = action("welcome-settings", "Settings", "gear", "Settings (Ctrl+,)", Settings, cx);
         div()
             .absolute()
             .inset_0()
@@ -206,7 +206,7 @@ impl Reader {
                     div()
                         .text_size(px(14.))
                         .text_color(t.text2)
-                        .child("Image and PDF Viewer"),
+                        .child("PDFs, photos and notes"),
                 )
             })
             .child(
@@ -216,6 +216,7 @@ impl Reader {
                     .items_center()
                     .gap(px(12.))
                     .child(key_ring(open, self.start_key == Some(Open), radius, t))
+                    .child(key_ring(note, self.start_key == Some(BlankNote), radius, t))
                     .child(key_ring(settings, self.start_key == Some(Settings), radius, t)),
             )
             .when(!small, |d| {
@@ -470,8 +471,8 @@ mod tests {
     #[test]
     fn start_tab_order_only_includes_visible_actions() {
         for (n, items) in [
-            (0, vec![Open, Settings]),
-            (2, vec![Open, Settings, Recent(0), Recent(1), Clear, Hide]),
+            (0, vec![Open, BlankNote, Settings]),
+            (2, vec![Open, BlankNote, Settings, Recent(0), Recent(1), Clear, Hide]),
         ] {
             let mut it = None;
             for &item in items.iter().chain(items.first()) {

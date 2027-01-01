@@ -34,21 +34,31 @@ impl Drop for ComScope {
 }
 
 pub fn open_file(owner: isize) -> Option<PathBuf> {
+    open(owner, false)
+}
+
+pub fn open_text(owner: isize) -> Option<PathBuf> {
+    open(owner, true)
+}
+
+fn open(owner: isize, text: bool) -> Option<PathBuf> {
     let _com = ComScope::new();
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let text_filter = COMDLG_FILTERSPEC { pszName: w!("Text files"), pszSpec: w!("*.txt;*.md;*.log") };
         let filters = [
-            COMDLG_FILTERSPEC { pszName: w!("PDFs and photos"), pszSpec: w!("*.pdf;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.bmp;*.dib;*.tif;*.tiff;*.webp;*.ico;*.heic;*.heif;*.avif") },
+            COMDLG_FILTERSPEC { pszName: w!("PDFs, photos and text"), pszSpec: w!("*.txt;*.md;*.log;*.pdf;*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.bmp;*.dib;*.tif;*.tiff;*.webp;*.ico;*.heic;*.heif;*.avif") },
             COMDLG_FILTERSPEC { pszName: w!("PDF documents"), pszSpec: w!("*.pdf") },
             COMDLG_FILTERSPEC { pszName: w!("Photos"), pszSpec: w!("*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.gif;*.bmp;*.dib;*.tif;*.tiff;*.webp;*.ico;*.heic;*.heif;*.avif") },
+            text_filter,
             COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
         ];
-        dialog.SetFileTypes(&filters).ok()?;
+        dialog.SetFileTypes(if text { std::slice::from_ref(&text_filter) } else { &filters }).ok()?;
         dialog.SetFileTypeIndex(1).ok()?;
-        dialog.SetDefaultExtension(w!("pdf")).ok()?;
+        dialog.SetDefaultExtension(if text { w!("txt") } else { w!("pdf") }).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
-        dialog.SetTitle(w!("Open a file")).ok()?;
+        dialog.SetTitle(if text { w!("Open a text file") } else { w!("Open a file") }).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         shell_path(&dialog.GetResult().ok()?)
     }
@@ -97,32 +107,38 @@ fn selection(path: PathBuf, overwrite: &Overwrite) -> SaveTarget {
 /// Windows' Save dialog for a PDF: starting in `folder` with `name`; the path chosen (blocks: call
 /// it on a thread of its own).
 pub fn save_pdf(owner: isize, folder: &std::path::Path, name: &str) -> Option<SaveTarget> {
-    save_file(owner, folder, name, false)
+    save_file(owner, folder, name, SaveKind::Pdf)
 }
 
 /// Export never changes the source. The title makes the conversion explicit,
 /// particularly for animated, multi-page and high bit depth sources.
 pub fn export_png(owner: isize, folder: &std::path::Path, name: &str) -> Option<SaveTarget> {
-    save_file(owner, folder, name, true)
+    save_file(owner, folder, name, SaveKind::Png)
 }
 
-fn save_file(owner: isize, folder: &std::path::Path, name: &str, png: bool) -> Option<SaveTarget> {
+pub fn save_text(owner: isize, folder: &std::path::Path, name: &str) -> Option<SaveTarget> {
+    save_file(owner, folder, name, SaveKind::Text)
+}
+
+enum SaveKind { Pdf, Png, Text }
+
+fn save_file(owner: isize, folder: &std::path::Path, name: &str, kind: SaveKind) -> Option<SaveTarget> {
     use windows::Win32::UI::Shell::{FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog, SHCreateItemFromParsingName};
     use windows::core::HSTRING;
     let _com = ComScope::new();
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let (label, pattern, extension, title) = if png {
-            (w!("PNG image"), w!("*.png"), w!("png"), w!("Export displayed frame as PNG (8-bit, no metadata)"))
-        } else {
-            (w!("PDF documents"), w!("*.pdf"), w!("pdf"), w!("Save a copy of the PDF"))
+        let (label, pattern, extension, title) = match kind {
+            SaveKind::Png => (w!("PNG image"), w!("*.png"), w!("png"), w!("Export displayed frame as PNG (8-bit, no metadata)")),
+            SaveKind::Pdf => (w!("PDF documents"), w!("*.pdf"), w!("pdf"), w!("Save a copy of the PDF")),
+            SaveKind::Text => (w!("Text files"), w!("*.txt;*.md;*.log"), w!("txt"), w!("Save note as")),
         };
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: label, pszSpec: pattern }]).ok()?;
         dialog.SetDefaultExtension(extension).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM).ok()?;
         dialog.SetTitle(title).ok()?;
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
+        if !folder.as_os_str().is_empty() && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
             let _ = dialog.SetFolder(&item);
         }
         dialog.SetFileName(&HSTRING::from(name)).ok()?;

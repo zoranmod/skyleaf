@@ -15,7 +15,7 @@ pub(super) enum MenuStep {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuCmd {
     Save, SaveAs, Print, RotateRight, RotateLeft, Night, Clean, Pin, Update, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
-    SelectAll, Find, GoTo, TextTool, Tab(usize),
+    SelectAll, Find, GoTo, TextTool, BlankNote, Opacity, Tab(usize),
 }
 
 /// The same entries drive drawing, keyboard navigation and activation.
@@ -48,6 +48,7 @@ impl MenuCmd {
             Night => "moon",
             Clean => "clean",
             Pin => "pin",
+            Opacity => "fade",
             Update => "update",
             Settings => "gear",
             Open | Folder => "open",
@@ -57,7 +58,7 @@ impl MenuCmd {
             Recycle => "trash",
             SelectAll => "select",
             Find => "search",
-            GoTo => "document",
+            GoTo | BlankNote => "document",
             Tab(_) => "check",
         }
     }
@@ -191,8 +192,9 @@ impl Reader {
             }
             l.extend(self.photo_save_lines());
             if self.clean {
-                l.extend([item(Open, "Open a file…", "Ctrl+O", None, true), MenuLine::Sep]);
+                l.push(item(Open, "Open a file…", "Ctrl+O", None, true));
             }
+            l.extend([item(BlankNote, "New note", "Ctrl+N", None, true), MenuLine::Sep]);
             if self.clean && has_doc {
                 l.extend([item(Print, "Print…", "Ctrl+P", None, !self.printing && self.t.doc.as_ref().is_none_or(|d| d.can_print)), MenuLine::Sep]);
             }
@@ -209,6 +211,11 @@ impl Reader {
             l.extend([
                 item(Clean, "Clean view", "Ctrl+Shift+F", Some(self.clean), true),
                 item(Pin, "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true),
+            ]);
+            if self.pinned {
+                l.push(item(Opacity, format!("Pinned opacity…   {}%", self.pin_percent()), "", None, true));
+            }
+            l.extend([
                 MenuLine::Sep,
                 item(Update, "Check for updates", "", None, true),
                 // Always the last keyboard stop, even when pinned below a short list.
@@ -269,9 +276,11 @@ impl Reader {
             Night => self.toggle_setting(settings_ui::Key::Night, cx),
             Clean => self.toggle_clean(cx),
             Pin => self.toggle_pin(cx),
+            Opacity => self.show_opacity(cx),
             Update => self.check_updates(false, cx),
             Settings => self.open_settings(window, cx),
             Open => self.ask_open(window, cx),
+            BlankNote => self.new_note(window, cx),
             FitWindow => self.set_fit(Fit::Page, cx),
             Actual => self.zoom_to(1., None, cx),
             CopyPhoto => self.copy_photo(cx),

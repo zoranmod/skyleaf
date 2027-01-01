@@ -6,9 +6,9 @@ resolver = "3"
 
 [package]
 name = "skyleaf"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
-description = "Skyleaf: a small, fast PDF reader and photo viewer for Windows"
+description = "Skyleaf: PDFs, photos and plain-text notes for Windows"
 license = "Apache-2.0"
 build = "build.rs"
 
@@ -47,6 +47,7 @@ features = [
   "Win32_System_Variant",
   "Win32_UI_Controls",
   "Win32_UI_Controls_Dialogs",
+  "Win32_UI_Controls_RichEdit",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",

@@ -138,7 +138,11 @@ impl Reader {
         };
         let has_doc = self.t.doc.is_some();
         let welcome = !has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none();
-        let size_bar = (has_doc || photo) && (!self.clean || (live && self.t.page_edit));
+        let dock = live && clean && self.clean_dock && !self.clean_controls_blocked()
+            && !self.menu_open() && self.drag.is_none() && !self.t.page_edit
+            && self.clean_anim.is_none() && self.view.0 >= 258. && self.view.1 >= 144.
+            && self.t.side.target == 0. && !self.t.find.open;
+        let size_bar = (has_doc || photo) && (dock || !clean || (live && self.t.page_edit));
         let note_bottom = if size_bar { 64.0 } else { 20.0 };
         let turn_action = self.rotation_hint == Some(self.t.doc_id) && self.photo_save_ready();
         let saving_photo = live && photo && self.t.saving;
@@ -256,7 +260,9 @@ impl Reader {
                         .flex()
                         .justify_center()
                         .when(!live, |d| d.opacity(0.62))
-                        .child(if self.clean {
+                        .child(if dock {
+                            self.clean_tools(t, cx).into_any_element()
+                        } else if self.clean {
                             let pages = self.t.doc.as_ref().map_or(0, |doc| doc.pages.len());
                             self.page_editor(t, pages, cx).into_any_element()
                         } else {

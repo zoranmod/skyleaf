@@ -9,6 +9,21 @@ Move the viewer to choose where the next image or PDF opens. Skyleaf remembers t
 upper-left corner in `%APPDATA%\Skyleaf\window.txt` and adjusts the position when a
 larger page or photo needs more room. Maximizing the window keeps your saved position.
 
+## Plain-text notes
+
+Press **Ctrl+N** or choose **New note** on the start screen or in the ⋯ menu. Each note opens in an independent window. You can close the PDF or photo and keep the note open.
+
+- Move to the top or bottom edge to show the controls. Drag the top margin to move the window. Press **Esc** to leave clean view or **Ctrl+Shift+F** to toggle it. **F10** opens the menu.
+- Click the pin or press **Ctrl+Shift+T** to keep a reminder above other windows. Drag the opacity slider from 50% to 100%. You can keep typing while the note is translucent. The slider affects this note only. **Ctrl+Shift+O** cycles opacity.
+- Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Markdown stays plain text. Notes support UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file.
+- **Ctrl+Enter** adds a checkbox to a line. Press it again to check or uncheck the task. Markdown files use standard `- [ ]` and `- [x]` markers. Use **Ctrl+Z** to undo.
+- Clean notes use a softly blurred background where Windows supports it. The material refreshes after moving or resizing the note. OLED and disabled transparency effects use a solid background. A small dot indicates unsaved changes while controls are hidden.
+- **Ctrl+F** opens Find. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** goes back. **Esc** closes Find. **Ctrl++**, **Ctrl+−** and **Ctrl+0** change or reset the text size.
+- **Ctrl+S** saves. **F12** or **Ctrl+Shift+S** opens Save as. New notes use UTF-8. Skyleaf preserves the existing encoding and line endings. If another app changed the file, save a separate copy.
+- **Ctrl+W** closes a note. Skyleaf asks before discarding edits. Pinning lasts while the window is open. Save important reminders to disk before you leave.
+
+You can also run `skyleaf.exe --note` to open a blank note directly.
+
 ## Photos
 
 Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
@@ -52,6 +67,7 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
   largest complete page or photo that fits above the taskbar. Small photos stay at their native size.
 - **Clean view controls** — Drag the photo to move a non-maximized window, even when zoomed.
   Shift+drag pans the photo. Alt+drag moves a PDF window. Press **F10** for the menu.
+  Move to the bottom centre for New note, Pin, zoom and Fit. Move back to the page to hide the controls.
   The empty screen always shows the window controls. With a file open, move to the top-right
   corner for More, Leave clean view and Close. To show the full grip at the top, choose **Settings > Reading > Clean view controls > Top edge**. The right edge reveals a draggable scroll thumb. At the left edge,
   small sheets appear beside the paper, or over it when there is no room outside. A thin
@@ -64,7 +80,7 @@ To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/
 - **Pin on top** — Press Ctrl+Shift+T, click the pin on the grip, or choose **Pin on top**
   from ⋯. Turn on **Fade when pinned** in Settings → Appearance to fade the paper when the pointer leaves. It returns
   to full opacity when you point to the paper or thumbnails, move or resize the reader,
-  or open a dialog. Set **Pinned opacity** in Settings → Appearance to choose 50–90%.
+  or open a dialog. Use **Pinned opacity** in ⋯ while pinned, or in Settings → Appearance. Drag the slider from 50% to 100% in steps of 5%.
 - **Thumbnails:** every window starts with its column closed. Move to the left edge to peek.
   The strip opens outside the window on the left, or on the right if only that side fits.
   When it opens on the right, the right edge also reveals it. Maximized and full-screen

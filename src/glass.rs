@@ -161,14 +161,25 @@ fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usiz
     };
     let g = [((glass >> 8) & 255) as f32, ((glass >> 16) & 255) as f32, ((glass >> 24) & 255) as f32]; // BGR
     let t = tint / 255.0;
+    // One broad reflection across the sheet. Keep whites neutral and OLED black.
+    // Calculate the light once on the small texture, never in the frame loop.
+    let dark = kind == Kind::Dark;
     let mut out = Vec::with_capacity(bw * bh * 4);
     for (i, p) in a.iter().enumerate() {
         // (rounded with a little noise, different for each pixel: no bands on a smooth backdrop)
         let hash = (i as u32).wrapping_mul(2654435761).rotate_left(13).wrapping_mul(0x9E3779B1);
         let noise = (hash >> 24) as f32 / 255.0;
+        let gray = (p[0] + 2.0 * p[1] + p[2]) * 0.25;
+        let light = if dark {
+            let u = (i % bw) as f32 / bw as f32;
+            let v = (i / bw) as f32 / bh as f32;
+            0.065 * (1.0 - 0.56 * u - 0.84 * v).max(0.0).powi(2)
+        } else { 0.0 };
         for c in 0..3 {
-            let calmed = p[c] * keep + avg[c] * (1.0 - keep);
-            let v = calmed * (1.0 - t) + g[c] * t;
+            let source = if dark { (p[c] + (p[c] - gray) * 0.28).clamp(0., 255.) } else { p[c] };
+            let calmed = source * keep + avg[c] * (1.0 - keep);
+            let base = calmed * (1.0 - t) + g[c] * t;
+            let v = base + ([255., 235., 222.][c] - base) * light;
             out.push((v + noise).floor().clamp(0.0, 255.0) as u8);
         }
         out.push(255);
@@ -185,6 +196,16 @@ fn tint_alpha(bright: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_is_directional_and_oled_stays_neutral() {
+        let src = vec![35u8; 96 * 80 * 4];
+        let (_, _, dark) = glass(&src, 96, 80, 80., Kind::Dark);
+        let (_, _, oled) = glass(&src, 96, 80, 80., Kind::Oled);
+        assert!(dark[0] > dark[dark.len()-4]+8);
+        assert!(oled[0].abs_diff(oled[oled.len()-4]) <= 1);
+        assert!(dark.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
 
     #[test]
     fn glass_is_a_quarter_size_and_tinted_denser_over_white() {

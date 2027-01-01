@@ -619,8 +619,10 @@ impl Reader {
             self.show_toast("Windows couldn't change the pin state".into(), cx);
             return;
         }
+        if !pinned { self.close_opacity(cx); }
         self.pinned = pinned;
         self.sync_pin_fade(cx);
+        if pinned { self.show_opacity(cx); }
         let text = if self.pinned { "Pinned on top" } else { "Unpinned" };
         self.show_toast(text.into(), cx);
     }
@@ -634,7 +636,7 @@ impl Reader {
     }
 
     /// Keep the layer through a fade cycle. The original window style returns on unpin.
-    fn set_alpha(&mut self, a: u8) {
+    pub(super) fn set_alpha(&mut self, a: u8) {
         if a == self.alpha || self.hwnd == 0 {
             return;
         }
@@ -672,7 +674,7 @@ impl Reader {
     /// Whether anything shown depends on where the pointer is: a pinned window that fades, or
     /// clean view's controls until the pointer leaves the window.
     fn follows_pointer(&self) -> bool {
-        (self.pinned && self.settings.ghost) || (self.clean && (self.grip || self.bar_near.is_some()))
+        self.opacity.is_some() || (self.pinned && self.settings.ghost) || (self.clean && (self.grip || self.clean_dock || self.bar_near.is_some()))
     }
 
     /// Windows doesn't send a reader mouse move when the pointer crosses into another HWND.
@@ -719,6 +721,9 @@ impl Reader {
             let window = unsafe { GetCursorPos(&mut point).ok().map(|()| GetAncestor(WindowFromPoint(point), GA_ROOT)) };
             (window == Some(main), window.is_some() && window == self.flyout_hwnd())
         };
+        if self.opacity.is_some() && self.opacity_tick(over_main, cx) {
+            return Some(64);
+        }
         let moving = self.clean_moving() || (self.pinned && native_drag(main));
         if self.clean && !moving && !over_main && self.drag.is_none() {
             self.clear_clean_hover(cx);
@@ -740,14 +745,16 @@ impl Reader {
 
     pub(super) fn reset_clean_controls(&mut self) {
         self.grip = false;
+        self.clean_dock = false;
         self.bar_near = None;
         self.bar_until = None;
         self.bar_timer = None;
     }
 
     pub(super) fn clear_clean_hover(&mut self, cx: &mut Context<Self>) {
-        if self.grip || self.bar_near.is_some() {
+        if self.grip || self.clean_dock || self.bar_near.is_some() {
             self.grip = false;
+            self.clean_dock = false;
             self.bar_near = None;
             cx.notify();
         }
@@ -791,8 +798,10 @@ impl Reader {
             return;
         }
         let inside = x >= 0.0 && x < self.win.0 && y >= self.top_h() && y < self.win.1 + self.top_h();
+        if self.opacity.as_ref().is_some_and(|p| p.preview.is_some()) { return; }
         let grip = self.clean && inside && if self.corner_controls() {
-            x >= self.win.0 - (3.0 * self.grip_button() + 28.0) && y < GRIP_ZONE.max(self.grip_button() + 22.0)
+            let count = if self.corner_opacity() { 4. } else { 3. };
+            x >= self.win.0 - (count * self.grip_button() + 28.0) && y < GRIP_ZONE.max(self.grip_button() + 22.0)
         } else {
             y < GRIP_ZONE.max(self.grip_bottom() + 6.0)
         };
@@ -802,7 +811,13 @@ impl Reader {
         if edge.is_none() {
             self.bar_hover = None;
         }
-        if grip != self.grip || edge != self.bar_near {
+        // A narrow entry zone avoids covering the last lines while reading.
+        // Once visible, keep the dock reachable across its full height and gap.
+        let dock = self.clean && inside && self.win.1 >= 144. && self.view.0 >= 258.
+            && (x - self.left - self.view.0 / 2.).abs() <= 128.
+            && self.win.1 - y <= if self.clean_dock { 72. } else { 22. };
+        if dock != self.clean_dock || grip != self.grip || edge != self.bar_near {
+            self.clean_dock = dock;
             self.grip = grip;
             self.bar_near = edge;
             cx.notify();
@@ -901,7 +916,8 @@ impl Reader {
             .when(compact, |d| d.w_full().flex_wrap())
             .when(!corner, |d| d
                 .child(button("grip-pin", "pin", if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }, self.pinned, cx, |r, _, cx| r.toggle_pin(cx)))
-                .child(button("grip-fade", "fade", if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| r.toggle_setting(super::settings_ui::Key::Ghost, cx))))
+                .child(button("grip-fade", "fade", if self.pinned { "Pinned opacity" } else if self.settings.ghost { "Fade when pinned: on" } else { "Fade when pinned: off" }, self.settings.ghost, cx, |r, _, cx| if r.pinned { r.show_opacity(cx); } else { r.toggle_setting(super::settings_ui::Key::Ghost, cx) })))
+            .when(self.corner_opacity(), |d| d.child(button("grip-opacity", "fade", "Pinned opacity", self.opacity.is_some(), cx, |r, _, cx| r.show_opacity(cx))))
             .child(button("grip-more", "more", "More (F10)", self.more, cx, |r, w, cx| {
                 let just_closed = r.more_closed.is_some_and(|c| c.elapsed() < Duration::from_millis(200));
                 r.more = !r.more && !just_closed;

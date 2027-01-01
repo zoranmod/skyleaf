@@ -10,6 +10,7 @@ pub fn bind_keys(cx: &mut App) {
     let (f, sc) = (Some("Form"), Some("SaveCard"));
     cx.bind_keys([
         KeyBinding::new("ctrl-o", Open, r),
+        KeyBinding::new("ctrl-n", NewNote, r),
         KeyBinding::new("ctrl-t", AddText, r),
         KeyBinding::new("enter", DialogRun, Some("PdfText")),
         KeyBinding::new("tab", TabNext, Some("PdfText")),

@@ -69,6 +69,35 @@ impl Reader {
             .child(div().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2).child(format!("/ {pages}")))
     }
 
+    /// A transient glass toolbar in the clean window. It never changes document geometry.
+    pub(super) fn clean_tools(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = 244.;
+        let height = 42.;
+        let x = self.left + (self.view.0 - width) / 2.;
+        let y = self.view.1 - 16. - height;
+        let bd = self.panel_glass("clean-tools", (x, y, width, height), t);
+        let pct = (self.t.zoom * 100.).round() as i32;
+        let sign = |name: &'static str| move |color| icon(name, 16., color).into_any_element();
+        super::glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
+            .id("clean-tools").occlude().w(px(width)).h(px(height))
+            .flex().justify_center().items_center().gap(px(2.))
+            .child(self.ghost("dock-note", t, 32., 32., true, false, "New note (Ctrl+N)".into(),
+                sign("document"), cx, |r,w,cx| r.new_note(w,cx)))
+            .child(self.ghost("dock-pin", t, 32., 32., true, self.pinned,
+                if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }.into(),
+                sign("pin"), cx, |r,_,cx| r.toggle_pin(cx)))
+            .child(div().mx(px(3.)).w(px(1.)).h(px(16.)).bg(t.stroke2))
+            .child(self.ghost("dock-smaller", t, 32., 32., self.next_stop(-1).is_some(), false, "Smaller (Ctrl −)".into(),
+                sign("minus"), cx, |r,_,cx| r.zoom_step(-1,cx)))
+            .child(self.ghost("dock-percent", t, 52., 32., true, false, "Actual size (Ctrl+0)".into(),
+                move |color| div().font_family(NUM_FONT).text_size(px(12.)).text_color(color).child(format!("{pct}%")).into_any_element(),
+                cx, |r,_,cx| r.zoom_to(1.,None,cx)))
+            .child(self.ghost("dock-larger", t, 32., 32., self.next_stop(1).is_some(), false, "Larger (Ctrl +)".into(),
+                sign("plus"), cx, |r,_,cx| r.zoom_step(1,cx)))
+            .child(self.ghost("dock-fit", t, 32., 32., true, false, "Fit (Ctrl+9)".into(),
+                sign("fit-page"), cx, |r,_,cx| r.set_fit(Fit::Page,cx)))
+    }
+
     pub(super) fn size_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let pct = (self.t.zoom * 100.0).round() as i32;
         let photo = self.t.photo.as_ref();

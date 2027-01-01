@@ -1,5 +1,5 @@
 <#
-Registers Skyleaf for the current user (no admin rights): it appears under "Open with" for PDFs and photos
+Registers Skyleaf for the current user (no admin rights): it appears under "Open with" for PDFs, photos and text files
 and in Settings > Apps > Default apps, and gets a Start menu shortcut. Windows lets only the
 person choose the default app, so at the end it opens Skyleaf's page in Default apps for that.
 
@@ -110,7 +110,12 @@ if ($ShellOnly) {
     return
 }
 
+# Text is offered only for opening, never for PDF thumbnails or the print verb.
+$textId = 'Skyleaf.Text'
+foreach ($ext in '.txt','.md','.log') { $associations[$ext] = $textId }
+
 if ($Remove) {
+    Remove-Item "$classes\$textId" -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$classes\$progId" -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$classes\$imageId" -Recurse -ErrorAction SilentlyContinue
     Remove-Item "$classes\Applications\skyleaf.exe" -Recurse -ErrorAction SilentlyContinue
@@ -144,6 +149,10 @@ Set-Key "$classes\$imageId" @{ '(default)' = 'Photo'; 'FriendlyTypeName' = 'Phot
 Set-Key "$classes\$imageId\DefaultIcon" @{ '(default)' = $icon }
 Set-Key "$classes\$imageId\shell\open\command" @{ '(default)' = $open }
 Set-Key "$classes\$imageId\Application" @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationIcon' = $icon }
+Set-Key "$classes\$textId" @{ '(default)' = 'Text Document'; 'FriendlyTypeName' = 'Text Document' }
+Set-Key "$classes\$textId\DefaultIcon" @{ '(default)' = $icon }
+Set-Key "$classes\$textId\shell\open\command" @{ '(default)' = $open }
+Set-Key "$classes\$textId\Application" @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationIcon' = $icon }
 $supported = @{}
 foreach ($ext in $associations.Keys) {
     $typeId = $associations[$ext]
@@ -158,7 +167,7 @@ Set-Key "$classes\Applications\skyleaf.exe\DefaultIcon" @{ '(default)' = $icon }
 Set-Key "$classes\Applications\skyleaf.exe\shell\open\command" @{ '(default)' = $open }
 
 # Default apps in Settings
-Set-Key 'HKCU:\Software\Skyleaf\Capabilities' @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationDescription' = 'Image and PDF Viewer'; 'ApplicationIcon' = $icon }
+Set-Key 'HKCU:\Software\Skyleaf\Capabilities' @{ 'ApplicationName' = 'Skyleaf'; 'ApplicationDescription' = 'PDFs, photos and notes'; 'ApplicationIcon' = $icon }
 Set-Key 'HKCU:\Software\Skyleaf\Capabilities\FileAssociations' $associations
 Set-Key 'HKCU:\Software\RegisteredApplications' @{ 'Skyleaf' = 'Software\Skyleaf\Capabilities' }
 
@@ -168,7 +177,7 @@ $lnk = $ws.CreateShortcut($shortcut)
 $lnk.TargetPath = $Exe
 $lnk.WorkingDirectory = Split-Path $Exe
 $lnk.IconLocation = "$Exe,0"
-$lnk.Description = 'Image and PDF Viewer'
+$lnk.Description = 'PDFs, photos and notes'
 $lnk.Save()
 
 [Skyleaf.Shell]::SHChangeNotify(0x08000000, 0x1000, [IntPtr]::Zero, [IntPtr]::Zero)  # file associations changed

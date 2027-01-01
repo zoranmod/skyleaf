@@ -1,4 +1,4 @@
-﻿//! Skyleaf: a small, fast PDF reader and photo viewer for Windows.
+﻿//! Skyleaf: PDFs, photos and plain-text notes for Windows.
 #![windows_subsystem = "windows"]
 
 mod app;
@@ -12,6 +12,7 @@ mod icons;
 mod input;
 mod ipc;
 mod layout;
+mod notes;
 mod pdf;
 mod photo;
 mod positions;
@@ -54,12 +55,25 @@ fn log_panics() {
     }));
 }
 
+/// Text windows have their own message loop. Keep the reader's file order,
+/// including when a mixed selection starts with a text file.
+fn take_notes(paths: &mut Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut text = Vec::new();
+    paths.retain(|p| {
+        if !notes::is_text(p) { return true; }
+        text.push(p.clone());
+        false
+    });
+    text
+}
+
 fn main() {
     log_panics();
     trace::mark("main");
     // started by an update: the old Skyleaf finishes closing first
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let verb = args.first().and_then(|a| a.to_str());
+    let new_note = verb == Some("--note");
     let force_window = verb == Some("--new-window");
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));
     if !print_only && let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
@@ -76,6 +90,27 @@ fn main() {
     let mut paths: Vec<PathBuf> = files.into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
+    // Skip IPC, PDFium and GPUI entirely for a note. Only the extra
+    // windows in a multi-file selection need to start another process.
+    if !print_only {
+        if new_note && paths.is_empty() {
+            notes::run(None);
+            return;
+        }
+        let mut text = take_notes(&mut paths).into_iter();
+        let first = if paths.is_empty() { text.next() } else { None };
+        for path in text {
+            if let Err(error) = notes::launch(Some(&path)) {
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                use windows::core::{HSTRING, w};
+                unsafe { let _ = MessageBoxW(None, &HSTRING::from(error), w!("Skyleaf"), MB_ICONERROR | MB_OK); }
+            }
+        }
+        if let Some(path) = first {
+            notes::run(Some(path));
+            return;
+        }
+    }
     // A file is handed to the Skyleaf that runs, which opens a window or a tab for it. A
     // selection given in one invocation stays together: where files get windows, in its own.
     let settings = settings::Settings::load();
@@ -130,4 +165,17 @@ fn main() {
         cx.activate(true);
         trace::mark("window created");
     });
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_selection_separates_notes_and_preserves_order() {
+        let mut files = ["memo.TXT", "photo.png", "list.md", "doc.pdf", "notes.LOG"].map(PathBuf::from).to_vec();
+        assert_eq!(take_notes(&mut files), ["memo.TXT", "list.md", "notes.LOG"].map(PathBuf::from));
+        assert_eq!(files, ["photo.png", "doc.pdf"].map(PathBuf::from));
+        assert!(take_notes(&mut files).is_empty());
+    }
 }

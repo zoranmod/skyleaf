@@ -29,7 +29,7 @@ use crate::{backdrop, dialog, icons, print, trace};
 actions!(
     skyleaf,
     [
-        Open, Print, AddText, ZoomIn, ZoomOut, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
+        Open, NewNote, Print, AddText, ZoomIn, ZoomOut, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, PrintGo, PrintPrev, PrintNext, PrintFirst,
@@ -47,6 +47,7 @@ mod forms_ui;
 mod instances;
 mod keys;
 mod menus;
+mod opacity;
 mod messages;
 mod page_text;
 mod pane;
@@ -454,6 +455,7 @@ pub struct Reader {
     /// The grip and the scrollbar at the pointer, and the document whose scroll line is lingering.
     clean: bool,
     grip: bool,
+    clean_dock: bool,
     bar_near: Option<usize>,
     bar_until: Option<(u64, Instant)>,
     /// The scroll bar under the pointer (its thumb widens, Sky design section 6).
@@ -469,6 +471,7 @@ pub struct Reader {
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
     /// watch running.
     pinned: bool,
+    opacity: Option<opacity::Popup>,
     alpha: u8,
     owns_layer: bool,
     watching: bool,
@@ -665,10 +668,11 @@ impl Reader {
                 cx.notify();
             }
         }).detach();
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.last_active = Instant::now();
             } else if !this.print_only {
+                this.close_opacity(cx);
                 // (Windows can end Skyleaf without closing its windows, when it restarts)
                 this.save_places();
             }
@@ -770,6 +774,7 @@ impl Reader {
             before_clean: None,
             clean: clean_start,
             grip: false,
+            clean_dock: false,
             bar_near: None,
             bar_until: None,
             bar_hover: None,
@@ -780,6 +785,7 @@ impl Reader {
             sidebar_t: 0.0,
             sidebar_step: None,
             pinned: false,
+            opacity: None,
             alpha: 255,
             owns_layer: false,
             watching: false,
@@ -1040,8 +1046,24 @@ impl Reader {
 
     // ---- documents -------------------------------------------------------------------------
 
+    fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clean_controls_blocked() || self.print_only { return; }
+        if self.menu_open() {
+            self.close_menus();
+            window.focus(&self.focus);
+            cx.notify();
+        }
+        if let Err(error) = crate::notes::launch(None) {
+            self.show_error(error, cx);
+        }
+    }
+
     /// Opens a file in a tab here, or in a window of its own (then true), as Settings say.
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if crate::notes::is_text(&path) {
+            self.open_tab(path, cx);
+            return true;
+        }
         self.refresh_settings(cx);
         let occupied = self.t.doc.is_some() || self.t.photo.is_some() || self.t.opening.is_some() || self.t.password.is_some();
         if occupied && self.settings.separate_window(&path) {
@@ -1064,6 +1086,14 @@ impl Reader {
         // A tab switch would close a print preview or even cancel a batch job.
         if self.modal_open() || self.asking {
             self.pending_opens.push(path);
+            return;
+        }
+        // Keep this after the modal guard and before changing any tab state.
+        // A multi-file drop and a deferred open both pass through here.
+        if crate::notes::is_text(&path) {
+            if let Err(error) = crate::notes::launch(Some(&path)) {
+                self.show_error(error, cx);
+            }
             return;
         }
         if matches!(self.close_later, Some(forms_ui::CloseLater::Window(_))) || self.close_window_pending {
@@ -1169,6 +1199,8 @@ impl Reader {
         } else if self.menu_open() {
             self.close_menus();
             cx.notify();
+        } else if self.opacity.is_some() {
+            self.close_opacity(cx);
         } else if self.t.form_focus.is_some() {
             self.form_leave(cx);
         } else if self.t.page_edit {
@@ -1551,6 +1583,7 @@ impl Render for Reader {
         let modal = self.modal_open();
         let root = div().id("root").key_context(if modal { "ReaderDialog" } else { "Reader" })
             .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
+            .on_action(cx.listener(|this, _: &NewNote, w, cx| this.new_note(w, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
                 if this.tabs.len() > 1 {
                     this.request_close_tab(this.cur, cx);
@@ -1573,7 +1606,7 @@ impl Render for Reader {
                     if paths.paths().len() == 1 { this.open(p.clone(), cx); }
                     else { this.open_tab(p.clone(), cx); }
                 }
-                if !paths.paths().is_empty() { window.activate_window(); }
+                if paths.paths().iter().any(|p| !crate::notes::is_text(p)) { window.activate_window(); }
             }));
         if self.presentation_held {
             // Keep window/tab commands and picture-folder navigation live while the compositor
@@ -1654,6 +1687,7 @@ impl Render for Reader {
             .when(self.clean && (self.clean_home() || self.grip || self.more) && !self.clean_controls_blocked()
                 && (!self.t.find.open || self.grip_button_rows() == 0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
+            .when(self.opacity.is_some() && !self.menu_open() && !self.clean_controls_blocked(), |d| d.child(self.opacity_pill(&t, cx)))
             .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !self.clean && !modal),
                 |d| d.child(self.popup_menu(&t, cx)))
             .children(self.print_overlay(&t, window, cx))

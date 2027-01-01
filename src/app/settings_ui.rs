@@ -40,7 +40,7 @@ enum Item {
     Tab(usize),
     Switch(Key),
     Segment(Group, usize),
-    Size(u8),
+    Slider(Slider, u8),
     Shortcut(usize),
     DefaultApps,
     CheckNow,
@@ -53,7 +53,7 @@ enum Item {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Group { Pdf, Photos, Toolbar, Theme, Zoom, PdfSide, ImageSide, Opacity, Keys }
+enum Group { Pdf, Photos, Toolbar, Theme, Zoom, PdfSide, ImageSide, Keys }
 
 impl Group {
     fn label(self) -> &'static str {
@@ -62,7 +62,7 @@ impl Group {
             Self::Photos => "Open images in",
             Self::Toolbar => "Clean view controls",
             Self::Theme => "Theme", Self::Zoom => "Default PDF zoom",
-            Self::PdfSide => "PDF sidebar", Self::ImageSide => "Image sidebar", Self::Opacity => "Pinned opacity", Self::Keys => "Show",
+            Self::PdfSide => "PDF sidebar", Self::ImageSide => "Image sidebar", Self::Keys => "Show",
         }
     }
 
@@ -73,7 +73,6 @@ impl Group {
             Self::Theme => &["System", "Light", "Dark", "OLED"],
             Self::Zoom => &["Fit page", "Fit width", "As last time"],
             Self::PdfSide | Self::ImageSide => &["Edge + F9", "F9 only", "Off"],
-            Self::Opacity => &["50%", "60%", "70%", "80%", "90%"],
             Self::Keys => &["Files", "Reading", "Editing"],
         }
     }
@@ -98,7 +97,6 @@ fn item_icon(item: Item) -> &'static str {
             Group::Theme => "theme",
             Group::Zoom => "fit-page",
             Group::PdfSide | Group::ImageSide => "sidebar",
-            Group::Opacity => "opacity",
             Group::Keys => "keyboard",
         },
         Item::Switch(key) => match key {
@@ -109,7 +107,8 @@ fn item_icon(item: Item) -> &'static str {
             Key::Ghost => "fade",
             Key::Daily => "daily",
         },
-        Item::Size(_) => "size",
+        Item::Slider(Slider::Size, _) => "size",
+        Item::Slider(Slider::Opacity, _) => "opacity",
         Item::DefaultApps => "system",
         Item::DataFolder => "open",
         Item::Source => "code",
@@ -140,7 +139,7 @@ const ZOOMS: [DefaultZoom; 3] = [DefaultZoom::Page, DefaultZoom::Width, DefaultZ
 // The selector is a filter, not a preference. Keep the height steady while browsing.
 const SHORTCUTS: [[(&str, &str); 9]; 3] = [
     [
-        ("Open a file / Print", "Ctrl+O / Ctrl+P"),
+        ("Open / New note / Print", "Ctrl+O / Ctrl+N / Ctrl+P"),
         ("Save / Save as", "Ctrl+S / F12"),
         ("Next tab / Close tab", "Ctrl+Tab / Ctrl+W"),
         ("Previous tab", "Ctrl+Shift+Tab"),
@@ -176,11 +175,44 @@ const TRACK: f32 = 190.0;
 const KNOB_PAD: f32 = 9.0;
 const RUN: f32 = TRACK - 2.0 * KNOB_PAD;
 
-fn size_at(x: f32) -> u8 {
-    let start = W - PAD - 1.0 - 12.0 - TRACK + KNOB_PAD;
-    let fraction = ((x - start) / RUN).clamp(0.0, 1.0);
-    crate::settings::stepped((slider::MIN + fraction * (slider::MAX - slider::MIN)).round() as i32,
-        slider::MIN as u8, slider::MAX as u8)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slider { Size, Opacity }
+
+impl Slider {
+    fn bounds(self) -> (f32, f32) {
+        match self {
+            Self::Size => (slider::MIN, slider::MAX),
+            Self::Opacity => (50., 100.),
+        }
+    }
+
+    fn value(self, snap: &Snap) -> u8 {
+        match self {
+            Self::Size => snap.size,
+            Self::Opacity => snap.opacity,
+        }
+    }
+
+    fn at(self, x: f32) -> u8 {
+        let start = W - PAD - 1.0 - 12.0 - TRACK + KNOB_PAD;
+        let fraction = ((x - start) / RUN).clamp(0.0, 1.0);
+        match self {
+            Self::Opacity => crate::settings::opacity_at(fraction),
+            Self::Size => crate::settings::stepped((slider::MIN + fraction * (slider::MAX - slider::MIN)).round() as i32,
+                slider::MIN as u8, slider::MAX as u8),
+        }
+    }
+
+    fn key(self, current: u8, key: &str) -> u8 {
+        let (min, max) = self.bounds();
+        let step = if self == Self::Size { slider::STEP } else { 5. };
+        match key {
+            "home" => min as u8,
+            "end" => max as u8,
+            "left" | "down" => (current as f32 - step).max(min) as u8,
+            _ => (current as f32 + step).min(max) as u8,
+        }
+    }
 }
 
 const THEMES: [Choice; 4] = [Choice::System, Choice::Light, Choice::Dark, Choice::Oled];
@@ -212,8 +244,8 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
             vec![Item::Segment(Group::Toolbar, 0)],
         ],
         2 => vec![
-            vec![Item::Segment(Group::Theme, 0), Item::Size(0), Item::Switch(Key::Night)],
-            vec![Item::Switch(Key::Ghost), Item::Segment(Group::Opacity, 0)],
+            vec![Item::Segment(Group::Theme, 0), Item::Slider(Slider::Size, 0), Item::Switch(Key::Night)],
+            vec![Item::Switch(Key::Ghost), Item::Slider(Slider::Opacity, 0)],
         ],
         SHORTCUTS_TAB => vec![std::iter::once(Item::Segment(Group::Keys, 0))
             .chain((0..SHORTCUTS[0].len()).map(Item::Shortcut)).collect()],
@@ -237,7 +269,7 @@ const DESCRIPTIONS: [&str; 5] = [
     "Set zoom, navigation and clean view controls.",
     "Choose colours, control size and window opacity.",
     "Choose a category to see its keyboard shortcuts.",
-    "Image and PDF Viewer",
+    "PDFs, photos and notes",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,7 +296,7 @@ pub(super) struct SettingsWindow {
     /// What the keyboard is on (the ring shows only after a key was used).
     focused: Option<Item>,
     keyboard: bool,
-    dragging_size: bool,
+    dragging: Option<(Slider, u8)>,
     keys: usize,
     body: gpui::ScrollHandle,
     /// Only the latest timer matters while dragging the slider or the window.
@@ -378,14 +410,14 @@ impl Reader {
                     enabled: n != 2, edge: n == 0,
                 });
             }
-            Item::Segment(Group::Opacity, n) => {
-                self.settings.pin_opacity = 50 + 10 * n as u8;
+            Item::Slider(Slider::Opacity, n) => {
+                self.settings.pin_opacity = n;
                 if !self.settings.ghost {
                     self.settings.ghost = true;
                     self.sync_pin_fade(cx);
                 }
             }
-            Item::Size(n) => self.settings.ui_size = n,
+            Item::Slider(Slider::Size, n) => self.settings.ui_size = n,
             Item::Segment(Group::Theme, n) => {
                 self.settings.theme = THEMES[n];
                 self.system_light = backdrop::system_light();
@@ -428,17 +460,29 @@ impl Snap {
             Group::Zoom => ZOOMS.iter().position(|&z| z == self.zoom).unwrap_or(0),
             Group::PdfSide => self.pdf_side,
             Group::ImageSide => self.image_side,
-            Group::Opacity => ((self.opacity - 50) / 10) as usize,
             Group::Keys => keys,
         }
     }
 }
 
 impl SettingsWindow {
-    fn move_slider(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let n = size_at(x + W - f32::from(window.viewport_size().width));
-        if n != self.snap.size {
-            self.activate(Item::Size(n), window, cx);
+    /// Keep drag previews local. Saving on every pointer move would write the profile
+    /// repeatedly and compete with the reader's settings observer.
+    fn move_slider(&mut self, which: Slider, x: f32, window: &Window, cx: &mut Context<Self>) {
+        let n = which.at(x + W - f32::from(window.viewport_size().width));
+        if self.dragging != Some((which, n)) {
+            self.dragging = Some((which, n));
+            cx.notify();
+        }
+    }
+
+    fn release_slider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((which, n)) = self.dragging.take() {
+            if which.value(&self.snap) != n || (which == Slider::Opacity && self.snap.flags.contains(&(Key::Ghost, false))) {
+                self.activate(Item::Slider(which, n), window, cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -469,7 +513,7 @@ impl SettingsWindow {
                 });
             }));
         }));
-        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging_size: false, keys: 0, body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
+        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging: None, keys: 0, body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
     }
 
     fn items(&self) -> Vec<Item> {
@@ -492,7 +536,7 @@ impl SettingsWindow {
             Item::Tab(i) => {
                 if self.tab != i {
                     self.tab = i;
-                    self.dragging_size = false;
+                    self.dragging = None;
                     self.body = gpui::ScrollHandle::new();
                 }
             }
@@ -523,7 +567,7 @@ impl SettingsWindow {
                     cx.defer(move |cx| r.update(cx, |r, cx| r.check_updates(false, cx)));
                 }
             }
-            Item::Switch(_) | Item::Segment(_, _) | Item::Size(_) => {
+            Item::Switch(_) | Item::Segment(_, _) | Item::Slider(_, _) => {
                 if let Some(r) = self.reader.upgrade() {
                     // ("Saved" only once the file is written; a failed write says so instead)
                     let me = cx.entity().downgrade();
@@ -593,6 +637,13 @@ impl SettingsWindow {
                 }
                 self.keyboard = true;
             }
+            key @ ("left" | "right" | "up" | "down" | "home" | "end")
+                if matches!(self.focused, Some(Item::Slider(_, _))) => {
+                if let Some(item @ Item::Slider(which, _)) = self.focused {
+                    self.focus_item(item);
+                    self.activate(Item::Slider(which, which.key(which.value(&self.snap), key)), window, cx);
+                }
+            }
             "up" | "down" | "home" | "end" => {
                 let Some(Item::Tab(current)) = self.focused else { return };
                 let next = match ev.keystroke.key.as_str() {
@@ -606,7 +657,7 @@ impl SettingsWindow {
             }
             "space" | "enter" if !ev.is_held => {
                 // (the theme is one stop: the arrows choose it, Space keeps what they chose)
-                if let Some(item) = self.focused.filter(|i| !matches!(i, Item::Segment(_, _) | Item::Size(_))) {
+                if let Some(item) = self.focused.filter(|i| !matches!(i, Item::Segment(_, _) | Item::Slider(_, _))) {
                     self.focus_item(item);
                     self.activate(item, window, cx);
                 }
@@ -621,11 +672,6 @@ impl SettingsWindow {
                         let count = group.choices().len();
                         let next = (self.snap.selected(group, self.keys) + if right { 1 } else { count - 1 }) % count;
                         self.activate(Item::Segment(group, next), window, cx);
-                    }
-                    Some(Item::Size(_)) => {
-                        let step = if right { slider::STEP } else { -slider::STEP };
-                        let n = (self.snap.size as f32 + step).clamp(slider::MIN, slider::MAX);
-                        self.activate(Item::Size(n as u8), window, cx);
                     }
                     _ => {}
                 }
@@ -643,7 +689,7 @@ impl Render for SettingsWindow {
         if self.reader.upgrade().is_none() {
             return div().into_any_element();
         }
-        let Snap { kind, size: ui_size, last_check, flags, .. } = self.snap;
+        let Snap { kind, last_check, flags, .. } = self.snap;
         let t = theme::theme(kind);
         t.use_for_icons();
         // (the keys come to Settings whatever was clicked in it last)
@@ -797,7 +843,7 @@ impl Render for SettingsWindow {
         let row = |id: ((&'static str, usize), Item), title: &'static str, sub: Option<SharedString>, control: AnyElement, click: Option<Item>, cx: &mut Context<Self>| {
             // Below the usual minimum, give the selector an entire line.
             // Neither a clipped setting name nor an abbreviated option is useful.
-            if narrow && matches!(id.1, Item::Segment(_, _) | Item::Size(_)) {
+            if narrow && matches!(id.1, Item::Segment(_, _) | Item::Slider(_, _)) {
                 return div().id(id.0).px(px(12.)).h(px(80.)).flex_none().flex().flex_col()
                     .justify_center().gap(px(6.))
                     .child(div().flex().items_center().justify_between()
@@ -946,20 +992,26 @@ impl Render for SettingsWindow {
                                     Choice::Dark => "Dark surfaces",
                                     Choice::Oled => "Black background",
                                 }),
-                                Group::Opacity => Some(if on(Key::Ghost) { "When faded" } else { "Pick a level to fade" }),
                                 Group::Keys => None,
                             }.map(SharedString::from);
                             row(id, group.label(), detail, track.into_any_element(), None, cx).into_any_element()
                         }
-                        Item::Size(_) => {
-                            let offset = RUN * (ui_size as f32 - slider::MIN) / (slider::MAX - slider::MIN);
-                            let track = div().id("menu-size").relative().w(px(TRACK)).h(px(32.0))
+                        Item::Slider(which, _) => {
+                            let (name, title, detail) = match which {
+                                Slider::Size => ("menu-size", "Control size", "Menus and toolbars"),
+                                Slider::Opacity => ("pin-opacity", "Pinned opacity",
+                                    if on(Key::Ghost) { "When faded" } else { "Pick a level to fade" }),
+                            };
+                            let value = self.dragging.filter(|(active, _)| *active == which)
+                                .map_or_else(|| which.value(&self.snap), |(_, n)| n);
+                            let (min, max) = which.bounds();
+                            let offset = RUN * (value as f32 - min) / (max - min);
+                            let track = div().id(name).relative().w(px(TRACK)).h(px(32.0))
                                 .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, w, cx| {
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                                     this.keyboard = false;
-                                    this.focused = Some(Item::Size(0));
-                                    this.dragging_size = true;
-                                    this.move_slider(ev.position.x.into(), w, cx);
+                                    this.focused = Some(item);
+                                    this.move_slider(which, ev.position.x.into(), w, cx);
                                 }))
                                 .child(div().absolute().left(px(KNOB_PAD)).top(px(14.)).w(px(RUN))
                                     .h(px(4.)).rounded_full().bg(t.control_track())
@@ -968,9 +1020,9 @@ impl Render for SettingsWindow {
                                 .child(div().absolute().left(px(KNOB_PAD + offset - 7.)).top(px(9.))
                                     .size(px(14.)).rounded_full().bg(gpui::white()).border_1().border_color(t.border_strong));
                             let control = div().flex().gap(px(10.)).items_center()
-                                .child(div().font_family(NUM_FONT).text_size(px(12.5)).child(format!("{ui_size}%")))
+                                .child(div().font_family(NUM_FONT).text_size(px(12.5)).child(format!("{value}%")))
                                 .child(ring(track, item));
-                            row(id, "Control size", Some("Menus and toolbars".into()), control.into_any_element(), None, cx).into_any_element()
+                            row(id, title, Some(detail.into()), control.into_any_element(), None, cx).into_any_element()
                         }
                         Item::Shortcut(i) => {
                             let (name, keys) = SHORTCUTS[key_set][i];
@@ -1027,12 +1079,16 @@ impl Render for SettingsWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
-                if this.dragging_size && ev.pressed_button == Some(MouseButton::Left) {
-                    this.move_slider(ev.position.x.into(), w, cx);
-                } else { this.dragging_size = false; }
+                if let Some((which, _)) = this.dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.move_slider(which, ev.position.x.into(), w, cx);
+                    } else {
+                        this.release_slider(w, cx);
+                    }
+                }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_size = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging_size = false))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, w, cx| this.release_slider(w, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, w, cx| this.release_slider(w, cx)))
             .size_full()
             .relative()
             .overflow_hidden()
@@ -1102,10 +1158,26 @@ mod tests {
     #[test]
     fn menu_size_stops_and_endpoints() {
         let mid = W - PAD - 1. - 12. - TRACK / 2.;
-        assert_eq!(size_at(mid), 100);
-        assert_eq!(size_at(mid + RUN * 0.05), 105);
-        assert_eq!(size_at(0.), 50);
-        assert_eq!(size_at(W), 150);
+        assert_eq!(Slider::Size.at(mid), 100);
+        assert_eq!(Slider::Size.at(mid + RUN * 0.05), 105);
+        assert_eq!(Slider::Size.at(0.), 50);
+        assert_eq!(Slider::Size.at(W), 150);
+    }
+
+    #[test]
+    fn opacity_mouse_and_keyboard_share_all_stops() {
+        let start = W - PAD - 1. - 12. - TRACK + KNOB_PAD;
+        let opacity = Slider::Opacity;
+        assert_eq!(opacity.at(0.), 50);
+        assert_eq!(opacity.at(W), 100);
+        assert_eq!(opacity.key(75, "end"), 100);
+        assert_eq!(opacity.key(75, "home"), 50);
+        for i in 0..=10 {
+            let n = opacity.at(start + RUN * i as f32 / 10.);
+            assert_eq!(n, 50 + i * 5);
+            assert_eq!(opacity.key(n, "left"), (n - 5).max(50));
+            assert_eq!(opacity.key(n, "right"), (n + 5).min(100));
+        }
     }
 
     #[test]

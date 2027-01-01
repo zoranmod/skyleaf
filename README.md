@@ -1,6 +1,6 @@
 <p align="center"><img src="resources/icon-256.png" width="104" alt=""></p>
 <h1 align="center">Skyleaf</h1>
-<p align="center"><b>One fast, quiet window for your photos and PDFs on Windows.</b><br>
+<p align="center"><b>A fast, quiet PDF reader, photo viewer and plain-text notepad for Windows.</b><br>
 Free and open source. No account, no ads, nothing to install.</p>
 
 <p align="center">
@@ -23,6 +23,14 @@ Free and open source. No account, no ads, nothing to install.</p>
 - **Small and portable.** A 7 MB download. Unzip it and run it. To remove it, delete the folder and `%APPDATA%\Skyleaf`, where its settings are.
 
 ## A closer look
+
+### Keep a note beside your work
+
+Press **Ctrl+N** to start a note without leaving a document. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Each note opens in its own window.
+
+![A pinned note with the opacity slider and editing controls visible](docs/images/skyleaf-notes.png)
+
+Open **.txt**, **.md** and **.log** files as plain text. Find with **Ctrl+F**, save with **Ctrl+S**, or save a copy with **F12**. [Read the notes guide](docs/manual.md#plain-text-notes).
 
 ### Clean view: just the page, just the photo
 
@@ -82,7 +90,7 @@ There are good viewers already. This is where Skyleaf differs, and where another
 
 *As of December 2026, from each app's own pages. Something wrong or out of date? Please [open an issue](https://github.com/zoranmod/skyleaf/issues).*
 
-**Skyleaf is for you if** you open photos and PDFs all day and want them quickly, in one calm window. **It is not** a photo editor, a PDF editor or an e-book reader, and it can't highlight text yet.
+Skyleaf focuses on reading PDFs, browsing photos and writing quick notes. For advanced photo editing, PDF layout changes or highlighting, use a dedicated editor.
 
 ## Get it
 
@@ -92,7 +100,7 @@ There are good viewers already. This is where Skyleaf differs, and where another
 
 **Windows says it doesn't know the app?** The files are not signed yet. Choose **More info → Run anyway**. Each release has a SHA-256 checksum to compare with.
 
-**Open files with Skyleaf by default:** right-click a PDF or photo → **Open with** → **Choose another app** → **Choose an app on your PC** → `skyleaf.exe` → **Always**.
+**Open files with Skyleaf by default:** right-click a PDF, photo or text file → **Open with** → **Choose another app** → **Choose an app on your PC** → `skyleaf.exe` → **Always**.
 
 **Updating:** **⋯ → Check for updates → Install and restart**. Skyleaf checks the download and opens your files again. With several windows open, the new version starts once you have closed them all.
 
