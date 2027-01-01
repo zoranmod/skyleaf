@@ -28,6 +28,26 @@ fn new_draft() -> Result<PathBuf, String> {
     Err("Couldn’t create a unique draft.".into())
 }
 
+/// Brings the separate copy of a note that can't be saved up to date. If that copy can't be written
+/// any more, the text goes into another.
+fn back_up(
+    backup: &mut Option<(PathBuf, Document)>,
+    source: &Document,
+    text: &str,
+    fresh: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    if let Some((file, doc)) = backup.as_mut()
+        && (doc.text == text || doc.save(file, text).is_ok())
+    {
+        return Ok(());
+    }
+    let file = fresh()?;
+    let mut doc = source.recovery();
+    doc.save_as(&file, text, None)?;
+    *backup = Some((file, doc));
+    Ok(())
+}
+
 impl Note {
     pub(super) fn ensure_draft(&self) -> Result<(), String> {
         if self.path.borrow().is_none() {
@@ -57,16 +77,9 @@ impl Note {
     }
 
     fn recover(&self, text: &str) -> Result<(), String> {
-        let mut backup = self.recovery.borrow_mut();
-        if let Some((file, doc)) = backup.as_mut() {
-            if doc.text == text { Ok(()) } else { doc.save(file, text) }
-        } else {
-            let file = new_draft()?;
-            let mut doc = self.doc.borrow().recovery();
-            doc.save_as(&file, text, None)?;
-            *backup = Some((file, doc));
-            Ok(())
-        }
+        let result = back_up(&mut self.recovery.borrow_mut(), &self.doc.borrow(), text, new_draft);
+        self.exposed.set(result.is_err());
+        result
     }
 
     /// Writes what has changed. An error means the text is not where it belongs: it may still be
@@ -98,6 +111,7 @@ impl Note {
             let _ = KillTimer(Some(self.hwnd), AUTOSAVE);
             let _ = KillTimer(Some(self.hwnd), CHECKPOINT);
         }
+        self.checkpoint.set(false);
         if !self.dirty.get() || self.auto_blocked.get() {
             return;
         }
@@ -135,14 +149,45 @@ impl Note {
     fn settle(&self, result: &Result<(), String>) -> bool {
         let failing = result.is_err() || self.dirty.get();
         let first = !self.failed.replace(failing) && failing;
-        if failing && self.recovery.borrow().is_none() {
+        if failing && (self.exposed.get() || self.recovery.borrow().is_none()) {
             unsafe {
                 SetTimer(Some(self.hwnd), AUTOSAVE, 5000, None);
             }
         }
-        if first || !failing {
-            self.repaint();
-        }
+        self.repaint();
         first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_separate_copy_follows_every_edit_even_when_it_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("skyleaf-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one.txt"), dir.join("two.txt"));
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let source = Document::blank();
+        let mut backup = None;
+        back_up(&mut backup, &source, "A", || Ok(one.clone())).unwrap();
+        back_up(&mut backup, &source, "AB", || panic!("the first copy will do")).unwrap();
+        assert_eq!(read(&one), "AB");
+
+        let lock = |on| {
+            let mut p = std::fs::metadata(&one).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&one, p).unwrap();
+        };
+        lock(true);
+        // nowhere to write: an error, and the next try starts from the same place
+        assert!(back_up(&mut backup, &source, "ABC", || Err("full".into())).is_err());
+        back_up(&mut backup, &source, "ABC", || Ok(two.clone())).unwrap();
+        assert_eq!((read(&one), read(&two)), ("AB".into(), "ABC".into()));
+        lock(false);
+        back_up(&mut backup, &source, "ABCD", || panic!("the second copy will do")).unwrap();
+        assert_eq!(read(&two), "ABCD");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

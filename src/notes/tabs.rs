@@ -473,6 +473,26 @@ impl Note {
         }
     }
 
+    /// The empty note that held Undo goes, with its window only if nothing else is in it.
+    pub(super) fn expire(&self) {
+        if !self.passing.get() || self.dirty.get() || self.modal.get() {
+            return;
+        }
+        let others: Vec<_> = self.members().into_iter().filter(|n| n.hwnd != self.hwnd).collect();
+        if self.selected.get()
+            && let Some(next) = others.first()
+        {
+            next.take_frame(self, true);
+        }
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+        for n in others {
+            n.remember_tabs();
+            n.repaint();
+        }
+    }
+
     /// Takes the tab out of the notebook and stops its reminder. The text stays on disk.
     fn forget_tab(&self) -> Result<Option<Closed>, String> {
         let Some(file) = self.path.borrow().clone() else { return Ok(None) };

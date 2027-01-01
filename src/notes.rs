@@ -69,6 +69,8 @@ const WATCH: usize = 309;
 const CLEAREST: u8 = 10;
 const AUTOSAVE: usize = 304;
 const CHECKPOINT: usize = 306;
+/// Undo for the last note has run out.
+const EXPIRE: u32 = WM_APP + 10;
 const EDIT: usize = 200;
 const QUERY: usize = 201;
 const CLASS: PCWSTR = w!("SkyleafNote");
@@ -135,6 +137,10 @@ struct Note {
     auto_blocked: Cell<bool>,
     /// The last save did not work: the foot says so until one does.
     failed: Cell<bool>,
+    /// The newest text is not even in the separate copy.
+    exposed: Cell<bool>,
+    /// The timer that saves during continuous typing runs.
+    checkpoint: Cell<bool>,
     /// An empty note that only holds Undo for the one closed in its place, and goes with it.
     passing: Cell<bool>,
     tab_delta: Cell<i32>,
@@ -301,7 +307,9 @@ fn go_on_updated() {
         return;
     }
     UPDATED.set(false);
-    let hidden = |n: &Note| !n.members().iter().any(|m| unsafe { IsWindowVisible(m.hwnd) }.as_bool());
+    // (hidden by the clock, or minimized where there is no sign by the clock)
+    let seen = |h: HWND| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+    let hidden = |n: &Note| !n.members().iter().any(|m| seen(m.hwnd));
     let files = |hide: bool| -> Vec<PathBuf> {
         notes.iter().filter(|n| hidden(n) == hide).filter_map(|n| n.path.borrow().clone()).collect()
     };
@@ -453,6 +461,8 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             dirty: Cell::new(false),
             auto_blocked: Cell::new(false),
             failed: Cell::new(false),
+            exposed: Cell::new(false),
+            checkpoint: Cell::new(false),
             passing: Cell::new(false),
             tab_delta: Cell::new(0),
             modal: Cell::new(false),
@@ -822,6 +832,7 @@ impl Note {
         self.failed.set(false);
         self.draft_saved.set(self.path.borrow().as_deref().is_some_and(autosave::is_draft));
         self.recovery.take();
+        self.exposed.set(false);
         self.send(EM_SETMODIFY, 0, 0);
         self.dirty.set(false);
         self.title();
@@ -1180,8 +1191,11 @@ impl Note {
                         let draft = self.draft_saved.get() || self.path.borrow().is_none();
                         if !self.dirty.replace(true) {
                             self.title();
-                            // Continuous typing keeps moving the idle deadline, in a file as in a
-                            // note. Start a separate timer only on the first edit.
+                        }
+                        // Continuous typing keeps moving the idle deadline, in a file as in a
+                        // note. A separate timer runs from the first edit after each save, also
+                        // while only a separate copy can be written.
+                        if !self.checkpoint.replace(true) {
                             SetTimer(Some(hwnd), CHECKPOINT, 3000, None);
                         }
                         SetTimer(Some(hwnd), AUTOSAVE, if draft { 420 } else { 900 }, None);
@@ -1197,6 +1211,7 @@ impl Note {
                         self.auto_blocked.set(true);
                         let _ = KillTimer(Some(hwnd), AUTOSAVE);
                         let _ = KillTimer(Some(hwnd), CHECKPOINT);
+                        self.checkpoint.set(false);
                         if !self.modal.replace(true) {
                             error(
                                 Some(hwnd),
@@ -1209,6 +1224,7 @@ impl Note {
                 },
                 WM_COMMAND if l.0 == 0 => self.command(w.0 & 0xffff),
                 WM_CLOSE => self.command(CLOSE),
+                EXPIRE => self.expire(),
                 WM_QUERYENDSESSION => {
                     if !self.modal.get() {
                         self.flush_note(false);

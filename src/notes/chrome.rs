@@ -277,9 +277,9 @@ impl Note {
         if done {
             self.notice.take();
             if self.passing.get() && !self.dirty.get() {
-                // nobody wanted the closed note back: its window goes as well
+                // nobody wanted the closed note back
                 return unsafe {
-                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(self.hwnd), EXPIRE, WPARAM(0), LPARAM(0));
                 };
             }
         }
@@ -391,7 +391,8 @@ impl Note {
             label(dc, at(self.px(16), foot, right, r.bottom), &words, small.0, p.text, align);
         }
         if self.says_failed() {
-            let words = if self.recovery.borrow().is_some() { "Kept as a separate note" } else { "Not saved yet" };
+            let safe = self.recovery.borrow().is_some() && !self.exposed.get();
+            let words = if safe { "Kept as a separate note" } else { "Not saved yet" };
             let text = Font::new(self.px(13), 600);
             label(dc, at(self.px(16), foot, r.right - self.px(16), r.bottom), words, text.0, p.err_text, DT_CENTER);
         }
