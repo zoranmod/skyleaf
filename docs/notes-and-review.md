@@ -1,6 +1,6 @@
-# Notes and reader review after 0.15.0
+# Notes and reader changes in 0.16.0
 
-See [Plain-text notes](manual.md#plain-text-notes) for the controls. This describes changes in the working build, ahead of the next published release.
+See [Plain-text notes](manual.md#plain-text-notes) for the controls.
 
 ## Design
 
@@ -27,7 +27,7 @@ See [Plain-text notes](manual.md#plain-text-notes) for the controls. This descri
 | 12. HTTP | Existing HTTP links remain available for compatibility. An HTTP destination can be unencrypted. |
 | 13. Thumbnails | Existing PDFium behavior stands. A document permitting reading without a password can produce a thumbnail. A document requiring a password to open cannot. |
 
-## Manual checks before distribution
+## Checks that need a live Windows session
 
 - In a real Explorer session check the tray icon, including after Explorer restarts. Confirm the separate PDF and photo windows retain their ordinary taskbar buttons.
 - Enable one disposable reminder, sign out and back in and then disable it. Verify that another foreground application remains usable. Try monitors at different scales.

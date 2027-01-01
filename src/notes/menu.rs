@@ -35,6 +35,17 @@ impl Item {
     }
 }
 
+fn vertical_anchor(y: i32, top: i32, bottom: i32, rows: i32, gap: i32, tray: bool) -> (i32, bool) {
+    let pad = if tray { gap } else { 0 };
+    let below = y.max(top) + pad;
+    let above = y.min(bottom) - pad;
+    if above - top >= rows + gap && (tray || below + rows + gap > bottom) {
+        (above, true)
+    } else {
+        (below.min(bottom - rows - gap).max(top), false)
+    }
+}
+
 struct Menu {
     handle: HMENU,
     items: Vec<Item>,
@@ -212,24 +223,41 @@ impl Note {
         let px = |u: i32| (u * dpi + 48) / 96;
         let width = px(if right { 314 } else { 218 });
         let height = 2 * px(4) + items.iter().map(|i| px(if i.group { 41 } else { 32 })).sum::<i32>();
+        let tray = owner != self.hwnd;
         let mut x = if right { anchor.x - width } else { anchor.x };
         let mut y = anchor.y;
+        let mut align = TPM_TOPALIGN;
+        let mut sample_y = y;
+        let mut popup_x = x;
         unsafe {
             let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
                 let area = monitor.rcWork;
                 x = x.min(area.right - width).max(area.left);
-                if y + height > area.bottom && y - height >= area.top {
-                    y -= height;
+                popup_x = x;
+                if tray && anchor.x - area.left >= width + px(24) {
+                    popup_x = anchor.x.min(area.right - px(4));
+                    x = popup_x - width;
+                    align |= TPM_RIGHTALIGN;
                 }
-                y = y.min(area.bottom - height).max(area.top);
+                // Only Windows knows the final menu height, including the
+                // native border. Give it the bottom edge when opening upward.
+                // Subtracting the row heights here can make it flip twice.
+                let (edge, above) = vertical_anchor(anchor.y, area.top, area.bottom, height, px(4), tray);
+                y = edge;
+                if above {
+                    align |= TPM_BOTTOMALIGN;
+                    sample_y = y - height;
+                } else {
+                    sample_y = y;
+                }
             }
             let Ok(handle) = CreatePopupMenu() else {
                 return 0;
             };
             let glass = if self.appearance.get().glass && i64::from(width) * i64::from(height) <= 4_194_304 {
                 let scale = dpi as f32 / 96.;
-                crate::glass::take_screen((x, y, width, height), scale, self.appearance.get().kind)
+                crate::glass::take_screen((x, sample_y, width, height), scale, self.appearance.get().kind)
                     .and_then(|b| material::materialize(&b, width, height))
             } else {
                 None
@@ -279,8 +307,16 @@ impl Note {
                 }
             }
             ACTIVE.set(Some(menu.clone()));
-            let result = TrackPopupMenu(handle, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA, x, y, None, owner, None)
-                .0 as usize;
+            let result = TrackPopupMenu(
+                handle,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA | align,
+                popup_x,
+                y,
+                None,
+                owner,
+                None,
+            )
+            .0 as usize;
             ACTIVE.set(None);
             if menu.items.iter().any(|item| item.enabled && item.id == result) { result } else { 0 }
         }
@@ -426,5 +462,31 @@ impl Note {
             bounds.right -= size.cx + px(8);
         }
         label(dc, bounds, &row.name, m.face, ink, DT_LEFT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_edge_is_independent_of_tab_count_and_dpi() {
+        for dpi in [96, 120, 144, 192, 240] {
+            let px = |v: i32| (v * dpi + 48) / 96;
+            for tabs in [1, 3, 8] {
+                let height = (tabs + 2) * px(32) + 2 * px(41) + 2 * px(4);
+                let bottom = -px(48);
+                assert_eq!(vertical_anchor(-px(23), -px(1080), bottom, height, px(4), true), (bottom - px(4), true));
+                assert_eq!(vertical_anchor(-px(120), -px(1080), bottom, height, px(4), true), (-px(124), true));
+                assert_eq!(vertical_anchor(14, 40, 40 + px(1080), height, px(4), true), (40 + px(4), false));
+            }
+        }
+    }
+
+    #[test]
+    fn tall_menus_and_regular_popups_remain_in_the_work_area() {
+        assert_eq!(vertical_anchor(844, 0, 820, 1200, 4, true), (0, false));
+        assert_eq!(vertical_anchor(40, 0, 820, 300, 4, false), (40, false));
+        assert_eq!(vertical_anchor(552, 0, 820, 300, 4, false), (552, true));
     }
 }

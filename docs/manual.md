@@ -13,22 +13,52 @@ larger page or photo needs more room. Maximizing the window keeps your saved pos
 
 Press **Ctrl+N** or choose **Notes** on the start screen or in the ⋯ menu. Skyleaf resumes your notes or opens an empty note the first time. You can close the PDF or photo and keep the note open. In a note, **+** or **Ctrl+N** opens a new tab with the same window size, position and opacity.
 
+### Tabs and windows
+
 - Move to the top or bottom edge to show the controls. Drag the top margin to move the window. Press **Esc** to leave clean view or **Ctrl+Shift+F** to toggle it. **F10** opens the menu. **F6** focuses the controls. Use **Tab** or **Shift+Tab** to move, **Enter** to activate, the arrow keys to adjust opacity and **Esc** to return to the editor.
 - **Ctrl+Tab** and **Ctrl+Shift+Tab** switch notes. Drag a tab out or press **Ctrl+Shift+N** to give it a window. Drag the detached title onto another note’s title bar to join them. Edges snap together as you move notes. Hold **Shift** to bypass edge snapping.
 - Click the pin or press **Ctrl+Shift+T** to keep a reminder above other windows. Drag the opacity slider from 50% to 100%. You can keep typing while the note is translucent. The slider affects every tab in the current note window. You can turn off the pin while keeping the same opacity. **Ctrl+Shift+O** cycles opacity.
-- Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Markdown stays plain text. Notes support UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file.
-- To dictate, put the caret in a note and click **Microphone → Start voice typing** or press **Win+H**. Wait until Windows shows **Listening**. Click the microphone on the Windows panel to stop. Stop before changing apps or tabs. Text entered this way uses the same undo and autosave features as typing.
-- [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc) uses online speech recognition. Windows manages the microphone and recognition model. Skyleaf does not receive or store the audio. Use **Win+Space** to switch input languages, or **Microphone → Language settings…** to add one. Windows 11 lists Croatian (Croatia) as supported. Recognition of Bosnian or Serbian using that setting can vary.
-- **Ctrl+Enter** adds a checkbox to a line. Press it again to check or uncheck the task. Markdown files use standard `- [ ]` and `- [x]` markers. Use **Ctrl+Z** to undo.
-- Use the theme icon beside **⋯** to choose **System**, **Light**, **Dark** or **OLED**. The reader and all note tabs share this setting.
-- Clean notes use a softly blurred background where Windows supports it. The material refreshes after moving or resizing the note. OLED and disabled transparency effects use a solid background. A small dot indicates unsaved changes while controls are hidden.
-- **Ctrl+F** opens Find. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** goes back. **Esc** closes Find. **Ctrl++**, **Ctrl+−** and **Ctrl+0** change or reset the text size.
+
+### Autosave and recovery
+
 - Notes save inside Skyleaf after about 0.4 seconds without typing, about every 3 seconds during continuous typing, and before switching or closing a tab. No file name is required. **Ctrl+S**, **F12** or **⋯ → Save a copy…** exports the current note. Later changes stay in Skyleaf.
 - **Editing a text file you opened updates that file automatically**, usually after 0.9 seconds. Use **F12** to switch to another file. Pinning the file or grouping it with other tabs also adds the local file to the notebook. Opening an unrelated PDF, photo or text file does not reopen your notebook.
 - Keep a backup of `%APPDATA%\Skyleaf`. The local text is in `Drafts` and `notebook.txt` records open tabs, the active tab, window positions, text zoom, pin and opacity. Use **⋯ → Open drafts…** for older drafts or a closed note.
 - New notes use UTF-8. Existing files keep their encoding and line endings. If the original changed elsewhere, Skyleaf tries to keep your edits in a separate draft. Use **Save as** to choose a different file. If saving fails or a paste is incomplete, check the text and save before leaving.
+
+![The active Note 1 tab and two file tabs after reopening Skyleaf](images/notes-restored.png)
+
+*After reopening Notes, the photo ideas are still in the active tab beside the route and packing list.*
+
+### Editing and finding text
+
+- Open a `.txt`, `.md` or `.log` file with **Ctrl+O**, drop it onto the reader or use **Open with** in Explorer. Markdown stays plain text. Notes support UTF-8 with or without a BOM and UTF-16 with a BOM, up to 4 MiB per file.
+- **Ctrl+Enter** adds a checkbox to a line. Press it again to check or uncheck the task. Markdown files use standard `- [ ]` and `- [x]` markers. Use **Ctrl+Z** to undo.
+- **Ctrl+F** opens Find. **Enter** or **F3** goes forward, **Shift+Enter** or **Shift+F3** goes back. **Esc** closes Find. **Ctrl++**, **Ctrl+−** and **Ctrl+0** change or reset the text size.
+
+![The Find bar at the bottom of a checklist with the word camera highlighted](images/notes-find.png)
+
+### Voice typing
+
+- To dictate, put the caret in a note and click **Microphone → Start voice typing** or press **Win+H**. Wait until Windows shows **Listening**. Click the microphone on the Windows panel to stop. Stop before changing apps or tabs. Text entered this way uses the same undo and autosave features as typing.
+- [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc) uses online speech recognition. Windows manages the microphone and recognition model. Skyleaf does not receive or store the audio. Use **Win+Space** to switch input languages, or **Microphone → Language settings…** to add one. Windows 11 lists Croatian (Croatia) as supported. Recognition of Bosnian or Serbian using that setting can vary.
+
+### Theme and opacity
+
+- Use the theme icon beside **⋯** to choose **System**, **Light**, **Dark** or **OLED**. The reader and all note tabs share this setting.
+- Clean notes use a softly blurred background where Windows supports it. The material refreshes after moving or resizing the note. OLED and disabled transparency effects use a solid background. A small dot indicates unsaved changes while controls are hidden.
+
+<img src="images/notes-theme.png" width="328" alt="The note theme menu with Light selected among System, Light, Dark and OLED">
+
+### Closing, restoring and starting notes at sign-in
+
 - **Ctrl+W** or the small tab **×** asks before removing a saved note from the notebook and stopping its sign-in reminder. The draft or original file stays on disk. Closing a window with the upper-right **×** keeps its tabs for next time. Minimize hides the note in the Windows notification area. Click the Skyleaf Notes icon to restore it or right-click for **Restore notes**, individual notes and **Exit notes**. If the tray is unavailable, each visible note window gets a taskbar button.
 - Use **⋯ → Open at sign-in** on up to 24 local notes. They reopen without requesting focus and keep their last pin and opacity. Pinning alone never enables startup. Manage them in **Settings → General → Startup reminders → Show list**. Disabling a reminder leaves the file intact.
+
+<img src="images/notes-tray.png" width="332" alt="Skyleaf Notes tray menu with Open drafts, Restore notes, three individual files and Exit notes">
+
+*Right-click the leaf near the clock and choose a tab by name. Use **Restore notes** to bring back the group.*
+
 - In the reader, **Settings → General → Default apps → Set defaults…** opens Windows Settings. Choose which supported PDFs, images and plain-text formats to open with Skyleaf.
 
 You can also run `skyleaf.exe --note` to resume your notebook directly.
@@ -45,7 +75,7 @@ Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Ope
 - **Ctrl+C** copies the displayed orientation, and **Ctrl+P** opens the print preview. Right-click for **Show in folder**. **Delete** asks before moving the photo to the Recycle Bin.
 - **Ctrl+Shift+F** wraps the clean window around the photo. Pin and fade work here too. **Image sidebar** in Settings → Reading controls the folder thumbnail strip.
 
-To list Skyleaf among Windows’ available apps for PDFs and photos, run `tools/register.ps1 -Exe <path-to-skyleaf.exe>`. Use `-Remove` to undo the per-user registration.
+To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text files, run `tools/register.ps1 -Exe <path-to-skyleaf.exe>`. Use `-Remove` to undo the per-user registration.
 
 ## PDFs
 

@@ -1,129 +1,127 @@
-<p align="center"><img src="resources/icon-256.png" width="104" alt=""></p>
+<p align="center"><img src="resources/icon-256.png" width="96" alt=""></p>
 <h1 align="center">Skyleaf</h1>
-<p align="center"><b>A fast, quiet PDF reader, photo viewer and plain-text notepad for Windows.</b><br>
-Free and open source. No account, no ads, nothing to install.</p>
+<p align="center"><b>Read PDFs, browse photos and keep plain-text notes on Windows.</b><br>
+Free and open source. Extract the ZIP and run the app.</p>
 
 <p align="center">
 <a href="https://github.com/zoranmod/skyleaf/releases/latest"><img src="https://img.shields.io/github/v/release/zoranmod/skyleaf?label=latest" alt="Latest release"></a>
-<a href="https://github.com/zoranmod/skyleaf/releases"><img src="https://img.shields.io/github/downloads/zoranmod/skyleaf/total?label=downloads" alt="Downloads"></a>
-<a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-blue" alt="Licence: Apache 2.0"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-blue" alt="Apache 2.0 licence"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4" alt="Windows 10 and 11">
 </p>
 
-<p align="center"><b><a href="https://github.com/zoranmod/skyleaf/releases/latest">Download for Windows</a></b> &nbsp;·&nbsp; <a href="docs/manual.md">Manual</a> &nbsp;·&nbsp; <a href="#how-it-compares">How it compares</a></p>
+<p align="center"><b><a href="https://github.com/zoranmod/skyleaf/releases/latest">Download for Windows x64</a></b> &nbsp;·&nbsp; <a href="#notes">Notes</a> &nbsp;·&nbsp; <a href="#pdfs">PDFs</a> &nbsp;·&nbsp; <a href="#photos">Photos</a> &nbsp;·&nbsp; <a href="docs/manual.md">Manual</a></p>
 
-![A PDF open in Skyleaf's Dark theme, with numbered page thumbnails beside it](docs/images/pdf-dark.png)
+![A page of the Six Ridges trail guide and a sunset photo in two clean windows](docs/images/clean-view.png)
 
-## Why Skyleaf
+**Clean view** wraps each window around the page or photo. Press **Ctrl+Shift+F** to switch views. Move the pointer to the edge to bring the controls back. Press **Ctrl+Shift+T** to keep a reference above your other windows.
 
-- **It is there at once.** On the PC it is made on, the first page of a PDF is on screen about a quarter of a second after Skyleaf starts. While Skyleaf is running, the next file takes about 0.05 seconds.
-- **One app for PDFs, photos and notes.** Photos and PDFs share the same window, keys and look. No browser around your document, no library to import your photos into.
-- **It stays out of the way.** Clean view removes everything but the page or the photo.
-- **Your files stay yours.** Skyleaf opens them on your PC and sends them nowhere. The only thing it asks the internet for is whether there is a new version, and you can turn that off.
-- **Small and portable.** A 7 MB download. Unzip it and run it. To remove it, delete the program folder. Back up `%APPDATA%\Skyleaf` before removing your profile. It contains your notes and settings.
+## Getting started
 
-## A closer look
+1. Download `Skyleaf-<version>-win-x64.zip` from the [latest release](https://github.com/zoranmod/skyleaf/releases/latest). The download is about 7 MB.
+2. Extract the **whole folder** to a writable location, such as `%LOCALAPPDATA%\Programs\Skyleaf`. Keep the files together.
+3. Run `skyleaf.exe`. Drop a file onto the window, press **Ctrl+O** to open one, or **Ctrl+N** to start a note.
 
-### Keep a note beside your work
+**Already using Skyleaf?** Save your work, close other Skyleaf windows and choose **⋯ → Check for updates → Install and restart** in the reader.
 
-Press **Ctrl+N** to open **Notes** without leaving a document. Your tabs, positions, pin and opacity return next time. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Type or use the microphone button for [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc). Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Add tabs with **+**, drag a tab out to make a separate window or drop it on another note’s title to join it. Minimized notes stay in the notification area.
+Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates require Windows 10 1803 or later. The binaries are unsigned. A SHA-256 file accompanies each ZIP so you can check the download.
 
-![Two note tabs with the microphone, pin and opacity slider visible](docs/images/skyleaf-notes.png)
+## Notes
 
-Open **.txt**, **.md** and **.log** files as plain text. Edits save automatically after a short pause. New notes stay in Skyleaf. Use **Ctrl+S** to export a copy, or **⋯ → Open drafts** to recover a closed note. Files you open are edited in place. Enable **Open at sign-in** on individual reminders. Choose supported file types in **Settings → General → Set defaults**. [Read the notes guide](docs/manual.md#plain-text-notes).
-
-### Clean view: just the page, just the photo
-
-Press **Ctrl+Shift+F** and the window becomes the paper itself. Pin it above your other windows and let it fade while you work next to it. Good for a recipe, a plan, a reference picture.
-
-![A PDF page and a photo in clean view, without any window around them](docs/images/clean-view.png)
-
-### Photos
-
-Browse a folder with the arrow keys, zoom around the pointer with the wheel, and see every pixel sharp. **Save rotation** turns a JPEG without compressing it again, including most photos from phones.
-
-![A photo in the Light theme with the folder's pictures beside it](docs/images/photo-light.png)
-
-### Two documents, side by side
-
-Compare two versions, or a plan and its photo. Link them and they scroll together.
-
-![Two PDFs next to each other in one window](docs/images/side-by-side.png)
-
-### Write on a PDF
-
-Fill in forms, or click anywhere and type a name, a date or a note, even on a scan. Your text prints with the page and can be changed later.
-
-![Typing a note on a PDF page](docs/images/add-text.png)
+Keep a packing list beside a trail guide. Press **Ctrl+N** in the reader to resume your notebook. In a note, press **Ctrl+N** or click **+** for a new tab. It shares the window’s position, size and opacity.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/photo-oled.png" alt="A night photo in the OLED theme"><br><b>Four themes.</b> System, Light, Dark and OLED, which is truly black.</td>
-<td width="50%"><img src="docs/images/settings.png" alt="The Appearance page of Settings"><br><b>Settings that explain themselves.</b> Changes apply at once.</td>
+<td width="50%"><img src="docs/images/notes-route.png" alt="Saturday schedule in the Route tab with Packing beside it"><br><b>Plan the day.</b> Drag a tab out to give it a window. Drop it on another note’s title bar to put the tabs back together.</td>
+<td width="50%"><img src="docs/images/skyleaf-notes.png" alt="Packing tab in Dark theme with two checked tasks, the pin and the opacity slider at 85%"><br><b>Check things off.</b> Press <b>Ctrl+Enter</b> to add or toggle a checkbox. Pin the list and adjust its opacity while you work.</td>
 </tr>
 </table>
 
-## What it does
+- **New notes save locally as you type.** Close the window and your tabs return next time. **Ctrl+S** exports a copy. Later edits stay in the notebook.
+- **Existing text files autosave in place.** Skyleaf opens `.txt`, `.md` and `.log` as plain text. Press **F12** before editing if you want to work on a copy.
+- **Bring back a reminder.** Right-click the leaf near the Windows clock to restore notes or switch tabs. Choose **⋯ → Open at sign-in** in a note to have it reopen when you sign in. The pin only controls which window stays on top.
+- **Dictate a note.** Click the microphone or press **Win+H**. Windows handles voice typing and uses online speech recognition.
 
-| Photos | PDFs | Both |
-|---|---|---|
-| JPEG, PNG, WebP, GIF, BMP, TIFF, ICO | Search as you type, accents don't matter (*sta* finds *Šta*) | Tabs or separate windows |
-| HEIC and AVIF with Windows' codecs | Forms and passwords | Clean view, pin on top, fade |
-| Rotation saved without quality loss | Add text, also on scans | Side by side, with linked scrolling for PDFs |
-| Copy, export as PNG, Recycle Bin | Links, contents, page thumbnails | Printing with a real preview |
-| Contact sheets and standard photo sizes on paper | Night pages: dark paper, light text | Keys for nearly everything |
-| | Reopens where you stopped | Optional thumbnails in Explorer |
+[See how to find text, recover drafts and manage reminders](docs/manual.md#plain-text-notes)
 
-The [manual](docs/manual.md) has all of it, with the keys.
+## PDFs
 
-## How it compares
+Search with **Ctrl+F**, jump to a page with **Ctrl+G** or use the thumbnails. Skyleaf remembers where you stopped. **Ctrl+I** darkens pages on screen while keeping the PDF and printed page unchanged.
 
-There are good viewers already. This is where Skyleaf differs, and where another one is the better choice.
+![The Six Ridges guide open in Dark theme with numbered thumbnails beside the page](docs/images/pdf-dark.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/side-by-side.png" alt="Two editions of the trail guide in a split window"><br><b>Compare editions.</b> Open two tabs and press <b>Ctrl+Shift+S</b> to see them side by side. Link their scrolling with <b>Ctrl+Shift+L</b>.</td>
+<td width="50%"><img src="docs/images/add-text.png" alt="Adding a reminder to the page with the text tool"><br><b>Fill forms or add text.</b> Press <b>Ctrl+T</b> and click anywhere, even on a scan. Your text prints with the page. Double-click it to edit it later.</td>
+</tr>
+</table>
+
+Use **Ctrl+S** to save a PDF or **F12** for a copy. Added text leaves the original page underneath intact. It cannot redact information.
+
+## Photos
+
+Open a picture and browse its folder with **←** and **→**. Turn the wheel to zoom around the pointer. Double-click to switch between fit and actual pixels.
+
+![A lake at dusk with a strip of photos from the same folder in Light theme](docs/images/photo-light.png)
+
+- **Formats** include JPEG, PNG, WebP, GIF (first frame), BMP, TIFF and ICO. HEIC, HEIF and AVIF need a compatible Windows codec.
+- **Ctrl+R** turns the view. **Save rotation** changes the file. For JPEG it updates the orientation without recompressing the photo. For supported PNGs it rotates the pixels. **F12** exports a PNG copy.
+- **Ctrl+P** opens print preview. Choose a photo size or lay out a contact sheet. [Optional Explorer integration](docs/manual.md#explorer-thumbnails-and-printing) adds PDF thumbnails and **Print with Skyleaf** for mixed selections.
+
+<details>
+<summary>See the photo viewer in OLED</summary>
+
+![A night scene in the OLED viewer with a black background](docs/images/photo-oled.png)
+
+</details>
+
+## Settings
+
+Press **Ctrl+,** to open Settings. Choose whether photos and PDFs open in tabs or windows, which use clean view and when their thumbnail panels appear. **General → Default apps → Set defaults…** opens the Windows file association settings.
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/settings-general.png" alt="General settings for photos, PDFs, default apps and startup reminders"><br><b>General</b> lets you manage startup reminders and choose how each file type opens.</td>
+<td width="50%"><img src="docs/images/settings.png" alt="Appearance settings in Dark theme with the pinned opacity slider at 85%"><br><b>Appearance</b> controls the shared theme, toolbar size and how far a pinned viewer fades.</td>
+</tr>
+</table>
+
+Back up `%APPDATA%\Skyleaf` before moving to a new PC or removing your profile. It holds local drafts, tabs and preferences. Keep separate backups of files you opened from other folders. Update checks use GitHub and can be turned off.
+
+## Keyboard shortcuts
+
+| Action | Keys |
+|---|---|
+| Open a file · print · menu · settings | **Ctrl+O** · **Ctrl+P** · **F10** · **Ctrl+,** |
+| Open Notes or add a tab · toggle a task · detach a note | **Ctrl+N** · **Ctrl+Enter** · **Ctrl+Shift+N** |
+| Clean view · always on top · thumbnails | **Ctrl+Shift+F** · **Ctrl+Shift+T** · **F9** |
+| Find · go to page · add text to a PDF | **Ctrl+F** · **Ctrl+G** · **Ctrl+T** |
+| Fit · actual size · rotate | **Ctrl+9** · **Ctrl+0** · **Ctrl+R** |
+
+<details>
+<summary>How Skyleaf compares with other viewers</summary>
 
 | If you use | Skyleaf gives you | Stay with it for |
 |---|---|---|
-| **Windows Photos** | Your PDFs in the same viewer, and a clean view that is only the picture | [Editing](https://support.microsoft.com/en-us/windows/edit-photos-and-videos-in-windows-a3a6e711-1b70-250a-93fa-ef99048a2c86): crop, filters, enhance, and videos |
+| **Windows Photos** | Your PDFs in the same viewer, and a frameless photo window | [Editing](https://support.microsoft.com/en-us/windows/edit-photos-and-videos-in-windows-a3a6e711-1b70-250a-93fa-ef99048a2c86): crop, filters, enhance, and videos |
 | **Microsoft Edge** for PDFs | A window that is only your document, without a browser around it, and your photos too | [Highlighting, drawing](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-pdf), read aloud and translation |
-| **Adobe Acrobat Reader** | A 7 MB portable folder instead of an installation, and your photos too | [Comments, highlights and signing](https://helpx.adobe.com/reader/desktop/faq.html), forms with calculations |
-| **SumatraPDF** | Made for photos as much as for PDFs: the folder's pictures beside the one you see, rotation saved without recompressing, photo sizes for printing | [E-books, comics and more formats](https://www.sumatrapdfreader.org/docs/Supported-document-formats), [highlights and other annotations](https://www.sumatrapdfreader.org/docs/Editing-annotations) |
-| **IrfanView** | PDFs without a plugin, and free at work too (IrfanView is [free for private use](https://www.irfanview.com/eula.htm)) | Batch conversion, effects and many more image formats |
+| **Adobe Acrobat Reader** | A portable download of about 7 MB and a photo viewer | [Comments, highlights and signing](https://helpx.adobe.com/reader/desktop/faq.html), forms with calculations |
+| **SumatraPDF** | Folder thumbnails, JPEG orientation changes and photo print sizes | [E-books, comics and more formats](https://www.sumatrapdfreader.org/docs/Supported-document-formats), [highlights and other annotations](https://www.sumatrapdfreader.org/docs/Editing-annotations) |
+| **IrfanView** | PDFs and photos in one portable app, free at work too (IrfanView is [free for private use](https://www.irfanview.com/eula.htm)) | Batch conversion, effects and many more image formats |
 
 *As of December 2026, from each app's own pages. Something wrong or out of date? Please [open an issue](https://github.com/zoranmod/skyleaf/issues).*
 
 Skyleaf focuses on reading PDFs, browsing photos and writing quick notes. For advanced photo editing, PDF layout changes or highlighting, use a dedicated editor.
 
-## Get it
-
-1. Download `Skyleaf-<version>-win-x64.zip` from the [latest release](https://github.com/zoranmod/skyleaf/releases/latest).
-2. Extract the whole folder to a place you can keep, such as `%LOCALAPPDATA%\Programs\Skyleaf`.
-3. Run `skyleaf.exe`.
-
-**Windows says it doesn't know the app?** The files are not signed yet. Choose **More info → Run anyway**. Each release has a SHA-256 checksum to compare with.
-
-**Open files with Skyleaf by default:** right-click a PDF, photo or text file → **Open with** → **Choose another app** → **Choose an app on your PC** → `skyleaf.exe` → **Always**.
-
-**Updating:** **⋯ → Check for updates → Install and restart**. Skyleaf checks the download and opens your files again. With several windows open, the new version starts once you have closed them all.
-
-It needs Windows 10 version 1703 or later, 64-bit. Updating from the app needs version 1803.
-
-## The keys worth knowing
-
-| | |
-|---|---|
-| **Ctrl+O** open · **Ctrl+P** print · **F10** menu · **Ctrl+,** settings | **Ctrl+Shift+F** clean view · **Ctrl+Shift+T** pin on top · **F9** thumbnails |
-| **← →** next photo or page · **Page Down / Space** next page | **Ctrl+F** find · **Ctrl+G** go to page · **Ctrl+T** add text |
-| **Ctrl+R** rotate · **Ctrl+S** save · **F12** save a copy | **Ctrl+9** fit · **Ctrl+0** actual size · **Ctrl+I** night pages |
+</details>
 
 ## More
 
-- [Manual](docs/manual.md): every feature, and thumbnails and printing in Explorer
-- [Building Skyleaf](docs/building.md): Rust, GPUI and PDFium, and how it is fast
-- [Report a problem or suggest something](https://github.com/zoranmod/skyleaf/issues)
+- [Manual and keyboard shortcuts](docs/manual.md)
+- [Building Skyleaf with Rust, GPUI and PDFium](docs/building.md)
+- [Report a problem or suggest a change](https://github.com/zoranmod/skyleaf/issues)
 
 ## Licences
 
-Skyleaf: Apache-2.0. GPUI: Apache-2.0. PDFium and its parts: BSD-3-Clause / Apache-2.0 and
-others, see `vendor/pdfium/LICENSE` and `vendor/pdfium/licenses/`.
-The Rust crates built into skyleaf.exe are all permissive (MIT, Apache-2.0, BSD, Zlib and
-similar); `python tools/third_party.py <out.txt>` gathers their notices, which the release zip
-carries as `licenses/rust-crates.txt`.
+Skyleaf and GPUI use Apache-2.0. PDFium and its components use BSD-3-Clause, Apache-2.0 and other licences. See `vendor/pdfium/LICENSE` and `vendor/pdfium/licenses/`.
+Run `python tools/third_party.py <out.txt>` to collect the Rust dependency notices included in the ZIP as `licenses/rust-crates.txt`.

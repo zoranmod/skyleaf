@@ -22,6 +22,7 @@ fn name(id: usize, pinned: bool) -> Option<&'static str> {
         SMALLER => "minus",
         OPEN => "open",
         DRAFTS => "history",
+        RESTORE_NOTES | tray::FIRST_NOTE.. => "document",
         SAVE => "save",
         FIND => "search",
         MINIMIZE => "minimize",

@@ -13,7 +13,8 @@ const CALLBACK: u32 = WM_APP + 7;
 const RETRY: usize = 1;
 const ID: u32 = 1;
 const KEY_SELECTED: u32 = NIN_SELECT | NINF_KEY;
-pub(super) const FIRST_NOTE: usize = 1000;
+// Keep dynamic note IDs clear of the RichEdit command IDs used by the shared glyph renderer.
+pub(super) const FIRST_NOTE: usize = 10_000;
 
 #[derive(Clone, Copy)]
 struct Tray {
@@ -135,7 +136,7 @@ impl Tray {
                 || Shell_NotifyIconW(NIM_ADD, &data).as_bool()
                 || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            self.modern = self.registered && !simulate() && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool();
+            self.modern = self.registered && (simulate() || Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool());
             // Explorer can be slow to finish signing in. Keep the taskbar
             // fallback if the shell stays unavailable. No idle polling.
             if self.registered {
