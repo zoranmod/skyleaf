@@ -205,6 +205,59 @@ fn listen(class: &HSTRING) -> Option<flume::Receiver<Request>> {
     Some(rx)
 }
 
+// Reader and Notes have different UI loops and can run in separate processes.
+// The notification has no payload. Each receiver re-reads its own preferences.
+// Message-only windows keep the wake-up off the desktop and out of other profiles.
+const THEME_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 57;
+static THEME_SENDER: OnceLock<flume::Sender<()>> = OnceLock::new();
+
+fn theme_class() -> Option<HSTRING> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    crate::profile::path("settings.txt")?.hash(&mut h);
+    Some(HSTRING::from(format!("Skyleaf.Theme.{:016X}", h.finish())))
+}
+
+pub fn listen_theme() -> Option<flume::Receiver<()>> {
+    unsafe extern "system" fn receive(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == THEME_CHANGED {
+            if let Some(tx) = THEME_SENDER.get() {
+                let _ = tx.try_send(());
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    let class = theme_class()?;
+    let (tx, rx) = flume::bounded(1);
+    THEME_SENDER.set(tx).ok()?;
+    unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(receive), hInstance: GetModuleHandleW(None).ok()?.into(),
+            lpszClassName: PCWSTR(class.as_ptr()), ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 { return None; }
+    }
+    message_window(PCWSTR(class.as_ptr()))?;
+    Some(rx)
+}
+
+pub fn notify_theme() {
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let Some(class) = theme_class() else { return };
+    let mut prev = None;
+    unsafe {
+        while let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), prev, &class, PCWSTR::null()) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != std::process::id() {
+                let _ = PostMessageW(Some(hwnd), THEME_CHANGED, WPARAM(0), LPARAM(0));
+            }
+            prev = Some(hwnd);
+        }
+    }
+}
+
 fn message_window(class: PCWSTR) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;

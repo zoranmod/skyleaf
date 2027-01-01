@@ -6,8 +6,12 @@ pub(super) fn new_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
-pub(super) fn next_title() -> usize {
+pub(super) fn next_title(preferred: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
+    if (1..=1_000_000).contains(&preferred) && !all().iter().any(|n| n.untitled == preferred) {
+        NEXT.fetch_max(preferred + 1, Ordering::Relaxed);
+        return preferred;
+    }
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -143,7 +147,7 @@ impl Note {
         if slots.is_empty() {
             return false;
         }
-        let p = self.palette;
+        let p = self.palette();
         unsafe {
             let font = CreateFontW(
                 -self.px(13),
@@ -221,6 +225,7 @@ impl Note {
         }
         self.reveal();
         self.redraw_all();
+        self.schedule_paper();
     }
 
     fn replace(&self, other: &Note, focus: bool) {
@@ -229,6 +234,11 @@ impl Note {
             return;
         }
         other.flush_note(false);
+        self.take_frame(other, focus);
+        self.remember_tabs();
+    }
+
+    fn take_frame(&self, other: &Note, focus: bool) {
         self.group.set(other.group.get());
         self.selected.set(true);
         other.selected.set(false);
@@ -262,8 +272,10 @@ impl Note {
             }
             self.layout();
             let _ = KillTimer(Some(self.hwnd), REFRESH_GLASS);
-            let _ = KillTimer(Some(other.hwnd), REFRESH_GLASS);
-            self.paper.replace(other.paper.take());
+            let pending = KillTimer(Some(other.hwnd), REFRESH_GLASS).is_ok();
+            let paper = other.paper.take();
+            let reusable = !pending && self.appearance.get() == other.appearance.get() && self.clean.get();
+            self.paper.replace(paper.filter(|_| reusable));
             let _ = ShowWindow(other.hwnd, SW_HIDE);
         }
         self.present(focus);
@@ -324,6 +336,7 @@ impl Note {
         self.present(true);
         self.layout();
         self.reveal();
+        self.remember();
     }
 
     pub(super) fn close_tabs(&self, window: bool) {
@@ -353,15 +366,18 @@ impl Note {
                     let _ = DestroyWindow(n.hwnd);
                 }
             }
-        } else if self.confirm_close() {
-            if self.selected.get() {
-                self.next_tab(false);
+        } else if self.confirm_close() && self.remove_tab() {
+            if self.selected.get()
+                && let Some(next) = tabs.iter().find(|n| n.hwnd != self.hwnd)
+            {
+                next.take_frame(self, true);
             }
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
             for n in tabs {
                 if n.hwnd != self.hwnd {
+                    n.remember_tabs();
                     n.repaint();
                 }
             }

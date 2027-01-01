@@ -1,11 +1,13 @@
 //! Each tab owns its native editor and undo history for its entire life.
 //! The UI thread switches and groups windows without copying their text.
+mod appearance;
 mod autosave;
 mod reminders;
 mod scroll;
 mod tabs;
 mod tray;
 mod voice;
+use reminders::notebook;
 pub use reminders::{reminders, remove_reminder, restore};
 use std::rc::Rc;
 mod chrome;
@@ -16,6 +18,7 @@ mod storage;
 mod tasks;
 
 use crate::theme::{self, Kind, tokens};
+use appearance::Appearance;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use storage::Document;
@@ -56,7 +59,12 @@ const DRAFTS: usize = 123;
 const VOICE: usize = 124;
 const SPEAK: usize = 125;
 const LANGUAGES: usize = 126;
+const RESTORE_NOTES: usize = 135;
+const THEME: usize = 130;
+const THEME_FIRST: usize = 131;
+const THEME_LAST: usize = THEME_FIRST + theme::CHOICES.len() - 1;
 const AUTOSAVE: usize = 304;
+const CHECKPOINT: usize = 306;
 const EDIT: usize = 200;
 const QUERY: usize = 201;
 const CLASS: PCWSTR = w!("SkyleafNote");
@@ -94,15 +102,13 @@ struct Note {
     missing: Cell<bool>,
     path: RefCell<Option<PathBuf>>,
     doc: RefCell<Document>,
-    palette: tokens::Palette,
+    appearance: Cell<Appearance>,
     icon: HICON,
     pinned: Cell<bool>,
     pin_notice: Cell<bool>,
     alpha: Cell<u8>,
     pin_alpha: Cell<u8>,
     clean: Cell<bool>,
-    glass: bool,
-    kind: Kind,
     paper: RefCell<Option<crate::dib::Dib>>,
     revealed: Cell<bool>,
     zoom: Cell<i32>,
@@ -120,6 +126,8 @@ struct Note {
     selected: Cell<bool>,
     drag: Cell<Option<tabs::Drag>>,
     moving: Cell<bool>,
+    kept: Cell<bool>,
+    index_failed: Cell<bool>,
     untitled: usize,
 }
 
@@ -159,7 +167,7 @@ pub fn run_files(mut paths: Vec<PathBuf>, startup: bool) {
 }
 
 fn run_loop(
-    paths: Vec<PathBuf>,
+    mut paths: Vec<PathBuf>,
     startup: bool,
     requests: Option<flume::Receiver<crate::ipc::Request>>,
 ) -> Result<(), String> {
@@ -179,10 +187,16 @@ fn run_loop(
         if RegisterClassW(&class) == 0 {
             return Err("Couldn’t create a note window.".into());
         }
+        let themes = crate::ipc::listen_theme();
         tray::init(icon);
         let mut active: Option<Rc<Note>> = None;
-        for path in if paths.is_empty() { vec![None] } else { paths.into_iter().map(Some).collect() } {
-            match create(path, active.as_deref(), startup) {
+        if startup {
+            notebook::startup(&mut paths);
+        } else if paths.is_empty() {
+            notebook::open()?;
+        }
+        for path in paths {
+            match create(Some(path), active.as_deref(), startup) {
                 Ok(n) => {
                     if !startup {
                         active = Some(n);
@@ -202,7 +216,8 @@ fn run_loop(
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if let Some(rx) = &requests {
                 while let Ok(p) = rx.try_recv() {
-                    if let Err(e) = create(p, None, false) {
+                    let result = if p.is_none() { notebook::open() } else { create(p, None, false).map(drop) };
+                    if let Err(e) = result {
                         error(None, &e);
                     }
                 }
@@ -214,6 +229,9 @@ fn run_loop(
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if themes.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                appearance::reload();
+            }
         }
     }
     Ok(())
@@ -233,27 +251,34 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
             return Ok(open);
         }
     }
+    let note = build_note(path, 0)?;
+    if let Some(parent) = parent {
+        note.join(parent);
+    } else {
+        note.restore_state();
+        note.show_note(!startup);
+    }
+    Ok(note)
+}
+
+fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
     let doc = match path.as_deref() {
         Some(p) => Document::load(p)?,
         None => Document::blank(),
     };
     let prefs = crate::settings::Settings::load();
-    let kind = theme::kind_for(prefs.theme, crate::backdrop::system_light());
-    let palette = match kind {
-        Kind::Light => tokens::LIGHT,
-        Kind::Dark => tokens::DARK,
-        Kind::Oled => tokens::OLED,
-    };
+    let appearance = Appearance::new(prefs.theme);
+    // Also catch changes made before the listener started or by an older build.
+    appearance.apply_all();
     let failed = |e: windows::core::Error| format!("Couldn’t create the text editor.\n\n{e}");
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
         let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).map_err(failed)?;
-        let glass = crate::backdrop::transparency_on() && kind != Kind::Oled;
         let hwnd = CreateWindowExW(
             if tray::active() { WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW },
             CLASS,
             w!("Skyleaf Notes"),
-            WS_OVERLAPPEDWINDOW | if glass { WINDOW_STYLE(0) } else { WS_CLIPCHILDREN },
+            WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             540,
@@ -266,7 +291,8 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
         .map_err(failed)?;
         let guard = Pending(hwnd);
         let edit = CreateWindowExW(
-            if glass { WS_EX_TRANSPARENT } else { WINDOW_EX_STYLE::default() },
+            // One background owner in every theme, including the solid fallback.
+            WS_EX_TRANSPARENT,
             MSFTEDIT_CLASS,
             w!(""),
             WS_CHILD
@@ -302,6 +328,7 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
         )
         .map_err(failed)?;
         let path_is_none = path.is_none();
+        let draft = path.as_deref().is_some_and(autosave::is_draft);
         let note = Note {
             find,
             finding: Cell::new(false),
@@ -310,15 +337,13 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
             edit,
             doc: RefCell::new(doc),
             path: RefCell::new(path),
-            palette,
+            appearance: Cell::new(appearance),
             icon,
             pinned: Cell::new(false),
             pin_notice: Cell::new(false),
             alpha: Cell::new(100),
             pin_alpha: Cell::new(if prefs.ghost { prefs.pin_opacity } else { 100 }),
             clean: Cell::new(true),
-            glass,
-            kind,
             paper: RefCell::new(None),
             revealed: Cell::new(false),
             zoom: Cell::new(100),
@@ -330,32 +355,23 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
             pressed: Cell::new(0),
             scroll: Default::default(),
             key_focus: Cell::new(0),
-            draft_saved: Cell::new(false),
+            draft_saved: Cell::new(draft),
             recovery: RefCell::new(None),
             group: Cell::new(tabs::new_id()),
             selected: Cell::new(true),
             drag: Cell::new(None),
             moving: Cell::new(false),
-            untitled: if path_is_none { tabs::next_title() } else { 0 },
+            kept: Cell::new(false),
+            index_failed: Cell::new(false),
+            untitled: if path_is_none || draft { tabs::next_title(title) } else { 0 },
         };
         let note = Rc::new(note);
         note.init_text()?;
         note.title();
         WINDOWS.with(|ns| ns.borrow_mut().push(note.clone()));
         std::mem::forget(guard);
-        chrome::place(hwnd, kind);
+        chrome::place(hwnd, appearance.kind);
         let _ = KillTimer(Some(hwnd), REFRESH_GLASS);
-        if let Some(parent) = parent {
-            note.join(parent);
-        } else {
-            note.restore_state();
-            note.refresh_paper();
-            let _ = ShowWindow(hwnd, if startup { SW_SHOWNOACTIVATE } else { SW_SHOW });
-            if !startup {
-                let _ = SetFocus(Some(edit));
-                note.reveal();
-            }
-        }
         Ok(note)
     }
 }
@@ -371,6 +387,18 @@ impl Drop for Pending {
 }
 
 impl Note {
+    fn show_note(&self, focus: bool) {
+        self.refresh_paper();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            self.set_pin(self.pinned.get());
+            if focus {
+                let _ = SetFocus(Some(self.edit));
+                self.reveal();
+            }
+        }
+    }
+
     fn key_message(&self, msg: &MSG) -> bool {
         if self.modal.get() {
             return false;
@@ -486,11 +514,11 @@ impl Note {
             return Err("Windows couldn’t enable plain text editing.".into());
         }
         self.send(EM_EXLIMITTEXT, 0, storage::MAX_BYTES as isize);
-        self.send(EM_SETBKGNDCOLOR, 0, chrome::rgb(self.palette.surface).0 as isize);
+        self.send(EM_SETBKGNDCOLOR, 0, chrome::rgb(self.palette().surface).0 as isize);
         let mut format = CHARFORMATW {
             cbSize: size_of::<CHARFORMATW>() as u32,
             dwMask: CFM_FACE | CFM_COLOR | CFM_SIZE,
-            crTextColor: chrome::rgb(self.palette.text),
+            crTextColor: chrome::rgb(self.palette().text),
             yHeight: 240,
             ..Default::default()
         };
@@ -503,7 +531,12 @@ impl Note {
         unsafe {
             SendMessageW(self.find, EM_SETTEXTMODE, Some(WPARAM(TM_PLAINTEXT.0 as usize)), None);
             SendMessageW(self.find, EM_EXLIMITTEXT, None, Some(LPARAM(512)));
-            SendMessageW(self.find, EM_SETBKGNDCOLOR, None, Some(LPARAM(chrome::rgb(self.palette.surface).0 as isize)));
+            SendMessageW(
+                self.find,
+                EM_SETBKGNDCOLOR,
+                None,
+                Some(LPARAM(chrome::rgb(self.palette().surface).0 as isize)),
+            );
             format.yHeight = 210;
             SendMessageW(self.find, EM_SETCHARFORMAT, None, Some(LPARAM(&format as *const _ as isize)));
             SendMessageW(self.find, EM_SETEVENTMASK, None, Some(LPARAM(ENM_CHANGE as isize)));
@@ -569,6 +602,9 @@ impl Note {
     }
 
     fn save(&self, choose: bool) -> bool {
+        if self.path.borrow().is_none() || self.draft_saved.get() {
+            self.flush_note(false);
+        }
         let mut path = self.path.borrow().clone();
         let choose = choose || self.recovery.borrow().is_some();
         let text = match self.text() {
@@ -584,7 +620,9 @@ impl Note {
             }
             self.doc.borrow_mut().save(file, &text)
         } else {
-            let folder = path.as_deref().and_then(Path::parent).unwrap_or(Path::new(""));
+            let internal = self.draft_saved.get() || path.is_none();
+            let folder =
+                if internal { Path::new("") } else { path.as_deref().and_then(Path::parent).unwrap_or(Path::new("")) };
             let name = if self.draft_saved.get() {
                 format!("{}.txt", self.name())
             } else if path.is_some() {
@@ -601,6 +639,20 @@ impl Note {
                 error(Some(self.hwnd), "Save as a .txt, .md or .log file.");
                 return false;
             }
+            // Exporting a notebook tab does not move its working copy or make
+            // the exported file a target for subsequent automatic saves.
+            if internal && !self.dirty.get() && self.recovery.borrow().is_none() && !self.auto_blocked.get() {
+                if all().iter().any(|n| n.path.borrow().as_ref().is_some_and(|p| crate::forms::same_path(&dest, p))) {
+                    error(Some(self.hwnd), "Choose a file that isn't open in Notes.");
+                    return false;
+                }
+                let result = self.doc.borrow().save_copy(&dest, &text, expected);
+                if let Err(e) = result {
+                    error(Some(self.hwnd), &e);
+                    return false;
+                }
+                return true;
+            }
             let result = self.doc.borrow_mut().save_as(&dest, &text, expected);
             path = Some(dest);
             result
@@ -610,21 +662,26 @@ impl Note {
             return false;
         }
         let previous = self.path.replace(path);
-        if self.draft_saved.get()
-            && let Some(old) = previous
+        if let Some(old) = previous
             && let Some(new) = self.path.borrow().clone()
             && !crate::forms::same_path(&old, &new)
         {
-            if let Err(e) = self.move_draft_reminder(&old, new) {
+            if self.kept.get() {
+                notebook::forget(&old);
+            }
+            if self.draft_saved.get()
+                && let Err(e) = self.move_draft_reminder(&old, new)
+            {
                 error(Some(self.hwnd), &e);
             }
         }
         self.auto_blocked.set(false);
-        self.draft_saved.set(false);
+        self.draft_saved.set(self.path.borrow().as_deref().is_some_and(autosave::is_draft));
         self.recovery.take();
         self.send(EM_SETMODIFY, 0, 0);
         self.dirty.set(false);
         self.title();
+        self.remember();
         true
     }
 
@@ -718,6 +775,11 @@ impl Note {
                     error(Some(self.hwnd), &e);
                 }
             }
+            RESTORE_NOTES => {
+                if let Err(e) = notebook::open() {
+                    error(Some(self.hwnd), &e);
+                }
+            }
             VOICE => self.voice_typing(),
             DETACH => self.detach(None),
             NEXT_TAB => self.next_tab(false),
@@ -756,9 +818,10 @@ impl Note {
             MINIMIZE => unsafe {
                 let _ = ShowWindow(self.hwnd, if tray::active() { SW_HIDE } else { SW_MINIMIZE });
             },
-            MORE => {
+            THEME_FIRST..=THEME_LAST => self.choose_theme(theme::CHOICES[id - THEME_FIRST]),
+            MORE | THEME => {
                 self.reveal();
-                let choice = self.menu();
+                let choice = if id == THEME { self.theme_menu() } else { self.menu() };
                 self.modal.set(false);
                 if choice != 0 {
                     self.command(choice);
@@ -779,7 +842,7 @@ impl Note {
             _ => {}
         }
         self.modal.set(false);
-        if matches!(id, PIN | CLEAN | OPACITY | BIGGER | SMALLER | RESET) {
+        if matches!(id, PIN | CLEAN | OPACITY | BIGGER | SMALLER | RESET | REMINDER) {
             self.remember();
         }
         if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
@@ -815,7 +878,7 @@ impl Note {
         unsafe {
             match msg {
                 WM_MEASUREITEM | WM_DRAWITEM => return self.menu_item_message(msg, w, l),
-                WM_TIMER if w.0 == AUTOSAVE => {
+                WM_TIMER if matches!(w.0, AUTOSAVE | CHECKPOINT) => {
                     if !self.modal.get() {
                         self.flush_note(true);
                     }
@@ -848,8 +911,19 @@ impl Note {
                     );
                     self.layout();
                 }
+                WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                    // Coalesce the series of notifications Windows sends for a theme switch.
+                    if self.selected.get() {
+                        SetTimer(Some(hwnd), appearance::REFRESH, 80, None);
+                    }
+                    return None;
+                }
+                WM_TIMER if w.0 == appearance::REFRESH => {
+                    let _ = KillTimer(Some(hwnd), appearance::REFRESH);
+                    appearance::reload();
+                }
                 WM_SIZE if w.0 != SIZE_MINIMIZED as usize => self.layout(),
-                WM_WINDOWPOSCHANGED if self.glass && self.clean.get() => {
+                WM_WINDOWPOSCHANGED if self.appearance.get().glass && self.clean.get() => {
                     let pos = &*(l.0 as *const WINDOWPOS);
                     if self.selected.get() && !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool()
                     {
@@ -876,9 +950,7 @@ impl Note {
                     self.edit_menu(pt);
                 }
                 WM_ERASEBKGND => {
-                    if self.glass {
-                        self.paper_background(HDC(w.0 as *mut _), self.bounds());
-                    }
+                    self.paper_background(HDC(w.0 as *mut _), self.bounds());
                     return Some(LRESULT(1));
                 }
                 WM_PAINT => {
@@ -974,14 +1046,28 @@ impl Note {
                 }
                 WM_COMMAND if l.0 == self.edit.0 as isize => match (w.0 >> 16) as u32 {
                     EN_CHANGE => {
+                        let draft = self.draft_saved.get() || self.path.borrow().is_none();
                         if !self.dirty.replace(true) {
                             self.title();
+                            // Continuous typing keeps moving the idle deadline.
+                            // Start a separate timer only on the first edit.
+                            if draft {
+                                SetTimer(Some(hwnd), CHECKPOINT, 3000, None);
+                            }
                         }
-                        SetTimer(Some(hwnd), AUTOSAVE, 900, None);
+                        SetTimer(Some(hwnd), AUTOSAVE, if draft { 420 } else { 900 }, None);
+                    }
+                    EN_KILLFOCUS
+                        if !self.modal.get()
+                            && self.dirty.get()
+                            && (self.draft_saved.get() || self.path.borrow().is_none()) =>
+                    {
+                        self.flush_note(false)
                     }
                     EN_MAXTEXT => {
                         self.auto_blocked.set(true);
                         let _ = KillTimer(Some(hwnd), AUTOSAVE);
+                        let _ = KillTimer(Some(hwnd), CHECKPOINT);
                         if !self.modal.replace(true) {
                             error(
                                 Some(hwnd),

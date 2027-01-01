@@ -17,20 +17,20 @@ Free and open source. No account, no ads, nothing to install.</p>
 ## Why Skyleaf
 
 - **It is there at once.** On the PC it is made on, the first page of a PDF is on screen about a quarter of a second after Skyleaf starts. While Skyleaf is running, the next file takes about 0.05 seconds.
-- **One viewer for both.** Photos and PDFs share the same window, keys and look. No browser around your document, no library to import your photos into.
+- **One app for PDFs, photos and notes.** Photos and PDFs share the same window, keys and look. No browser around your document, no library to import your photos into.
 - **It stays out of the way.** Clean view removes everything but the page or the photo.
 - **Your files stay yours.** Skyleaf opens them on your PC and sends them nowhere. The only thing it asks the internet for is whether there is a new version, and you can turn that off.
-- **Small and portable.** A 7 MB download. Unzip it and run it. To remove it, delete the folder and `%APPDATA%\Skyleaf`, where its settings are.
+- **Small and portable.** A 7 MB download. Unzip it and run it. To remove it, delete the program folder. Back up `%APPDATA%\Skyleaf` before removing your profile. It contains your notes and settings.
 
 ## A closer look
 
 ### Keep a note beside your work
 
-Press **Ctrl+N** to start a note without leaving a document. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Type or use the microphone button for [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc). Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Add tabs with **+**, drag a tab out to make a separate window or drop it on another note’s title to join it. Minimized notes stay in the notification area.
+Press **Ctrl+N** to open **Notes** without leaving a document. Your tabs, positions, pin and opacity return next time. Pin a shopping list, meeting agenda or reminder above other windows, adjust its opacity and keep typing. Type or use the microphone button for [Windows voice typing](https://support.microsoft.com/en-us/accessibility/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc). Use **Ctrl+Enter** to turn a line into a task or mark it done. Move to the edge to bring the controls back. Add tabs with **+**, drag a tab out to make a separate window or drop it on another note’s title to join it. Minimized notes stay in the notification area.
 
 ![Two note tabs with the microphone, pin and opacity slider visible](docs/images/skyleaf-notes.png)
 
-Open **.txt**, **.md** and **.log** files as plain text. Edits save automatically after a short pause. Use **⋯ → Open drafts** for untitled notes, **Ctrl+S** to name a draft and **F12** to save a copy. Enable **Open at sign-in** on individual reminders. Choose supported file types in **Settings → General → Set defaults**. [Read the notes guide](docs/manual.md#plain-text-notes).
+Open **.txt**, **.md** and **.log** files as plain text. Edits save automatically after a short pause. New notes stay in Skyleaf. Use **Ctrl+S** to export a copy, or **⋯ → Open drafts** to recover a closed note. Files you open are edited in place. Enable **Open at sign-in** on individual reminders. Choose supported file types in **Settings → General → Set defaults**. [Read the notes guide](docs/manual.md#plain-text-notes).
 
 ### Clean view: just the page, just the photo
 

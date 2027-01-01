@@ -1,5 +1,7 @@
 //! Opt in per saved file. A single user startup entry opens the checked list
-//! without sending paths through a shell or making a reminder topmost.
+//! without sending paths through a shell or activating any windows.
+#[path = "notebook.rs"]
+pub(super) mod notebook;
 use super::*;
 use crate::profile;
 use std::path::{Component, Prefix};
@@ -16,6 +18,7 @@ struct Item {
     zoom: i32,
     clean: bool,
     dpi: u32,
+    pinned: bool,
 }
 fn eligible(path: &Path) -> bool {
     path.is_absolute()
@@ -40,8 +43,11 @@ fn parse(s: &str) -> Vec<Item> {
             if !eligible(&file) {
                 return None;
             }
-            let [x, y, w, h, a, z, c, d]: [i32; 8] =
-                numbers.split_whitespace().map(str::parse).collect::<Result<Vec<_>, _>>().ok()?.try_into().ok()?;
+            let fields = numbers.split_whitespace().map(str::parse::<i32>).collect::<Result<Vec<_>, _>>().ok()?;
+            let (&[x, y, w, h, a, z, c, d], pinned) = (fields.get(..8)?, fields.get(8)) else { return None };
+            if fields.len() > 9 || !matches!(pinned, None | Some(0 | 1)) {
+                return None;
+            }
             if !(-100000..=100000).contains(&x)
                 || !(-100000..=100000).contains(&y)
                 || !(100..=20000).contains(&w)
@@ -58,6 +64,7 @@ fn parse(s: &str) -> Vec<Item> {
                 alpha: a.clamp(50, 100) as u8,
                 zoom: z.clamp(60, 300),
                 clean: c == 1,
+                pinned: pinned == Some(&1),
                 dpi: d.clamp(72, 768) as u32,
             })
         })
@@ -69,7 +76,7 @@ fn encode(items: &[Item]) -> String {
         .iter()
         .map(|i| {
             format!(
-                "{} {} {} {} {} {} {} {}\t{}\n",
+                "{} {} {} {} {} {} {} {}{}\t{}\n",
                 i.x,
                 i.y,
                 i.w,
@@ -78,6 +85,7 @@ fn encode(items: &[Item]) -> String {
                 i.zoom,
                 i.clean as i32,
                 i.dpi,
+                if i.pinned { " 1" } else { "" },
                 i.file.display()
             )
         })
@@ -176,6 +184,7 @@ impl Note {
                 zoom: self.zoom.get(),
                 clean: self.clean.get(),
                 dpi: GetDpiForWindow(self.hwnd),
+                pinned: self.pinned.get(),
             })
         }
     }
@@ -187,9 +196,7 @@ impl Note {
         if self.dirty.get() {
             return Err("Save your edits before setting a reminder.".into());
         }
-        if self.path.borrow().is_none() && !self.save(true) {
-            return Ok(());
-        }
+        self.ensure_draft()?;
         let file = self.path.borrow().clone().ok_or("Save your note first.")?;
         if !local(&file) {
             return Err("Save this note on a local drive to open it at sign-in.".into());
@@ -227,6 +234,7 @@ impl Note {
         if !self.selected.get() {
             return;
         }
+        self.remember_tabs();
         for n in self.members() {
             if let Some(p) = n.path.borrow().clone()
                 && let Some(mut state) = self.current_state(p.clone())
@@ -240,7 +248,12 @@ impl Note {
         let Some(i) = self.item() else {
             return;
         };
+        self.apply_state(&i);
+    }
+
+    fn apply_state(&self, i: &Item) {
         self.clean.set(i.clean);
+        self.pinned.set(i.pinned);
         self.change_opacity(i.alpha);
         if self.send(EM_SETZOOM, i.zoom as usize, 100) != 0 {
             self.zoom.set(i.zoom);
@@ -269,6 +282,11 @@ mod tests {
     fn restore_checked_local_text_only() {
         let line = "23 -42 840 634 75 130 1 144\tC:\\Notes\\Čaj 1.txt\n";
         assert_eq!(encode(&parse(line)), line);
+        assert!(!parse(line)[0].pinned);
+        let pinned = line.replace("144", "144 1");
+        assert!(parse(&pinned)[0].pinned);
+        assert_eq!(encode(&parse(&pinned)), pinned);
+        assert!(parse(&line.replace("144", "144 2")).is_empty());
         for bad in ["\\\\server\\folder\\x.txt", "D:\\x.pdf", "C:\\a\\..\\x.txt", "C:\\x:other.txt"] {
             assert!(parse(&format!("0 0 640 480 100 90 1 96\t{bad}")).is_empty());
         }

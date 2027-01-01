@@ -81,7 +81,7 @@ impl Reader {
         div()
             .id("clean-tools").occlude().w(px(width)).h(px(height))
             .flex().justify_center().items_center().gap(px(2.))
-            .child(self.ghost("dock-note", t, 32., 32., true, false, "New note (Ctrl+N)".into(),
+            .child(self.ghost("dock-note", t, 32., 32., true, false, "Open notes (Ctrl+N)".into(),
                 sign("document", false, true), cx, |r,w,cx| r.new_note(w,cx)))
             .child(self.ghost("dock-pin", t, 32., 32., true, false,
                 if self.pinned { "Unpin (Ctrl+Shift+T)" } else { "Pin on top (Ctrl+Shift+T)" }.into(),

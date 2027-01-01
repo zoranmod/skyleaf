@@ -167,6 +167,16 @@ impl Document {
         self.save_as(path, text, expected)
     }
 
+    /// Export a snapshot. A later autosave still targets the notebook draft.
+    pub(super) fn save_copy(&self, path: &Path, text: &str, expected: Option<FileStamp>) -> Result<(), String> {
+        if let Some((source, stamp)) = &self.source
+            && (forms::same_path(path, source) || expected.is_some_and(|id| id.same_file(*stamp)))
+        {
+            return Err("Choose a different file for the copy.".into());
+        }
+        self.recovery().save_as(path, text, expected)
+    }
+
     /// 'expected' comes from the Save As dialog. None means never overwrite.
     pub(super) fn save_as(&mut self, path: &Path, text: &str, expected: Option<FileStamp>) -> Result<(), String> {
         if forms::destination_stamp(path).map_err(problem)? != expected {
@@ -270,6 +280,21 @@ mod tests {
         }
         assert!(Document::decode(&vec![b'x'; MAX_BYTES + 1]).is_err());
         assert!(Document::blank().encode(&"\n".repeat(MAX_BYTES / 2 + 1)).is_err());
+    }
+
+    #[test]
+    fn exporting_a_note_keeps_autosave_on_the_draft() {
+        let folder = Folder::new();
+        let draft = folder.0.join("draft.txt");
+        let copy = folder.0.join("share.txt");
+        let mut note = Document::blank();
+        note.save(&draft, "Čaj").unwrap();
+        assert!(note.save_copy(&draft, &note.text, forms::stamp(&draft)).is_err());
+        note.save_copy(&copy, &note.text, None).unwrap();
+        note.save(&draft, "Čaj i kafa").unwrap();
+        assert_eq!(Document::load(&draft).unwrap().text, "Čaj i kafa");
+        assert_eq!(Document::load(&copy).unwrap().text, "Čaj");
+        assert!(note.save_copy(&copy, &note.text, None).is_err());
     }
 
     #[test]

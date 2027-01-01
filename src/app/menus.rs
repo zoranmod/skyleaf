@@ -194,7 +194,7 @@ impl Reader {
             if self.clean {
                 l.push(item(Open, "Open a file…", "Ctrl+O", None, true));
             }
-            l.extend([item(BlankNote, "New note", "Ctrl+N", None, true), MenuLine::Sep]);
+            l.extend([item(BlankNote, "Notes", "Ctrl+N", None, true), MenuLine::Sep]);
             if self.clean && has_doc {
                 l.extend([item(Print, "Print…", "Ctrl+P", None, !self.printing && self.t.doc.as_ref().is_none_or(|d| d.can_print)), MenuLine::Sep]);
             }

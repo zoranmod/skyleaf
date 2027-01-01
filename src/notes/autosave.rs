@@ -8,6 +8,10 @@ pub(super) fn draft_folder() -> Option<PathBuf> {
     Some(p)
 }
 
+pub(super) fn is_draft(file: &Path) -> bool {
+    crate::profile::path("Drafts").is_some_and(|p| file.parent() == Some(p.as_path()))
+}
+
 fn new_draft() -> Result<PathBuf, String> {
     let folder = draft_folder().ok_or("Can’t create the drafts folder.")?;
     let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -25,6 +29,17 @@ fn new_draft() -> Result<PathBuf, String> {
 }
 
 impl Note {
+    pub(super) fn ensure_draft(&self) -> Result<(), String> {
+        if self.path.borrow().is_none() {
+            if self.auto_blocked.get() || self.recovery.borrow().is_some() {
+                return Err("Review this note before saving.".into());
+            }
+            self.write_note(&self.text()?)?;
+            self.title();
+        }
+        Ok(())
+    }
+
     fn write_note(&self, text: &str) -> Result<(), String> {
         let existing = self.path.borrow().clone();
         let file = match &existing {
@@ -57,6 +72,7 @@ impl Note {
     pub(super) fn flush_note(&self, interactive: bool) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), AUTOSAVE);
+            let _ = KillTimer(Some(self.hwnd), CHECKPOINT);
         }
         if !self.dirty.get() || self.auto_blocked.get() {
             return;
@@ -69,6 +85,9 @@ impl Note {
                         self.dirty.set(false);
                         self.send(EM_SETMODIFY, 0, 0);
                         self.title();
+                        if !self.kept.get() && (self.draft_saved.get() || self.pinned.get()) {
+                            self.remember_tabs();
+                        }
                         return Ok(());
                     }
                     Err(reason) => {

@@ -268,13 +268,15 @@ impl Settings {
         let Some(f) = file() else { return false };
         let local = self.text();
         if self.saved.0.borrow().as_ref() == Some(&local) { return true; }
-        if crate::profile::update(&f, |disk| {
+        let Ok(theme_changed) = crate::profile::update(&f, |disk| {
             let merged = merge_settings(self.saved.0.borrow().as_deref().unwrap_or(""), &local, disk);
-            (merged, ())
-        }).is_err() {
+            let changed = merged.lines().find(|s| s.starts_with("theme=")) != disk.lines().find(|s| s.starts_with("theme="));
+            (merged, changed)
+        }) else {
             return false;
-        }
+        };
         self.saved.0.replace(Some(local));
+        if theme_changed { crate::ipc::notify_theme(); }
         true
     }
 }

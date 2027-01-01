@@ -72,7 +72,7 @@ mod view;
 mod welcome;
 mod widgets;
 
-pub use instances::{finished, listen, new_window, open_more, take_request};
+pub use instances::{finished, listen, listen_theme, new_window, open_more, take_request};
 pub use keys::bind_keys;
 use find::Finder;
 use forms_ui::AskSave;

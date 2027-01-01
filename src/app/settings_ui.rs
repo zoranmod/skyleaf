@@ -145,7 +145,7 @@ const ZOOMS: [DefaultZoom; 3] = [DefaultZoom::Page, DefaultZoom::Width, DefaultZ
 // The selector is a filter, not a preference. Keep the height steady while browsing.
 const SHORTCUTS: [[(&str, &str); 9]; 3] = [
     [
-        ("Open / New note / Print", "Ctrl+O / Ctrl+N / Ctrl+P"),
+        ("Open / Notes / Print", "Ctrl+O / Ctrl+N / Ctrl+P"),
         ("Save / Save as", "Ctrl+S / F12"),
         ("Next tab / Close tab", "Ctrl+Tab / Ctrl+W"),
         ("Previous tab", "Ctrl+Shift+Tab"),
@@ -221,7 +221,7 @@ impl Slider {
     }
 }
 
-const THEMES: [Choice; 4] = [Choice::System, Choice::Light, Choice::Dark, Choice::Oled];
+use crate::theme::CHOICES as THEMES;
 
 const DATA_TITLE: &str = "Where your data is";
 
@@ -1079,8 +1079,8 @@ impl Render for SettingsWindow {
                             let open = self.general.reminders.is_some();
                             let hint = if self.general.reminders_error.is_some() { "Couldn’t disable reminder" }
                                 else if open && !self.general.busy && self.general.entries().is_empty() { "No notes open at sign-in" }
-                                else if compact { "Saved note → Open at sign-in" }
-                                else { "In a saved note, choose ⋯ → Open at sign-in" };
+                                else if compact { "Notes → Open at sign-in" }
+                                else { "In a note, choose ⋯ → Open at sign-in" };
                             let label = if self.general.busy { "Updating…" } else if open { "Hide list" } else { "Show list" };
                             row(id, "Startup reminders", Some(hint.into()),
                                 button("settings-reminders", label, item, cx).into_any_element(), None, cx).into_any_element()
@@ -1184,7 +1184,7 @@ impl Render for SettingsWindow {
                 div().absolute().left(px(side + PAD)).bottom(px(23.)).right(px(PAD + 108.))
                     .text_size(px(13.)).text_color(t.text2).truncate()
                     .child(match self.tab {
-                        0 if self.general.reminders.is_some() && !compact => "Notes open unpinned in the background at sign-in.",
+                        0 if self.general.reminders.is_some() && !compact => "Notes keep their pin and opacity without taking focus.",
                         0 if self.general.reminders.is_some() => "Notes open in the background.",
                         0 => "Files opened together share a window.",
                         1 => if compact { "Drag a photo to move. Shift+drag pans." }

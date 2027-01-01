@@ -5,7 +5,7 @@ use crate::dib::Dib;
 
 impl Note {
     pub(super) fn refresh_paper(&self) {
-        if !self.glass {
+        if !self.appearance.get().glass {
             return;
         }
         let r = self.bounds();
@@ -19,13 +19,13 @@ impl Note {
             None
         } else {
             let b = if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
-                crate::glass::take_behind(self.hwnd, scale, self.kind)
+                crate::glass::take_behind(self.hwnd, scale, self.appearance.get().kind)
             } else {
                 crate::glass::take(
                     self.hwnd,
                     (0., 0., r.right as f32 / scale, r.bottom as f32 / scale),
                     scale,
-                    self.kind,
+                    self.appearance.get().kind,
                 )
             };
             b.and_then(|b| materialize(&b, r.right, r.bottom))
@@ -48,7 +48,7 @@ impl Note {
                 return;
             }
         }
-        chrome::fill(dc, r, self.palette.surface);
+        chrome::fill(dc, r, self.palette().surface);
     }
 }
 

@@ -261,7 +261,7 @@ impl Note {
             3
         });
         let x = r.left + (r.right - r.left - w) / 2;
-        let color = if hot || self.clean.get() { self.palette.muted } else { self.palette.border_strong };
+        let color = if hot || self.clean.get() { self.palette().muted } else { self.palette().border_strong };
         paint(dc, x, r.top + thumb.offset, w, thumb.length, color, opacity);
     }
 }

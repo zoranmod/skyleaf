@@ -156,6 +156,7 @@ fn main() {
             }
         })
         .detach();
+        app::listen_theme(cx);
         let window = app::new_window(cx, worker, first_photo, path, settings, selection);
         if window.is_none() { cx.quit(); return; }
         if let Some(window) = window {

@@ -27,6 +27,7 @@ fn name(id: usize, pinned: bool) -> Option<&'static str> {
         MINIMIZE => "minimize",
         CLEAN => "clean",
         CLOSE | CLOSE_TAB | DISMISS => "close",
+        THEME_FIRST..=THEME_LAST => theme::CHOICES[id - THEME_FIRST].glyph(),
         MORE => "more",
         VOICE | SPEAK => "mic",
         LANGUAGES => "gear",

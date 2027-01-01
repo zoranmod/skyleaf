@@ -37,6 +37,21 @@ pub fn listen(inbox: flume::Receiver<crate::ipc::Request>, cx: &mut App) {
     .detach();
 }
 
+/// Notes can change the theme even while a reader window stays in the background.
+pub fn listen_theme(cx: &mut App) {
+    let Some(changes) = crate::ipc::listen_theme() else { return };
+    cx.spawn(async move |cx| {
+        while changes.recv_async().await.is_ok() {
+            if cx.update(|cx| {
+                for window in readers(cx) {
+                    let _ = window.update(cx, |r, _, cx| r.refresh_settings(cx));
+                }
+            }).is_err() { break; }
+        }
+    })
+    .detach();
+}
+
 pub fn take_request(path: crate::ipc::Request, cx: &mut App) {
     let Some(window) = front(cx) else {
         open_window(path, None, cx);

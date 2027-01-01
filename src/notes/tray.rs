@@ -217,7 +217,7 @@ impl Tray {
         // Dispatch only to windows that are still registered after the modal loop.
         let still_open = |target: &Rc<Note>| all().iter().any(|n| Rc::ptr_eq(n, target));
         match selected {
-            NEW | DRAFTS if still_open(current) => {
+            NEW | DRAFTS | RESTORE_NOTES if still_open(current) => {
                 current.activate_tab();
                 current.command(selected);
             }

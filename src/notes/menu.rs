@@ -92,6 +92,45 @@ impl Note {
         }
     }
 
+    pub(in crate::notes) fn confirm_remove(&self, reminder: bool) -> bool {
+        let mut pt = POINT { x: self.bounds().right - self.px(8), y: self.top() };
+        if !unsafe { ClientToScreen(self.hwnd, &mut pt) }.as_bool() {
+            return false;
+        }
+        let message = if reminder { "Close tab and stop its reminder?" } else { "Close this tab?" };
+        self.popup(
+            self.hwnd,
+            pt,
+            true,
+            vec![
+                item(136, message, "", "\u{e946}").enabled(false),
+                item(137, "Keep tab open", "Esc", "\u{e72b}"),
+                item(
+                    CLOSE_TAB,
+                    "Close tab",
+                    if self.draft_saved.get() { "Keep draft" } else { "Keep file" },
+                    "\u{e8bb}",
+                ),
+            ],
+        ) == CLOSE_TAB
+    }
+
+    pub(in crate::notes) fn theme_menu(&self) -> usize {
+        let r = self.buttons(self.bounds())[3].rect;
+        let mut anchor = POINT { x: r.right, y: r.bottom + self.px(4) };
+        if !unsafe { ClientToScreen(self.hwnd, &mut anchor) }.as_bool() {
+            return 0;
+        }
+        let items = theme::CHOICES
+            .iter()
+            .enumerate()
+            .map(|(i, &choice)| {
+                item(THEME_FIRST + i, choice.name(), "", "\u{e793}").check(choice == self.appearance.get().choice)
+            })
+            .collect();
+        self.popup(self.hwnd, anchor, true, items)
+    }
+
     pub(in crate::notes) fn menu(&self) -> usize {
         let r = self.buttons(self.bounds())[2].rect;
         let mut anchor = POINT { x: r.right, y: r.bottom + self.px(4) };
@@ -99,13 +138,14 @@ impl Note {
             return 0;
         }
         let tabs = self.has_tabs();
+        let internal = self.draft_saved.get() || self.path.borrow().is_none();
         let reminder = self.is_reminder();
         let available = reminder || self.can_remind();
         let items = vec![
             item(NEW, "New tab", "Ctrl+N", "\u{e710}"),
             item(OPEN, "Open…", "Ctrl+O", "\u{e838}"),
             item(DRAFTS, "Open drafts…", "", "\u{e8b7}"),
-            item(SAVE, "Save", "Ctrl+S", "\u{e74e}"),
+            item(SAVE, if internal { "Save a copy…" } else { "Save" }, "Ctrl+S", "\u{e74e}"),
             item(SAVE_AS, "Save as…", "F12", "\u{e792}"),
             item(FIND, "Find…", "Ctrl+F", "\u{e721}").group(),
             item(VOICE, "Voice typing…", "Win+H", "\u{e720}"),
@@ -129,6 +169,7 @@ impl Note {
             item(DETACH, "Move tab to new window", "Ctrl+Shift+N", "\u{e8a7}").enabled(tabs),
             item(CLOSE_TAB, "Close tab", "Ctrl+W", "\u{e8bb}"),
         ];
+        let items = items.into_iter().filter(|i| i.id != SAVE_AS || !internal).collect();
         self.popup(self.hwnd, anchor, true, items)
     }
 
@@ -151,6 +192,7 @@ impl Note {
 
     pub(in crate::notes) fn tray_menu(&self, owner: HWND, anchor: POINT, notes: &[Rc<Note>]) -> usize {
         let mut items = vec![item(NEW, "New tab", "Ctrl+N", "\u{e710}"), item(DRAFTS, "Open drafts…", "", "\u{e8b7}")];
+        items.push(item(RESTORE_NOTES, "Restore notes", "", "\u{e8a5}"));
         for (i, note) in notes.iter().enumerate() {
             // Use titles, never note contents or full paths.
             let prefix = if note.dirty.get() { "•  " } else { "" };
@@ -185,9 +227,9 @@ impl Note {
             let Ok(handle) = CreatePopupMenu() else {
                 return 0;
             };
-            let glass = if self.glass && i64::from(width) * i64::from(height) <= 4_194_304 {
+            let glass = if self.appearance.get().glass && i64::from(width) * i64::from(height) <= 4_194_304 {
                 let scale = dpi as f32 / 96.;
-                crate::glass::take_screen((x, y, width, height), scale, self.kind)
+                crate::glass::take_screen((x, y, width, height), scale, self.appearance.get().kind)
                     .and_then(|b| material::materialize(&b, width, height))
             } else {
                 None
@@ -198,7 +240,7 @@ impl Note {
                 width,
                 dpi,
                 glass,
-                ground: CreateSolidBrush(rgb(self.palette.surface)),
+                ground: CreateSolidBrush(rgb(self.palette().surface)),
                 face: face(px(13), 400, w!("Segoe UI")),
                 keys: face(px(12), 400, w!("Segoe UI")),
                 icon: face(px(15), 400, w!("Segoe MDL2 Assets")),
@@ -285,7 +327,7 @@ impl Note {
 
     fn draw_item(&self, m: &Menu, row: &Item, i: usize, draw: &DRAWITEMSTRUCT) {
         let dc = draw.hDC;
-        let p = self.palette;
+        let p = self.palette();
         let mut r = draw.rcItem;
         let px = |u| m.px(u);
         let selected = row.enabled && draw.itemState.0 & ODS_SELECTED.0 != 0;
@@ -342,7 +384,7 @@ impl Note {
         }
         let text_rect = |a, b| RECT { left: r.left + px(a), right: r.right - px(b), ..r };
         let area = RECT { left: r.left + px(7), right: r.left + px(29), ..r };
-        if !glyph::draw(dc, area, row.id, hint, px(18), self.kind != Kind::Light, false) {
+        if !glyph::draw(dc, area, row.id, hint, px(18), self.appearance.get().kind != Kind::Light, false) {
             label(dc, area, row.icon, m.icon, hint, DT_CENTER);
         }
         let right = if let Some(on) = row.checked {

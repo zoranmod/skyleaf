@@ -30,6 +30,8 @@ pub enum Choice {
     Oled,
 }
 
+pub const CHOICES: [Choice; 4] = [Choice::System, Choice::Light, Choice::Dark, Choice::Oled];
+
 impl Choice {
     pub fn next(self) -> Choice {
         match self {

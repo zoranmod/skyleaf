@@ -11,12 +11,18 @@ pub(super) fn rgb(c: u32) -> COLORREF {
     COLORREF(c.swap_bytes() & 0x00ff_ffff)
 }
 
-pub(super) fn place(hwnd: HWND, kind: Kind) {
+pub(super) fn frame(hwnd: HWND, kind: Kind) {
     unsafe {
         let dark = i32::from(kind != Kind::Light);
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+    }
+}
+
+pub(super) fn place(hwnd: HWND, kind: Kind) {
+    frame(hwnd, kind);
+    unsafe {
         let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
             return;
@@ -84,7 +90,7 @@ impl Note {
 
     pub(super) fn redraw_all(&self) {
         unsafe {
-            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
     }
 
@@ -123,7 +129,7 @@ impl Note {
     }
 
     // Idle notes reserve narrow margins, so revealing the tools never moves text or the caret.
-    fn buttons(&self, r: RECT) -> [Button; 11] {
+    fn buttons(&self, r: RECT) -> [Button; 12] {
         let top = (self.top() - self.px(32)) / 2;
         let head = |id, label, hint, i| {
             let right = r.right - self.px(7 + 32 * i);
@@ -142,6 +148,7 @@ impl Note {
             head(CLOSE, "\u{e8bb}", "Close window  ·  Alt+F4", 0),
             head(MINIMIZE, "\u{e921}", "Minimize", 1),
             head(MORE, "\u{e712}", "More  ·  F10", 2),
+            head(THEME, "\u{e793}", "App theme", 3),
             next(NEW, "\u{e710}", "New tab  ·  Ctrl+N", button),
             next(OPEN, "\u{e838}", "Open  ·  Ctrl+O", button),
             next(SAVE, "\u{e74e}", "Save  ·  Ctrl+S", button),
@@ -157,14 +164,14 @@ impl Note {
             next(OPACITY, "", "Opacity  ·  Ctrl+Shift+O", width - 7 * button),
         ];
         if self.finding.get() {
-            for b in &mut items[3..] {
+            for b in &mut items[4..] {
                 b.rect = RECT::default();
             }
             for (i, (id, label)) in
                 [(PREV, "\u{e70e}"), (NEXT, "\u{e70d}"), (DISMISS, "\u{e8bb}")].into_iter().enumerate()
             {
                 let x = r.right - self.px(104 - i as i32 * 32);
-                items[i + 3] = Button {
+                items[i + 4] = Button {
                     id,
                     label,
                     hint: "",
@@ -191,7 +198,7 @@ impl Note {
     }
 
     pub(super) fn slide(&self, x: i32) {
-        let (a, b) = self.track(self.buttons(self.bounds())[10].rect);
+        let (a, b) = self.track(self.buttons(self.bounds())[11].rect);
         if b <= a {
             return;
         }
@@ -232,10 +239,10 @@ impl Note {
 
     pub(super) fn toolbar_order(&self) -> Vec<usize> {
         let items = self.buttons(self.bounds());
-        items[..3]
+        items[..4]
             .iter()
             .rev()
-            .chain(items[3..].iter())
+            .chain(items[4..].iter())
             .filter(|b| b.rect.left < b.rect.right && b.rect.top < b.rect.bottom)
             .map(|b| b.id)
             .collect()
@@ -297,9 +304,9 @@ impl Note {
             self.px(15)
         };
         let limit = if !self.has_tabs() && !clean && !self.finding.get() && r.right > self.px(474) {
-            r.right - self.px(296)
+            r.right - self.px(328)
         } else {
-            self.buttons(r)[2].rect.left - self.px(6)
+            self.buttons(r)[3].rect.left - self.px(6)
         };
         let end = if clean && self.pin_notice.get() && r.right >= self.px(414) { limit - self.px(120) } else { limit };
         (left, end)
@@ -309,7 +316,7 @@ impl Note {
         if dc.is_invalid() {
             return;
         }
-        let p = self.palette;
+        let p = self.palette();
         let r = self.bounds();
         let clean = self.clean.get();
         let buttons = self.buttons(r);
@@ -398,7 +405,7 @@ impl Note {
                         }
                     };
                     label(
-                        at(r.right - self.px(290), 0, buttons[2].rect.left - self.px(10), self.top()),
+                        at(r.right - self.px(322), 0, buttons[3].rect.left - self.px(10), self.top()),
                         &status,
                         small,
                         p.muted,
@@ -420,8 +427,17 @@ impl Note {
                 if b.rect.right <= b.rect.left {
                     continue;
                 }
+                let icon = if b.id == THEME { self.appearance.get().icon() } else { b.id };
                 if b.id != OPACITY
-                    && !glyph::draw(dc, b.rect, b.id, color, self.px(20), self.kind != Kind::Light, self.pinned.get())
+                    && !glyph::draw(
+                        dc,
+                        b.rect,
+                        icon,
+                        color,
+                        self.px(20),
+                        self.appearance.get().kind != Kind::Light,
+                        self.pinned.get(),
+                    )
                 {
                     label(b.rect, b.label, glyph, color, DT_CENTER);
                 }

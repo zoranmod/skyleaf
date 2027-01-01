@@ -181,7 +181,7 @@ impl Reader {
             cx,
             move |r, w, cx| r.start_action(target, w, cx),
         );
-        let note = action("welcome-note", "New note", "document", "New note (Ctrl+N)", BlankNote, cx);
+        let note = action("welcome-note", "Notes", "document", "Open notes (Ctrl+N)", BlankNote, cx);
         let settings = action("welcome-settings", "Settings", "gear", "Settings (Ctrl+,)", Settings, cx);
         div()
             .absolute()
