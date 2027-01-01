@@ -412,9 +412,9 @@ impl Reader {
                 .items_center()
                 .gap(px(8.0))
                 .child(super::logo(20.0))
-                .child(div().when(self.win.0 < 400.0, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(text))
+                .child(div().when(self.win.0 < 400.0, |d| d.flex_1().min_w_0()).text_size(px(16.0)).child(with_figures(text, t.text, FontWeight::SEMIBOLD)))
         };
-        let line = |text: String| div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(text);
+        let line = |text: String| div().text_size(px(13.0)).line_height(px(20.0)).child(with_figures(text, t.text2, FontWeight::NORMAL));
         let narrow = self.win.0 < 400.0;
         let row = || div().mt(px(12.0)).flex().gap(px(8.0)).when(narrow, |r| r.flex_col()).when(!narrow, |r| r.items_center());
         let mut card = div()

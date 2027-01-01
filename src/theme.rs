@@ -318,9 +318,10 @@ impl Theme {
     }
 }
 
-/// Fonts: Windows 11's own UI font, and Cascadia for numbers (as in Skyfold).
-pub const UI_FONT: &str = tokens::font::TEXT[0];
-pub const DISPLAY_FONT: &str = tokens::font::DISPLAY[0];
+/// Fonts: Inter for words and titles (Skyleaf's own choice over the family's text face, as in
+/// Skyfold), and the family's Cascadia Mono for numbers, paths and keys.
+pub const UI_FONT: &str = crate::typeface::TEXT;
+pub const DISPLAY_FONT: &str = crate::typeface::TEXT;
 pub const NUM_FONT: &str = tokens::font::MONO[0];
 
 #[cfg(test)]

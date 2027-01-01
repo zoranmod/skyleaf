@@ -652,6 +652,7 @@ impl Note {
             return Err("Windows couldn’t enable plain text editing.".into());
         }
         self.send(EM_EXLIMITTEXT, 0, storage::MAX_BYTES as isize);
+        crate::typeface::lend_to_gdi();
         let mut format = CHARFORMATW {
             cbSize: size_of::<CHARFORMATW>() as u32,
             dwMask: CFM_FACE | CFM_COLOR | CFM_SIZE,
@@ -660,7 +661,7 @@ impl Note {
             ..Default::default()
         };
         let mut face = [0; 32];
-        for (slot, value) in face.iter_mut().zip(chrome::face_name().encode_utf16()) {
+        for (slot, value) in face.iter_mut().zip(crate::typeface::TEXT.encode_utf16()) {
             *slot = value;
         }
         format.szFaceName = face;

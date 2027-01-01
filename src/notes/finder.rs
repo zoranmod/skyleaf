@@ -423,6 +423,7 @@ impl Finder {
         let big = Font::new(px(17), 400);
         let bold = Font::new(px(14), 600);
         let small = Font::new(px(12), 400);
+        let numbers = Font::numbers(px(12));
         let field = RECT { bottom: px(FIELD), ..r };
         glyph::plain(dc, RECT { left: px(12), right: px(36), ..field }, "search", p.muted, px(18));
         let query = self.query.borrow();
@@ -462,7 +463,11 @@ impl Finder {
             let lower = RECT { top: top + px(24), bottom: top + px(43), right: r.right - px(16), ..upper };
             label(dc, lower, &n.line, small.0, p.muted, DT_LEFT);
             let side = RECT { left: r.right - px(74), right: r.right - px(16), ..upper };
-            label(dc, side, &if n.open { "open".into() } else { when(n.changed) }, small.0, p.muted, DT_RIGHT);
+            if n.open {
+                label(dc, side, "open", small.0, p.muted, DT_RIGHT);
+            } else {
+                label(dc, side, &when(n.changed), numbers.0, p.muted, DT_RIGHT);
+            }
         }
         if self.rows() == 0 {
             let empty = RECT { top: px(FIELD + 8), bottom: px(FIELD + 40), left: px(44), right: r.right - px(16) };

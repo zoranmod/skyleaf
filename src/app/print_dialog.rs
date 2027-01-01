@@ -143,8 +143,8 @@ struct Geo {
     picker: (f32, f32, f32, f32),
 }
 
-const COL_W: f32 = 296.0;
-const LABEL_W: f32 = 64.0;
+const COL_W: f32 = 308.0;
+const LABEL_W: f32 = 76.0;
 
 /// "1-3, 5" as 0-based pages in the order typed (see the spec in the tests below).
 pub(super) fn parse_range(text: &str, count: u32) -> Range {
@@ -1201,8 +1201,8 @@ impl Reader {
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(t.text2)
-                    .child(counter)
-                    .children(doc_page.map(|s| div().text_color(t.text3).child(s))),
+                    .child(super::with_figures(counter, t.text2, FontWeight::NORMAL))
+                    .children(doc_page.map(|s| super::with_figures(s, t.text3, FontWeight::NORMAL))),
             )
             .when(n > 1, |p| {
                 p.child(self.ghost("print-next", t, 32.0, 32.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
@@ -1286,7 +1286,7 @@ impl Reader {
             .child(drawing)
             .when_some(d.batch.as_ref().and_then(|b|b.plan.as_ref()).and_then(|p|p.low_ppi(d.shown)),|w,ppi|w.child(
                 div().absolute().top(px(6.)).left(px(6.)).px(px(7.)).py(px(3.)).rounded(px(5.)).bg(t.pill)
-                    .text_size(px(11.)).text_color(t.text2).child(format!("Low resolution · {ppi} ppi"))))
+                    .text_size(px(11.)).child(super::with_figures(format!("Low resolution · {ppi} ppi"), t.text2, FontWeight::NORMAL))))
             .when(d.failed.is_some() && d.failed == d.asked, |w| {
                 w.child(
                     div()
@@ -1468,7 +1468,7 @@ impl Reader {
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(t.text)
-                        .child(div().flex_1().min_w_0().child(self.range_input.clone()))
+                        .child(div().flex_1().min_w_0().font_family(NUM_FONT).child(self.range_input.clone()))
                         .child(super::field_line(self.field_on[3] && error.is_none(), t))
                         .child(div().flex_none().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text3).child(format!("of {}", d.count))),
                 )
@@ -1576,7 +1576,7 @@ impl Reader {
             .when(!stacked, |r| r.h(px(32.0)).items_center())
             .when(stacked, |r| r.flex_col())
             .gap(px(8.0))
-            .child(div().when(stacked, |d| d.w_full()).when(!stacked, |d| d.flex_1().min_w_0().truncate()).text_size(px(12.0)).text_color(t.text3).child(count))
+            .child(div().when(stacked, |d| d.w_full()).when(!stacked, |d| d.flex_1().min_w_0().truncate()).text_size(px(12.0)).child(super::with_figures(count, t.text3, FontWeight::NORMAL)))
             .child(super::key_ring(self.ghost("print-cancel", t, 80.0, 32.0, true, false, "Esc".into(),
                 |c| div().px(px(12.0)).text_size(px(13.0)).text_color(c).child("Cancel").into_any_element(), cx,
                 |this, _, cx| this.close_print(cx)).when(stacked, |b| b.min_w_0()), on(Stop::Cancel), crate::theme::tokens::radius::CONTROL, t))
@@ -1677,7 +1677,7 @@ impl Reader {
                     .children(field)
                     .child(copies_row)
                     .when_some(geo.compact.then(|| d.batch.as_ref()?.plan.as_ref()?.low_ppi(d.shown)).flatten(), |v, ppi| {
-                        v.child(div().mt(px(5.)).text_size(px(11.)).text_color(t.text2).child(format!("Low resolution · {ppi} ppi")))
+                        v.child(div().mt(px(5.)).text_size(px(11.)).child(super::with_figures(format!("Low resolution · {ppi} ppi"), t.text2, FontWeight::NORMAL)))
                     })
                     .children(color_row)
                     .child(orient_row)

@@ -207,7 +207,7 @@ impl Note {
             chrome::label(dc, r, &slot.name, if slot.selected { bold.0 } else { font.0 }, ink, DT_LEFT);
         }
         if let Some((r, hidden)) = self.more_tabs(left, end) {
-            chrome::label(dc, r, &format!("+{hidden}"), font.0, p.accent_fg, DT_CENTER);
+            chrome::label(dc, r, &format!("+{hidden}"), chrome::Font::numbers(self.px(12)).0, p.accent_fg, DT_CENTER);
         }
         true
     }

@@ -213,6 +213,21 @@ impl Reader {
                     .child(key_ring(settings, self.start_key == Some(Settings), radius, t)),
             )
             .children(self.recent_list(t, cx))
+            .when(!short, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .font_family(NUM_FONT)
+                        .text_size(px(12.))
+                        .text_color(t.text3)
+                        .child(version_label()),
+                )
+            })
     }
 
     /// Reads the recent list again (which files still exist, their names as on disk), off the UI
@@ -339,11 +354,7 @@ impl Reader {
                 None => String::new(),
             };
             let photo = crate::photo::is_photo(&f.path);
-            let meta = if !photo && f.page > 0 {
-                format!("{folder} · p. {}", f.page.saturating_add(1))
-            } else {
-                folder
-            };
+            let page = (!photo && f.page > 0).then(|| format!(" · p. {}", f.page.saturating_add(1)));
             let group: SharedString = format!("recent{i}").into();
             let (key, expected) = (f.key.clone(), f.key.clone());
             let full = f.path.to_string_lossy().into_owned();
@@ -372,13 +383,15 @@ impl Reader {
                 )
                 .when(self.view.0 >= 360., |d| {
                     d.child(
+                        // (a long folder name is cut short, the page never)
                         div()
                             .flex_none()
-                            .max_w(px(128.))
-                            .truncate()
+                            .max_w(px(160.))
+                            .flex()
                             .text_size(px(12.))
                             .text_color(t.text2)
-                            .child(meta),
+                            .child(div().min_w_0().truncate().child(folder))
+                            .children(page.map(|p| div().flex_none().child(with_figures(p, t.text2, FontWeight::NORMAL)))),
                     )
                 })
                 .child(

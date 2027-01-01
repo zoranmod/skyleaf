@@ -3,6 +3,8 @@ licences ask for their copyright text to go along with the program) into one tex
 
     python tools/third_party.py dist/stage/Skyleaf/licenses/rust-crates.txt
 
+Inter's licence goes at the end of the same file: installed versions accept an update only with the
+file names they already know (tools/package-files.txt), so it can't be a file of its own.
 PDFium's own licences are in vendor/pdfium/licenses, GPUI's in vendor/gpui.
 """
 import json
@@ -50,6 +52,8 @@ def main():
     with open(out, "w", encoding="utf-8", newline="\r\n") as fh:
         fh.write("Skyleaf includes the following Rust crates. Their licences and copyright notices:\n\n")
         fh.write(("\n\n" + "=" * 78 + "\n\n").join(sections) + "\n")
+        with open(os.path.join(root, "resources/fonts/Inter-OFL.txt"), encoding="utf-8") as font:
+            fh.write("\n\n" + "=" * 78 + "\n\nSkyleaf's text is set in Inter (Regular and SemiBold), included in skyleaf.exe:\n\n" + font.read().strip() + "\n")
     print("%d crates -> %s" % (len(sections), out))
 
 

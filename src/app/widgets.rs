@@ -78,8 +78,15 @@ pub(crate) fn glass_box(bd: Option<&crate::glass::Backdrop>, t: &Theme, radius: 
             BoxShadow { color: with_alpha(gpui::black(), 70.0 / 255.0 * if t.dark() { 1.0 } else { 0.4 }), offset: point(px(0.), px(0.)), blur_radius: px(0.5 * one), spread_radius: px(one) },
         ]);
     match bd {
-        Some(b) => d.child(img(b.image.clone()).absolute().top(px(-one)).left(px(-one)).w(px(b.size.0)).h(px(b.size.1)))
-            .when(lit, |d| d.child(div().absolute().top_0().left(px(radius)).right(px(radius)).h(px(one)).bg(with_alpha(edge, 0.14)))),
+        // (GPUI clips a child to the box, not to its round corners: the sheet has its own)
+        // (and the panel's height: as an `img` it would keep the picture's)
+        Some(b) => {
+            let sheet = b.image.clone();
+            d.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let _ = window.paint_image(bounds, Corners::all(px(radius)), sheet.clone(), 0, false);
+            }).absolute().top(px(-one)).left(px(-one)).right(px(-one)).bottom(px(-one)))
+            .when(lit, |d| d.child(div().absolute().top_0().left(px(radius)).right(px(radius)).h(px(one)).bg(with_alpha(edge, 0.14))))
+        }
         None => d.bg(t.pill),
     }
 }
@@ -174,6 +181,47 @@ pub(super) fn capsule<E: Styled>(e: E, t: &Theme, height: f32) -> E {
 /// A number on the capsule: figures of one width, so the bar never shifts.
 pub(super) fn figure(text: String, size: f32, color: Hsla) -> AnyElement {
     div().font_family(NUM_FONT).text_size(px(size)).text_color(color).child(text).into_any_element()
+}
+
+/// "Skyleaf 0.3.2 · 29 Nov 2026": the version and the day it was built.
+pub(super) fn version_label() -> String {
+    format!("Skyleaf {} · {}", env!("CARGO_PKG_VERSION"), env!("SKYLEAF_BUILD_DATE"))
+}
+
+/// Cuts a line into words (false) and figures (true), as byte lengths. A sign that belongs to a
+/// figure goes with it ("0.17.1", "75%"); a digit inside a word ("F10") stays a letter.
+fn figures(line: &str) -> Vec<(usize, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
+    let mut parts: Vec<(usize, bool)> = vec![];
+    let (mut figure, mut word) = (false, false);
+    for (i, c) in chars.iter().enumerate() {
+        figure = match c {
+            '0'..='9' => !word,
+            '.' | ',' => figure && digit(i + 1),
+            '%' => figure,
+            _ => false,
+        };
+        word = c.is_alphabetic() || (word && c.is_ascii_digit());
+        match parts.last_mut() {
+            Some((len, kind)) if *kind == figure => *len += c.len_utf8(),
+            _ => parts.push((c.len_utf8(), figure)),
+        }
+    }
+    parts
+}
+
+/// A line whose figures are in the number font and whose words are not (Sky design D28).
+pub(super) fn with_figures(line: String, color: Hsla, weight: FontWeight) -> gpui::StyledText {
+    let runs = figures(&line).into_iter().map(|(len, figure)| gpui::TextRun {
+        len,
+        font: gpui::Font { weight, ..gpui::font(if figure { NUM_FONT } else { UI_FONT }) },
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }).collect();
+    gpui::StyledText::new(line).with_runs(runs)
 }
 
 /// On a solid toolbar a single reflected edge is enough.
@@ -297,5 +345,27 @@ impl Reader {
         primary_look(div().id(id).h(px(32.0)).px(px(16.0)).flex().items_center().justify_center(), t)
             .child(label)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ask_open(window, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::figures;
+
+    #[test]
+    fn figures_are_told_from_words() {
+        let cut = |line: &str| {
+            let mut at = 0;
+            figures(line).into_iter().map(|(len, figure)| {
+                at += len;
+                (line[at - len..at].to_owned(), figure)
+            }).collect::<Vec<_>>()
+        };
+        let parts = |list: &[(&str, bool)]| list.iter().map(|(s, f)| (s.to_string(), *f)).collect::<Vec<_>>();
+        assert_eq!(cut("Page 12 of 340"), parts(&[("Page ", false), ("12", true), (" of ", false), ("340", true)]));
+        assert_eq!(cut("You have 0.17.1."), parts(&[("You have ", false), ("0.17.1", true), (".", false)]));
+        assert_eq!(cut("opacity…   75%"), parts(&[("opacity…   ", false), ("75%", true)]));
+        assert_eq!(cut("F10 đ2"), parts(&[("F10 đ2", false)]));
+        assert!(cut("").is_empty());
     }
 }

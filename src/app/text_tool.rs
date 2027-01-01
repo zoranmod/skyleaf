@@ -3,7 +3,7 @@
 use super::*;
 use crate::pdf::notes::{self, Change, Draft};
 use crate::select::Note;
-use theme::tokens::{font, radius, size as control, space, type_};
+use theme::tokens::{radius, size as control, space, type_};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spot {
@@ -389,7 +389,7 @@ impl Reader {
             let mut width = 0f32;
             let mut lines = 0;
             for line in content.split('\n') {
-                let run = gpui::TextRun { len: line.len(), font: gpui::font(font::TEXT[2]), color: t.text,
+                let run = gpui::TextRun { len: line.len(), font: gpui::font(UI_FONT), color: t.text,
                     background_color: None, underline: None, strikethrough: None };
                 let shaped = w.text_system().shape_line(line.to_owned().into(), px(font_size), &[run], None);
                 width = width.max(shaped.width.into());
@@ -400,7 +400,7 @@ impl Reader {
                 (if e.old.is_some() { 276. } else { 252. }, bar_h + 2. * space::XS + 2.));
             let field = div().id("pdf-text-field").absolute().occlude()
                 .left(px(layout.x)).top(px(layout.y)).w(px(layout.w)).h(px(layout.h)).p(px(space::XS))
-                .flex().font_family(font::TEXT[2]).text_size(px(font_size)).line_height(px(line_height))
+                .flex().font_family(UI_FONT).text_size(px(font_size)).line_height(px(line_height))
                 .bg(t.pill).rounded(px(radius::CONTROL)).border_1().border_color(if e.error.is_some() { t.err } else { t.accent_fg })
                 .on_mouse_down(MouseButton::Left, cx.listener(|r, _, _, cx| {
                     if let Some(e) = &mut r.note { e.key = None; }

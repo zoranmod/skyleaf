@@ -26,6 +26,7 @@ mod select;
 mod settings;
 mod theme;
 mod trace;
+mod typeface;
 mod update;
 
 use std::path::PathBuf;
@@ -150,6 +151,9 @@ fn main() {
     trace::mark("gpui ready");
     application.run(move |cx: &mut App| {
         trace::mark("gpui running");
+        // (without it Windows' own face is drawn instead)
+        let _ = cx.text_system().add_fonts(typeface::files());
+        trace::mark("fonts");
         app::bind_keys(cx);
         let late = inbox.clone();
         cx.on_window_closed(move |cx| {

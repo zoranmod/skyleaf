@@ -95,10 +95,14 @@ impl Entry {
             .child(div().flex_1().min_w_0()
                 .when(tab, |d| d.truncate())
                 .when(self.cmd == MenuCmd::Settings, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(self.label.clone()))
+                .child(if self.cmd == MenuCmd::Opacity {
+                    with_figures(self.label.to_string(), ink, FontWeight::NORMAL).into_any_element()
+                } else {
+                    self.label.clone().into_any_element()
+                }))
             .when(tab, |d| d.tooltip(tip(self.label.clone(), t)));
         if !narrow && !self.keys.is_empty() {
-            row = row.child(div().flex_none().text_size(px(12.0 * font)).text_color(hint)
+            row = row.child(div().flex_none().font_family(NUM_FONT).text_size(px(12.0 * font)).text_color(hint)
                 .when(self.enabled, |d| d.group_hover(theme::TILE_GROUP, move |s| s.text_color(ink)))
                 .child(self.keys));
         }
@@ -363,15 +367,17 @@ impl Reader {
         let row_h = menu_height(scale);
         let natural = list_height(&lines, scale);
         let pin_settings = self.more && !narrow && max_h >= row_h * 3. + 4. * MENU_PAD + 1.;
+        let version_h = (24. * scale.max(0.8)).max(22.);
+        let version = pin_settings && max_h >= natural + SEPARATOR_H + version_h;
         // With an 800 × 600 image at 150% scaling there is room for
         // one line of dimensions, but not a full extra command row.
         let info_h = if self.menu.is_some() && !self.more && !self.tab_menu
             && self.t.photo.as_ref().is_some_and(|p| p.image.is_some()) && !narrow
-            && max_h >= natural + (24. * scale.max(0.8)).max(22.) + 1.
+            && max_h >= natural + version_h + 1.
         {
             (row_h + MENU_PAD + 1.).min(max_h - natural)
         } else { 0. };
-        let fixed_h = if pin_settings { row_h + SEPARATOR_H } else { 0. } + info_h;
+        let fixed_h = if pin_settings { row_h + SEPARATOR_H } else { 0. } + if version { version_h } else { 0. } + info_h;
         let mut panel = div().id(id).occlude()
             .track_focus(&self.menu_focus)
             .key_context("Menu")
@@ -418,6 +424,10 @@ impl Reader {
             panel = panel
                 .child(div().h(px(1.)).flex_none().bg(t.stroke2))
                 .child(div().flex_none().p(px(MENU_PAD)).child(row));
+        }
+        if version {
+            panel = panel.child(div().h(px(version_h)).flex_none().pl(px(4. + 36. * scale.max(0.8)))
+                .font_family(NUM_FONT).text_size(px(12. * scale.max(0.8))).text_color(t.text3).child(version_label()));
         }
         panel
     }

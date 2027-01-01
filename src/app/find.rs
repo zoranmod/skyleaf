@@ -299,7 +299,7 @@ impl Reader {
             .when(!narrow || !count.is_empty(), |d| {
                 d.child(div().px(px(if narrow { 1.0 } else { 6.0 })).min_w_0().truncate()
                     .when(count_row, |d| d.w_full().flex_none().text_center())
-                    .font_family(NUM_FONT).text_size(px(12.0)).text_color(count_color).child(count))
+                    .font_family(if has { NUM_FONT } else { UI_FONT }).text_size(px(12.0)).text_color(count_color).child(count))
             })
             .when(!narrow, |d| d.child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).flex_none().bg(t.stroke2)))
             .child(self.ghost("find-prev", t, button_w, button_h, has, false, "Previous (Shift+Enter)".into(),

@@ -238,7 +238,7 @@ impl Note {
                 glass,
                 ground: CreateSolidBrush(rgb(self.palette().surface)),
                 face: Font::new(px(13), 400),
-                keys: Font::new(px(12), 400),
+                keys: Font::numbers(px(12)),
                 size_row: Cell::default(),
                 framed: Cell::new(false),
             });
@@ -446,7 +446,7 @@ impl Note {
                 glyph::plain(dc, RECT { left: x, right: x + px(22), ..r }, name, p.text, px(16));
             }
             let middle = RECT { left: r.right - px(82), right: r.right - px(28), ..r };
-            label(dc, middle, &format!("{} %", self.zoom.get()), m.keys.0, p.text, DT_CENTER);
+            label(dc, middle, &format!("{}%", self.zoom.get()), m.keys.0, p.text, DT_CENTER);
         }
         label(dc, bounds, &row.name, m.face.0, ink, DT_LEFT);
     }

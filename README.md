@@ -126,4 +126,5 @@ Skyleaf focuses on reading PDFs, browsing photos and writing quick notes. For ad
 ## Licences
 
 Skyleaf and GPUI use Apache-2.0. PDFium and its components use BSD-3-Clause, Apache-2.0 and other licences. See `vendor/pdfium/LICENSE` and `vendor/pdfium/licenses/`.
-Run `python tools/third_party.py <out.txt>` to collect the Rust dependency notices included in the ZIP as `licenses/rust-crates.txt`.
+Skyleaf's text is set in [Inter](https://rsms.me/inter/), built into the app under the [SIL Open Font License](resources/fonts/Inter-OFL.txt). Nothing is installed in Windows.
+Run `python tools/third_party.py <out.txt>` to collect the notices for Inter and the Rust dependencies, included in the ZIP as `licenses/rust-crates.txt`.

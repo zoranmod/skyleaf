@@ -10,7 +10,8 @@ See [Plain-text notes](manual.md#plain-text-notes) for the controls.
 - **One floating bar.** The zoom bar, the clean view's controls and the pinned opacity share `widgets::capsule`: a dense tint with a hairline, not a picture of what is under it, because the page scrolls. Signs on it are plain.
 - **One quiet tile** marks the chosen row in every menu. Blue is for what is on, red for deleting and closing.
 - **Search runs on its own thread.** `src/notes/finder.rs` shows names from the first bytes of each file, then reads the texts to their end, newest first, and drops a query for the next one between two files.
-- The version and the theme stand in one place, Settings.
+- The theme stands in one place, Settings.
+- **Inter for words, Cascadia Mono for numbers** (from 0.17.1). `src/typeface.rs` holds Inter Regular and SemiBold inside the exe and lends them to DirectWrite and GDI for this process only. Its licence is appended to `licenses/rust-crates.txt`: installed versions refuse an update that holds a file name they don't know.
 - Full Narrator navigation of a note's controls and touch targets on physical hardware need separate testing.
 
 ## Review of the thirteen reported items

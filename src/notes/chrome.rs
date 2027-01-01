@@ -434,7 +434,7 @@ impl Note {
                 p.text
             };
             match b.id {
-                OPACITY => self.draw_slider(dc, b.rect, small.0),
+                OPACITY => self.draw_slider(dc, b.rect),
                 UNDO => label(dc, b.rect, "Undo", title.0, p.accent_fg, DT_CENTER),
                 id => {
                     let dark = self.appearance.get().kind != Kind::Light;
@@ -454,7 +454,7 @@ impl Note {
         }
     }
 
-    fn draw_slider(&self, dc: HDC, rect: RECT, font: HFONT) {
+    fn draw_slider(&self, dc: HDC, rect: RECT) {
         let p = self.palette();
         let (x, end) = self.track(rect);
         let center = (rect.top + rect.bottom) / 2;
@@ -477,14 +477,15 @@ impl Note {
         material::thumb(dc, knob, center, self.px(7), self.px(1), p.border_strong);
         if self.pressed.get() == OPACITY || self.key_focus.get() == OPACITY {
             let r = self.bounds();
+            let font = Font::numbers(self.px(12));
             let side = RECT { left: rect.right + self.px(8), right: r.right - self.px(10), ..rect };
             if side.right - side.left >= self.px(40) {
-                label(dc, side, &format!("{value} %"), font, p.text, DT_LEFT);
+                label(dc, side, &format!("{value}%"), font.0, p.text, DT_LEFT);
             } else {
                 // (a narrow note has room only above the thumb)
                 let wide = self.px(24);
                 let over = RECT { left: knob - wide, right: knob + wide, top: r.bottom - self.foot(), bottom: center - self.px(7) };
-                label(dc, over, &format!("{value} %"), font, p.text, DT_CENTER);
+                label(dc, over, &format!("{value}%"), font.0, p.text, DT_CENTER);
             }
         }
     }
@@ -507,8 +508,8 @@ pub(super) fn inside(r: RECT, p: POINT) -> bool {
     (r.left..r.right).contains(&p.x) && (r.top..r.bottom).contains(&p.y)
 }
 
-/// The family's text face, or the older one where Windows has no variable Segoe UI.
-pub(super) fn face_name() -> &'static str {
+/// The family's face for numbers and keys, or the older one where Windows doesn't bring it.
+fn number_face() -> &'static str {
     static NAME: OnceLock<&str> = OnceLock::new();
     NAME.get_or_init(|| {
         unsafe extern "system" fn found(_: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, l: LPARAM) -> i32 {
@@ -516,7 +517,7 @@ pub(super) fn face_name() -> &'static str {
             0
         }
         let mut font = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
-        for (to, c) in font.lfFaceName.iter_mut().zip("Segoe UI Variable Text".encode_utf16()) {
+        for (to, c) in font.lfFaceName.iter_mut().zip(crate::theme::NUM_FONT.encode_utf16()) {
             *to = c;
         }
         let mut there = false;
@@ -525,15 +526,25 @@ pub(super) fn face_name() -> &'static str {
             EnumFontFamiliesExW(dc, &font, Some(found), LPARAM(&mut there as *mut _ as isize), 0);
             ReleaseDC(None, dc);
         }
-        if there { "Segoe UI Variable Text" } else { "Segoe UI" }
+        if there { crate::theme::NUM_FONT } else { "Consolas" }
     })
 }
 
 pub(super) struct Font(pub(super) HFONT);
 
 impl Font {
+    /// The text face: regular (400) or semibold (600).
     pub(super) fn new(height: i32, weight: i32) -> Self {
-        let name = HSTRING::from(face_name());
+        crate::typeface::lend_to_gdi();
+        Self::face(if weight < 600 { crate::typeface::TEXT } else { crate::typeface::TEXT_SEMIBOLD }, height, weight)
+    }
+
+    pub(super) fn numbers(height: i32) -> Self {
+        Self::face(number_face(), height, 400)
+    }
+
+    fn face(name: &str, height: i32, weight: i32) -> Self {
+        let name = HSTRING::from(name);
         Self(unsafe {
             CreateFontW(
                 -height,

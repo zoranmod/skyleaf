@@ -9,6 +9,7 @@ use windows::core::{HSTRING, PCWSTR};
 const EM: i32 = 1024;
 const LINE: i32 = 1382;
 const DRAW_ERROR: &str = "Windows couldn't draw this text. Try a different character.";
+const MISSING: &str = "This font can't display one of these characters. Replace it and try again.";
 const TOO_LONG: &str = "This text is too long. Split it into shorter notes.";
 
 struct Surface(HDC, HFONT);
@@ -30,9 +31,17 @@ pub(super) struct Outline {
     pub path: String,
 }
 
-/// Use the static Segoe UI face for consistent outlines on Windows 10 and 11.
+/// In Inter, as on screen; a text with a letter it doesn't have (Arabic, Hebrew) in Segoe UI.
 pub(super) fn outline(text: &str, size: u8) -> Result<Outline, &'static str> {
-    let family = HSTRING::from(crate::theme::tokens::font::TEXT[2]);
+    crate::typeface::lend_to_gdi();
+    match outline_in(crate::typeface::TEXT, text, size) {
+        Err(MISSING) => outline_in("Segoe UI", text, size),
+        done => done,
+    }
+}
+
+fn outline_in(face: &str, text: &str, size: u8) -> Result<Outline, &'static str> {
+    let family = HSTRING::from(face);
     let surface = unsafe {
         Surface(CreateCompatibleDC(None), CreateFontW(
             -EM, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS,
@@ -42,23 +51,26 @@ pub(super) fn outline(text: &str, size: u8) -> Result<Outline, &'static str> {
     let dc = surface.0;
     let mut width = 0;
     let mut height = 0;
+    let mut metrics = TEXTMETRICW::default();
     let (mut points, mut kinds);
     unsafe {
         if dc.is_invalid() || surface.1.is_invalid() || SelectObject(dc, surface.1.into()).is_invalid()
-            || SetBkMode(dc, TRANSPARENT) == 0 || !BeginPath(dc).as_bool() {
+            || SetBkMode(dc, TRANSPARENT) == 0 || !GetTextMetricsW(dc, &mut metrics).as_bool() || !BeginPath(dc).as_bool() {
             return Err(DRAW_ERROR);
         }
+        // (in the middle of its line, as the field on the page draws it)
+        let lead = (LINE - metrics.tmHeight) / 2;
         for line in text.split('\n') {
             let units: Vec<_> = line.encode_utf16().collect();
             if !units.is_empty() {
                 let mut glyphs = vec![0u16; units.len()];
                 let count = GetGlyphIndicesW(dc, PCWSTR(units.as_ptr()), units.len() as i32, glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
                 if count != units.len() as u32 || glyphs.contains(&0xffff) {
-                    return Err("This font can't display one of these characters. Replace it and try again.");
+                    return Err(MISSING);
                 }
                 let mut extent = SIZE::default();
                 if !GetTextExtentPoint32W(dc, &units, &mut extent).as_bool()
-                    || !TextOutW(dc, 0, height, &units).as_bool() {
+                    || !TextOutW(dc, 0, height + lead, &units).as_bool() {
                     return Err(DRAW_ERROR);
                 }
                 width = width.max(extent.cx);
@@ -102,4 +114,16 @@ pub(super) fn outline(text: &str, size: u8) -> Result<Outline, &'static str> {
     }
     let scale = size as f32 / EM as f32;
     Ok(Outline { width: (width - left) as f32 * scale, height: (height - top) as f32 * scale, scale, path })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_inter_lacks_are_drawn_in_segoe() {
+        assert!(matches!(outline_in(crate::typeface::TEXT, "שלום", 14), Err(MISSING)));
+        assert!(outline("שלום", 14).is_ok());
+        assert!(outline_in(crate::typeface::TEXT, "Čaj, žuto, đak, Чај 2 × 3 – “da”…", 14).is_ok());
+    }
 }
