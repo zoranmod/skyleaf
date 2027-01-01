@@ -89,6 +89,14 @@ pub fn open() -> Result<(), String> {
     Err("Open Windows Settings → Apps → Default apps → Skyleaf.".into())
 }
 
+/// Whether a startup command belongs to a copy that is gone: the folder was moved or deleted.
+fn abandoned(command: &str) -> bool {
+    command
+        .strip_prefix('"')
+        .and_then(|c| c.split_once('"'))
+        .is_some_and(|(exe, _)| std::path::Path::new(exe).try_exists().is_ok_and(|there| !there))
+}
+
 /// Called only after an explicit choice on a saved note. No file names on the command line.
 pub(crate) fn at_login(enable: bool) -> Result<(), String> {
     let command = format!("\"{}\" --reminders", exe()?);
@@ -122,13 +130,16 @@ pub(crate) fn at_login(enable: bool) -> Result<(), String> {
     if status != ERROR_FILE_NOT_FOUND {
         status.ok().map_err(|_| "Windows couldn’t read Startup apps.")?;
         let current = String::from_utf16_lossy(&buf[..(bytes as usize / 2).saturating_sub(1)]);
-        if !current.eq_ignore_ascii_case(&command) {
+        let ours = current.eq_ignore_ascii_case(&command);
+        if !ours && !abandoned(&current) {
             return Err("Another Skyleaf copy manages these reminders. Use that copy to change them.".into());
         }
         if !enable {
             unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) }
                 .ok()
                 .map_err(|_| "Windows couldn’t turn off startup.")?;
+        } else if !ours {
+            set(RUN, NAME, &command)?;
         }
     } else if enable {
         set(RUN, NAME, &command)?;
@@ -139,6 +150,16 @@ pub(crate) fn at_login(enable: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_copy_gives_up_its_reminders() {
+        let here = std::env::current_exe().unwrap();
+        assert!(!abandoned(&format!("\"{}\" --reminders", here.display())));
+        let gone = here.with_file_name("moved away").join("skyleaf.exe");
+        assert!(abandoned(&format!("\"{}\" --reminders", gone.display())));
+        assert!(!abandoned("something else"));
+    }
+
     #[test]
     fn defaults_are_choices_only_and_arguments_are_quoted() {
         let mut associations = Vec::new();

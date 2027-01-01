@@ -350,10 +350,10 @@ impl Note {
                 if n.dirty.get() {
                     n.flush_note(false);
                     if n.dirty.get() {
-                        if !n.selected.get() {
-                            if let Some(other) = tabs.iter().find(|other| other.selected.get()) {
-                                n.replace(other, true);
-                            }
+                        if !n.selected.get()
+                            && let Some(other) = tabs.iter().find(|other| other.selected.get())
+                        {
+                            n.replace(other, true);
                         }
                         if !n.confirm_close() {
                             return;

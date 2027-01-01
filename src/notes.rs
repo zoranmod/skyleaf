@@ -175,7 +175,7 @@ fn run_loop(
     unsafe {
         LoadLibraryExW(w!("msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(failed)?;
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
-        let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).map_err(failed)?;
+        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).map_err(failed)?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
@@ -273,7 +273,7 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
     let failed = |e: windows::core::Error| format!("Couldn’t create the text editor.\n\n{e}");
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
-        let icon = LoadIconW(Some(instance), PCWSTR(1 as *const u16)).map_err(failed)?;
+        let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).map_err(failed)?;
         let hwnd = CreateWindowExW(
             if tray::active() { WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW },
             CLASS,
@@ -447,7 +447,7 @@ impl Note {
             } else if matches!(key, 13 | 32) && !repeated {
                 self.key_focus.set(0);
                 self.command(focus);
-            } else if !matches!(key, 0x10 | 0x11 | 0x12) {
+            } else if !matches!(key, 0x10..=0x12) {
                 self.key_focus.set(0);
                 self.repaint();
                 return false;
@@ -688,7 +688,7 @@ impl Note {
     fn confirm_close(&self) -> bool {
         self.flush_note(false);
         let changed = self.dirty.get() && !self.text().is_ok_and(|s| s == self.doc.borrow().text);
-        let discard = if changed {
+        if changed {
             let prompt = format!("Save changes to {}?", self.name());
             match unsafe {
                 MessageBoxW(
@@ -704,8 +704,7 @@ impl Note {
             }
         } else {
             true
-        };
-        discard
+        }
     }
 
     fn change_opacity(&self, amount: u8) {

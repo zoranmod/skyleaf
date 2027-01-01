@@ -167,8 +167,7 @@ fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usiz
     let mut out = Vec::with_capacity(bw * bh * 4);
     for (i, p) in a.iter().enumerate() {
         // (rounded with a little noise, different for each pixel: no bands on a smooth backdrop)
-        let hash = (i as u32).wrapping_mul(2654435761).rotate_left(13).wrapping_mul(0x9E3779B1);
-        let noise = (hash >> 24) as f32 / 255.0;
+        let noise = grain(i as u32);
         let gray = (p[0] + 2.0 * p[1] + p[2]) * 0.25;
         let light = if dark {
             let u = (i % bw) as f32 / bw as f32;
@@ -187,6 +186,15 @@ fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usiz
     (bw, bh, out)
 }
 
+/// White noise, 0 to 1. Neighbours must not resemble each other: this picture is shown four times
+/// as large, where any pattern along a row turns into visible streaks.
+fn grain(i: u32) -> f32 {
+    let mut h = i ^ (i >> 16);
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+    ((h ^ (h >> 16)) >> 24) as f32 / 255.0
+}
+
 /// A window or panel's tint density over a backdrop this bright (0 to 255).
 fn tint_alpha(bright: f32) -> f32 {
     let base = recipe::tint_alpha::PANEL;
@@ -198,13 +206,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grain_has_no_pattern_along_a_row() {
+        let n = 20_000;
+        let a: Vec<f32> = (0..n).map(|i| grain(i) - 0.5).collect();
+        let of = |lag: usize| a.iter().zip(&a[lag..]).map(|(x, y)| x * y).sum::<f32>();
+        let all = of(0);
+        for lag in 1..40 {
+            assert!((of(lag) / all).abs() < 0.05, "{lag}: {}", of(lag) / all);
+        }
+    }
+
+    #[test]
     fn highlight_is_directional_and_oled_stays_neutral() {
         let src = vec![35u8; 96 * 80 * 4];
         let (_, _, dark) = glass(&src, 96, 80, 80., Kind::Dark);
         let (_, _, oled) = glass(&src, 96, 80, 80., Kind::Oled);
         assert!(dark[0] > dark[dark.len()-4]+8);
         assert!(oled[0].abs_diff(oled[oled.len()-4]) <= 1);
-        assert!(dark.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(dark.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]

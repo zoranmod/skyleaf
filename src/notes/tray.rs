@@ -42,13 +42,9 @@ pub(super) fn active() -> bool {
 }
 
 fn simulate() -> bool {
-    #[cfg(any(test, feature = "test-harness"))]
-    if std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
+    cfg!(any(test, feature = "test-harness"))
+        && std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
         && std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("simulate")
-    {
-        return true;
-    }
-    false
 }
 
 pub(super) fn init(icon: HICON) -> bool {

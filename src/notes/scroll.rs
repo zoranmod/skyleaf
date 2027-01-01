@@ -291,34 +291,6 @@ fn paint(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: u32, opacity: f32) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fits_and_small_tracks() {
-        assert!(Thumb::new(200, 28, 10, 10, 0).is_none());
-        assert!(Thumb::new(0, 28, 20, 10, 0).is_none());
-        let t = Thumb::new(24, 28, 30, 1, 6).unwrap();
-        assert_eq!(t.length, 12);
-        assert!(t.travel > 0);
-        assert_eq!(t.at(-200), 0);
-        assert_eq!(t.at(200), 29);
-    }
-
-    #[test]
-    fn long_notes_keep_full_range() {
-        let near_start = Thumb::new(400, 28, 4_000_000, 20, 123).unwrap();
-        assert_eq!(near_start.at(near_start.offset), 123);
-        assert_eq!(near_start.at(0), 0);
-        let t = Thumb::new(5000, 84, 4_000_000, 80, 3_999_920).unwrap();
-        assert_eq!(t.length, 84);
-        assert_eq!(t.offset + t.length, 5000);
-        assert_eq!(t.at(t.travel), 3_999_920);
-        assert_eq!(t.at(t.travel / 2), 1_999_960);
-    }
-}
-
 // Without WS_VSCROLL RichEdit handles keys and EM_LINESCROLL but may ignore
 // wheel messages. Keep partially accumulated precision-wheel deltas per tab.
 impl Note {
@@ -365,4 +337,32 @@ unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: 
 }
 pub(super) fn attach(hwnd: HWND) -> bool {
     unsafe { windows::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(editor), 1, 0).as_bool() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_and_small_tracks() {
+        assert!(Thumb::new(200, 28, 10, 10, 0).is_none());
+        assert!(Thumb::new(0, 28, 20, 10, 0).is_none());
+        let t = Thumb::new(24, 28, 30, 1, 6).unwrap();
+        assert_eq!(t.length, 12);
+        assert!(t.travel > 0);
+        assert_eq!(t.at(-200), 0);
+        assert_eq!(t.at(200), 29);
+    }
+
+    #[test]
+    fn long_notes_keep_full_range() {
+        let near_start = Thumb::new(400, 28, 4_000_000, 20, 123).unwrap();
+        assert_eq!(near_start.at(near_start.offset), 123);
+        assert_eq!(near_start.at(0), 0);
+        let t = Thumb::new(5000, 84, 4_000_000, 80, 3_999_920).unwrap();
+        assert_eq!(t.length, 84);
+        assert_eq!(t.offset + t.length, 5000);
+        assert_eq!(t.at(t.travel), 3_999_920);
+        assert_eq!(t.at(t.travel / 2), 1_999_960);
+    }
 }

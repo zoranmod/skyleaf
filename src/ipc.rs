@@ -269,8 +269,9 @@ fn message_window(class: PCWSTR) -> Option<HWND> {
 }
 
 /// Do not probe the filesystem on the receiving UI thread. A UNC path may
-/// need network I/O. The document worker will handle a missing file.
-fn request(units: &[u16]) -> Option<Request> {
+/// need network I/O. The document worker will handle a missing file, but notes load on their
+/// one UI thread, so a shared file gets a note process of its own.
+fn request(units: &[u16], notes: bool) -> Option<Request> {
     if units.is_empty() { return Some(None); }
     if units.len() > MAX_UNITS || units.contains(&0) { return None; }
     let path = PathBuf::from(OsString::from_wide(units));
@@ -278,6 +279,7 @@ fn request(units: &[u16]) -> Option<Request> {
     let Some(Component::Prefix(prefix)) = path.components().next() else { return None };
     match prefix.kind() {
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => Some(Some(path)),
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) if !notes => Some(Some(path)),
         _ => None,
     }
 }
@@ -297,8 +299,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             // Windows copies this payload into the receiver for the duration of the callback.
             unsafe { std::slice::from_raw_parts(ptr, data.cbData as usize / 2) }
         };
-        let Some(path) = request(units) else { return LRESULT(0) };
         let notes = NOTES.load(Ordering::Relaxed);
+        let Some(path) = request(units, notes) else { return LRESULT(0) };
         if notes && path.as_ref().is_some_and(|p| !crate::notes::is_text(p)) { return LRESULT(0); }
         let taken = ACCEPTING.load(Ordering::SeqCst) && SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
         if notes && taken {
@@ -328,9 +330,13 @@ mod tests {
 
     #[test]
     fn paths_are_copied_without_opening_them_or_losing_unicode() {
+        let notes = |units: &[u16]| super::request(units, true);
+        let request = |units: &[u16]| super::request(units, false);
         assert_eq!(request(&[]), Some(None));
-        for path in [r"\\server\share\file.txt", r"\\?\UNC\server\share\file.txt"] {
-            assert!(request(&path.encode_utf16().collect::<Vec<_>>()).is_none());
+        for path in [r"\\server\share\file.pdf", r"\\?\UNC\server\share\file.pdf"] {
+            let units = path.encode_utf16().collect::<Vec<_>>();
+            assert_eq!(request(&units), Some(Some(path.into())));
+            assert_eq!(notes(&units), None);
         }
         for path in [r"C:\test\đž 1.pdf", r"\\?\D:\image.webp"] {
             assert_eq!(request(&path.encode_utf16().collect::<Vec<_>>()), Some(Some(path.into())));

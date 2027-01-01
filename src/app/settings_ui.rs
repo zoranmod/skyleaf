@@ -688,13 +688,10 @@ impl SettingsWindow {
                 if let Some(item) = self.focused {
                     self.focus_item(item);
                 }
-                match self.focused {
-                    Some(Item::Segment(group, _)) => {
-                        let count = group.choices().len();
-                        let next = (self.snap.selected(group, self.keys) + if right { 1 } else { count - 1 }) % count;
-                        self.activate(Item::Segment(group, next), window, cx);
-                    }
-                    _ => {}
+                if let Some(Item::Segment(group, _)) = self.focused {
+                    let count = group.choices().len();
+                    let next = (self.snap.selected(group, self.keys) + if right { 1 } else { count - 1 }) % count;
+                    self.activate(Item::Segment(group, next), window, cx);
                 }
             }
             "escape" => window.remove_window(),
@@ -747,7 +744,7 @@ impl Render for SettingsWindow {
         let width = f32::from(window.viewport_size().width);
         let compact = width < 768.;
         // Allow the longest selector label at the 640 px sidebar breakpoint.
-        let narrow = width < 580. || (width >= metrics::WIDTH && width < 684.);
+        let narrow = width < 580. || (metrics::WIDTH..684.).contains(&width);
         let rail = width < metrics::WIDTH;
         // A portrait monitor at high scaling can be narrower than the
         // family's regular 640 px window. Keep the controls on screen.
