@@ -11,7 +11,7 @@ Free and open source. Extract the ZIP and run the app.</p>
 
 <p align="center"><b><a href="https://github.com/zoranmod/skyleaf/releases/latest">Download for Windows x64</a></b> &nbsp;·&nbsp; <a href="#notes">Notes</a> &nbsp;·&nbsp; <a href="#pdfs">PDFs</a> &nbsp;·&nbsp; <a href="#photos">Photos</a> &nbsp;·&nbsp; <a href="docs/manual.md">Manual</a></p>
 
-![A page of the Six Ridges trail guide and a sunset photo in two clean windows](docs/images/clean-view.png)
+![A page of the Six Ridges trail guide and a picture of a green valley in two clean windows](docs/images/clean-view.png)
 
 **Clean view** wraps each window around the page or photo. Press **Ctrl+Shift+F** to switch views. Move the pointer to the edge to bring the controls back. Press **Ctrl+Shift+T** to keep a reference above your other windows.
 
@@ -41,7 +41,7 @@ Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates
 - **Everything saves as you type.** Close the window and your tabs return next time. Close a tab by mistake and **Undo** brings it back.
 - **Existing text files autosave in place.** Skyleaf opens `.txt`, `.md` and `.log` as plain text. Press **F12** before editing if you want to work on a copy.
 - **Notes at sign-in.** Turn on **Settings → General → Bring notes back at sign-in**, or choose **⋯ → Open at sign-in** in single notes.
-- **Light as a note should be.** A note opens in about 50 ms and takes no processor time while it rests.
+- **Light as a note should be.** A note opens in about 50 ms and takes next to no processor time while it rests.
 
 [Everything notes can do](docs/manual.md#plain-text-notes)
 
