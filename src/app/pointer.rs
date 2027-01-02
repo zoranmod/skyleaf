@@ -115,7 +115,7 @@ impl Reader {
     pub(super) fn on_doc_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.clean_open_pending() { return }
         window.focus(&self.focus);
-        // Alt + drag anywhere moves the window (the way to move one in clean view without the grip)
+        // Alt+drag always invokes the native move loop.
         if ev.modifiers.alt {
             self.start_window_move();
             return;
@@ -128,9 +128,8 @@ impl Reader {
                 let actual = self.zoom_glide.is_some() || self.t.fit == Fit::Free;
                 if actual && (self.zoom_goal() - 1.0).abs() < 0.001 { self.photo_fit(cx); }
                 else { self.photo_zoom(1.0, Some(self.photo_pointer(ev.position)), cx); }
-            } else if (self.clean && !ev.modifiers.shift && !window.is_maximized())
-                || (!self.clean && self.photo_fits_view() && !window.is_maximized()) {
-                // Shift-drag pans a zoomed image when a clean window owns the plain drag.
+            } else if !ev.modifiers.shift && self.photo_fits_view() && !window.is_maximized() {
+                // Fitted photos move the window. A larger image pans, as does Shift+drag.
                 self.start_window_move();
             } else {
                 // (a glide lands at once: the drag starts from where the photo was going)
@@ -302,9 +301,7 @@ impl Reader {
             if self.sidebar_pref().enabled && self.sidebar_pref().edge && !self.sidebar_docked()
                 && self.sidebar_t == 0.0 && !self.more && self.menu.is_none() && !self.tab_menu
                 && pos.1 > self.top_h() && !self.clean_controls_blocked()
-                && ((pos.0 >= self.left && pos.0 < self.left + 16.0)
-                    || (pos.0 >= self.win.0 - 16.0 && pos.0 < self.win.0
-                        && self.sidebar_fed() && self.right_edge_opens_strip(window))) {
+                && self.strip_edge(window, pos.0) {
                 self.poke_side(cx);
             }
             return;

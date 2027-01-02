@@ -5,6 +5,7 @@ use windows::Win32::UI::Controls::{Dialogs::FR_DOWN, EM_SCROLLCARET};
 
 impl Note {
     pub(super) fn show_find(&self, visible: bool) {
+        self.rails.hide();
         self.finding.set(visible);
         self.hover.set(0);
         self.layout();

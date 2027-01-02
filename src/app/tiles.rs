@@ -130,7 +130,8 @@ impl Reader {
         let current = self.current_page();
         let turned = self.t.rot % 2 == 1;
         let look = self.look();
-        let tight = self.clean && self.paper_window.is_some() && !self.background;
+        // Shell-owned windows zoom inside their fixed bounds.
+        let tight = self.clean && !self.clean_zone && self.paper_window.is_some() && !self.background;
         let resizing = tight && self.paper_window.as_ref().is_some_and(|paper| paper.resizing());
         let paper_width = if tight { self.clean_width((vw as i32).max(1)) } else { 0 };
         let page = doc.pages[current.min(doc.pages.len() - 1)];

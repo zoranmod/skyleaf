@@ -14,6 +14,7 @@ mod input;
 mod ipc;
 mod layout;
 mod notes;
+mod one_app;
 mod pdf;
 mod photo;
 mod positions;
@@ -89,8 +90,9 @@ fn main() {
         notes::run_again(shown, hidden);
         return;
     }
-    let new_note = verb == Some("--note");
-    let force_window = verb == Some("--new-window");
+    let new_note = matches!(verb, Some("--note" | ipc::NEW_NOTE | ipc::FIND_NOTE));
+    let settings_only = verb == Some("--settings");
+    let force_window = settings_only || verb == Some("--new-window");
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));
     if !print_only && let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
         update::wait_for(pid);
@@ -175,6 +177,9 @@ fn main() {
         if window.is_none() { cx.quit(); return; }
         if let Some(window) = window {
             app::open_more(window, paths, cx);
+            if settings_only {
+                let _ = window.update(cx, |reader, w, cx| reader.open_settings(w, cx));
+            }
         }
         if let Some(inbox) = inbox {
             app::listen(inbox, cx);

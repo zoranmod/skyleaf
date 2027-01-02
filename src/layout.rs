@@ -6,12 +6,12 @@ use std::ops::Range;
 
 /// Logical pixels per PDF point at 100 % (a point is 1/72 inch, a logical pixel 1/96 inch).
 pub const PT_TO_PX: f32 = 96.0 / 72.0;
-/// Space between pages, beside the widest page, above the first and below the last (room for the
-/// floating size bar), in logical pixels.
+/// Space between pages in logical pixels. With external controls the first
+/// and last page reach the sheet edges. Keep the gap between consecutive pages.
 pub const GAP: f32 = 12.0;
-pub const SIDE: f32 = 24.0;
-pub const TOP: f32 = 12.0;
-pub const BOTTOM: f32 = 72.0;
+pub const SIDE: f32 = 0.0;
+pub const TOP: f32 = 0.0;
+pub const BOTTOM: f32 = 0.0;
 /// Space between consecutive sheets in clean view, in logical pixels.
 pub const TIGHT_GAP: f32 = 8.0;
 /// Largest tile side in device pixels.
@@ -326,12 +326,13 @@ mod tests {
     fn pages_stack_centred_on_whole_pixels() {
         let l = layout(&[A4, (842.0, 595.0), A4], 1.0, 1.25, 800);
         let wide = page_px((842.0, 595.0), 1.0, 1.25).0;
-        assert_eq!(l.width, wide + 2 * 30);
-        assert_eq!(l.pages[0].y, 15);
+        let (side, top, bottom) = (0, 0, 0);
+        assert_eq!(l.width, wide + 2 * side);
+        assert_eq!(l.pages[0].y, top);
         assert_eq!(l.pages[1].y, l.pages[0].y + l.pages[0].h + 15);
-        assert_eq!(l.pages[1].x, 30);
+        assert_eq!(l.pages[1].x, side);
         assert_eq!(l.pages[0].x, (l.width - l.pages[0].w) / 2);
-        assert_eq!(l.height, l.pages[2].y + l.pages[2].h + 90);
+        assert_eq!(l.height, l.pages[2].y + l.pages[2].h + bottom);
         // a wide viewport centres them in it
         let l = layout(&[A4], 0.5, 1.0, 2000);
         assert_eq!(l.width, 2000);
@@ -393,10 +394,11 @@ mod tests {
 
     #[test]
     fn fits() {
+        let (width, height) = (1000, 800);
         let z = fit_width(&[A4], 1000.0);
-        assert!((page_px(A4, z, 1.0).0 - (1000 - 48)).abs() <= 1);
+        assert!((page_px(A4, z, 1.0).0 - width).abs() <= 1);
         let z = fit_page(A4, 1000.0, 800.0);
-        assert!(page_px(A4, z, 1.0).1 <= 800 - 84);
+        assert_eq!(page_px(A4, z, 1.0).1, height);
         assert_eq!(fit_width(&[A4], 0.0), MIN_ZOOM);
     }
 
@@ -478,7 +480,9 @@ mod tests {
         assert_eq!(l.visible(p3.y + 10, p3.y + p3.h + 50), 3..5);
         // a band that ends inside the gap after page 3 shows only page 3
         assert_eq!(l.visible(p3.y + 10, p3.y + p3.h + 5), 3..4);
-        assert_eq!(l.visible(l.height - 10, l.height + 1000), 10..10);
+        let last = 9..10;
+        assert_eq!(l.visible(l.height - 10, l.height + 1000), last);
+        assert_eq!(l.visible(l.height, l.height + 1000), 10..10);
         assert_eq!(l.page_at(-50), 0);
         assert_eq!(l.page_at(p3.y + p3.h + 3), 3);
     }

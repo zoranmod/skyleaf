@@ -84,7 +84,7 @@ impl Reader {
     pub(super) fn toggle_split(&mut self, cx: &mut Context<Self>) {
         if self.clean {
             self.toggle_clean(cx);
-            return;
+            if self.split.is_some() { return; }
         }
         if let Some(split) = self.split.take() {
             self.with_tab(split.other, |r| r.release_whole(false));
@@ -92,7 +92,7 @@ impl Reader {
             let other = if self.cur + 1 < self.tabs.len() { self.cur + 1 } else { self.cur - 1 };
             self.split = Some(Split { other, live_left: other > self.cur, ratio: 0.5, sync: false, sync_at: None });
         } else {
-            self.show_toast("Open a second PDF to see two side by side".into(), cx);
+            self.show_toast("Open a second file to see both side by side".into(), cx);
         }
         cx.notify();
     }
@@ -146,7 +146,7 @@ impl Reader {
         self.hover = Hover::None;
         self.drag = None;
         self.t.page_edit = false;
-        self.find_left = false;
+        self.find_above = false;
         let q = self.t.find.query.clone();
         self.find_input.update(cx, |i, cx| i.set_text(&q, cx));
         self.pw_input.update(cx, |i, cx| i.set_text("", cx));
@@ -290,6 +290,121 @@ impl Reader {
                 (None, Some((_, p))) => file_name(p),
                 _ => "New tab".into(),
             },
+        }
+    }
+}
+
+/// The PDFium worker and the image cache belong to the window. Do not pass
+/// handles between workers. Keep the original until the new worker succeeds.
+pub(super) struct Transfer {
+    source: gpui::WeakEntity<Reader>,
+    doc: u64,
+    path: PathBuf,
+    pub(super) origin: Option<(i32, i32)>,
+}
+
+fn movable(tab: &TabState) -> Option<&PathBuf> {
+    if tab.dirty || tab.inflight != 0 || tab.saving || tab.opening.is_some() || tab.form_focus.is_some() {
+        return None;
+    }
+    tab.doc.as_ref().map(|d| &d.path).or_else(|| tab.photo.as_ref()
+        .filter(|p| p.image.is_some() && p.reloading.is_none() && p.error.is_none()).map(|p| &p.path))
+}
+
+fn shifted(index: usize, from: usize, to: usize) -> usize {
+    if index == from { to }
+    else if from < index && index <= to { index - 1 }
+    else if to <= index && index < from { index + 1 }
+    else { index }
+}
+
+impl Reader {
+    fn reorder(&mut self, from: usize, to: usize) {
+        let to = to.min(self.tabs.len() - 1);
+        let moved = self.tabs.remove(from);
+        self.tabs.insert(to, moved);
+        self.cur = shifted(self.cur, from, to);
+        if let Some(split) = &mut self.split {
+            split.other = shifted(split.other, from, to);
+        }
+    }
+
+    pub(super) fn detach_current(&mut self, cx: &mut Context<Self>) {
+        self.move_tab(self.cur, 0, usize::MAX, (0, 0), cx);
+    }
+
+    pub(super) fn move_tab(&mut self, from: usize, owner: isize, to: usize, point: (i32, i32), cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || self.clean_controls_blocked() || self.chrome.transfer.is_some() { return; }
+        if owner == self.hwnd {
+            self.reorder(from, to);
+            cx.notify();
+            return;
+        }
+        if owner == 0 && self.tabs.len() < 2 { return; }
+        self.switch_to(from, cx);
+        if self.cur != from { return; }
+        let Some(path) = movable(&self.t).cloned() else {
+            self.show_toast("Finish editing and save changes before moving the tab.".into(), cx);
+            return;
+        };
+        self.remember_position();
+        self.positions.save();
+        let source = cx.weak_entity();
+        let origin = if point != (0, 0) {
+            Some((point.0 - 60, point.1 + 10))
+        } else {
+            clean::paper_window::client_rect(windows::Win32::Foundation::HWND(self.hwnd as *mut _))
+                .map(|r| (r.left + 32, r.top + 32))
+        };
+        let transfer = Transfer { source: source.clone(), doc: self.t.doc_id, path: path.clone(), origin };
+        cx.defer(move |cx| {
+            if owner == 0 {
+                instances::open_at(Some(path), Some(source), Some(transfer), cx);
+                return;
+            }
+            let target = instances::readers(cx).into_iter().find(|w| w.read(cx).is_ok_and(|r| r.hwnd == owner));
+            if let Some(target) = target {
+                let _ = target.update(cx, move |r, w, cx| {
+                    if r.clean_controls_blocked() || r.print_only || r.chrome.transfer.is_some() { return; }
+                    r.open_tab(path, cx);
+                    r.reorder(r.cur, to);
+                    r.chrome.transfer = Some(transfer);
+                    w.activate_window();
+                    cx.notify();
+                });
+            }
+        });
+    }
+
+    pub(super) fn finish_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.transfer.is_none() || self.t.opening.is_some()
+            || self.t.photo.as_ref().is_some_and(|p| p.image.is_none() && p.error.is_none()) { return; }
+        let Some(transfer) = self.chrome.transfer.take() else { return };
+        if movable(&self.t) != Some(&transfer.path) { return; }
+        let destination = cx.weak_entity();
+        cx.defer(move |cx| {
+            // A nested close, a file change or a new edit cancels the hand-off.
+            if !destination.upgrade().is_some_and(|r| movable(&r.read(cx).t) == Some(&transfer.path)) { return; }
+            let _ = transfer.source.update(cx, |r, cx| {
+                if r.clean_controls_blocked() { return; }
+                let Some(i) = r.tab_of(transfer.doc, false) else { return };
+                let tab = if i == r.cur { &r.t } else { &r.tabs[i] };
+                if movable(tab) == Some(&transfer.path) { r.request_close_tab(i, cx); }
+            });
+        });
+    }
+}
+
+#[test]
+fn reorder_keeps_the_active_slot_and_companion_attached() {
+    for from in 0..5 {
+        for to in 0..5 {
+            let mut slots = [0, 1, 2, 3, 4].to_vec();
+            let moved = slots.remove(from);
+            slots.insert(to, moved);
+            for original in 0..5 {
+                assert_eq!(slots[shifted(original, from, to)], original);
+            }
         }
     }
 }

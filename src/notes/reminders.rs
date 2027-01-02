@@ -61,8 +61,8 @@ fn parse(s: &str) -> Vec<Item> {
                 y,
                 w,
                 h,
-                alpha: a.clamp(i32::from(CLEAREST), 100) as u8,
-                zoom: z.clamp(60, 300),
+                alpha: a.clamp(i32::from(crate::one_app::MIN_GLASS), 100) as u8,
+                zoom: z.clamp(50, 300),
                 pinned: pinned == Some(&1),
                 dpi: d.clamp(72, 768) as u32,
             })
@@ -261,11 +261,12 @@ impl Note {
             }
         }
     }
-    pub(super) fn restore_state(&self) {
+    pub(super) fn restore_state(&self) -> bool {
         let Some(i) = self.item() else {
-            return;
+            return false;
         };
         self.apply_state(&i);
+        true
     }
 
     fn apply_state(&self, i: &Item) {

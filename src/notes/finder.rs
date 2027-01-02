@@ -48,7 +48,37 @@ struct Found {
     done: bool,
 }
 
+/// Keep metrics immutable for this transient popup so paint, hit tests and
+/// keyboard paging use exactly the same rows while a search is in flight.
+#[derive(Clone, Copy)]
+struct Metrics {
+    dpi: i32,
+    width: i32,
+    capacity: usize,
+}
+
+impl Metrics {
+    fn new(dpi: i32, scale: u8, area: RECT) -> Self {
+        let dpi = (dpi * i32::from(scale.clamp(50, 150)) + 50) / 100;
+        let mut popup = Self { dpi, width: 0, capacity: ROWS };
+        popup.width = popup.px(WIDTH).min((area.right - area.left).max(1));
+        while popup.capacity > 1 && popup.height(popup.capacity) > area.bottom - area.top {
+            popup.capacity -= 1;
+        }
+        popup
+    }
+
+    fn px(self, units: i32) -> i32 {
+        (self.dpi * units + 48) / 96
+    }
+
+    fn height(self, rows: usize) -> i32 {
+        self.px(FIELD + ROW * rows.clamp(1, self.capacity) as i32 + 8)
+    }
+}
+
 struct Finder {
+    metrics: Metrics,
     hwnd: HWND,
     from: Rc<Note>,
     ask: flume::Sender<(usize, Vec<String>)>,
@@ -220,7 +250,7 @@ impl Note {
         }
         let Some(me) = lookup(self.hwnd) else { return };
         self.flush_note(false);
-        let (w, h) = (self.px(WIDTH), self.px(FIELD + ROW * ROWS as i32 + 8));
+        self.rails.hide();
         unsafe {
             let Ok(module) = GetModuleHandleW(None) else { return };
             let instance = HINSTANCE(module.0);
@@ -235,8 +265,12 @@ impl Note {
             let mut r = RECT::default();
             let _ = GetWindowRect(self.hwnd, &mut r);
             let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m);
+            if !GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+                return;
+            }
             let area = m.rcWork;
+            let metrics = Metrics::new(GetDpiForWindow(self.hwnd).max(96) as i32, self.appearance.get().ui_size, area);
+            let (w, h) = (metrics.width, metrics.height(ROWS));
             let x = ((r.left + r.right - w) / 2).min(area.right - w).max(area.left);
             let y = (r.top + self.px(24)).min(area.bottom - h).max(area.top);
             let Ok(hwnd) = CreateWindowExW(
@@ -276,6 +310,7 @@ impl Note {
                 });
             });
             let finder = Rc::new(Finder {
+                metrics,
                 hwnd,
                 from: me,
                 ask,
@@ -351,8 +386,7 @@ impl Finder {
 
     /// As tall as its list: an empty field promises nothing.
     fn fit(&self) {
-        let rows = self.rows().clamp(1, ROWS) as i32;
-        let (w, h) = (self.from.px(WIDTH), self.from.px(FIELD + ROW * rows + 8));
+        let (w, h) = (self.metrics.width, self.metrics.height(self.rows()));
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
         }
@@ -406,7 +440,7 @@ impl Finder {
     fn paint(&self, screen: HDC) {
         let note = &self.from;
         let p = note.palette();
-        let px = |v: i32| note.px(v);
+        let px = |v: i32| self.metrics.px(v);
         let mut r = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
         let Some(page) = Dib::new(r.right, r.bottom) else { return };
@@ -423,9 +457,9 @@ impl Finder {
         let big = Font::new(px(17), 400);
         let bold = Font::new(px(14), 600);
         let small = Font::new(px(12), 400);
-        let numbers = Font::numbers(px(12));
+        let numbers = Font::numbers((self.metrics.dpi * 25 + 96) / 192);
         let field = RECT { bottom: px(FIELD), ..r };
-        glyph::plain(dc, RECT { left: px(12), right: px(36), ..field }, "search", p.muted, px(18));
+        glyph::plain(dc, RECT { left: px(12), right: px(36), ..field }, "search", p.lit_ink, px(18));
         let query = self.query.borrow();
         let words_at = RECT { left: px(44), right: r.right - px(16), ..field };
         if query.is_empty() {
@@ -441,14 +475,14 @@ impl Finder {
             SelectObject(dc, old);
         }
         let x = (words_at.left + size.cx + 1).min(words_at.right);
-        veil(dc, RECT { left: x, right: x + px(2).max(2), top: px(15), bottom: px(FIELD - 15) }, 1, p.accent, 1.);
-        chrome::fill(dc, RECT { left: px(12), right: r.right - px(12), top: px(FIELD) - 1, bottom: px(FIELD) }, p.border);
+        veil(dc, RECT { left: x, right: x + px(2).max(2), top: px(15), bottom: px(FIELD - 15) }, 1, p.lit, 1.);
+        chrome::fill(dc, RECT { left: px(12), right: r.right - px(12), top: px(FIELD) - px(2).max(1), bottom: px(FIELD) }, p.lit);
         let hits = self.hits.borrow();
-        for (place, row) in (self.first.get()..self.rows()).take(ROWS).enumerate() {
+        for (place, row) in (self.first.get()..self.rows()).take(self.metrics.capacity).enumerate() {
             let top = px(FIELD + 4 + ROW * place as i32);
             let area = RECT { left: px(6), right: r.right - px(6), top, bottom: top + px(ROW) };
             if row == self.chosen.get() {
-                veil(dc, area, px(6), p.text, 0.1);
+                chrome::highlight(dc, area, px(6), false, note.appearance.get());
             }
             let sign = RECT { left: px(12), right: px(36), ..area };
             let upper = RECT { left: px(44), right: r.right - px(76), top: top + px(5), bottom: top + px(25) };
@@ -473,12 +507,12 @@ impl Finder {
             let empty = RECT { top: px(FIELD + 8), bottom: px(FIELD + 40), left: px(44), right: r.right - px(16) };
             let words = if self.settled() { "Your notes will be listed here." } else { "Searching…" };
             label(dc, empty, words, small.0, p.muted, DT_LEFT);
-        } else if self.rows() > ROWS {
+        } else if self.rows() > self.metrics.capacity {
             // where in the list this is
-            let all = px(ROW * ROWS as i32);
+            let all = px(ROW * self.metrics.capacity as i32);
             let (rows, first) = (self.rows() as i32, self.first.get() as i32);
-            let length = (all * ROWS as i32 / rows).max(px(24));
-            let top = px(FIELD + 4) + (all - length) * first / (rows - ROWS as i32);
+            let length = (all * self.metrics.capacity as i32 / rows).max(px(24));
+            let top = px(FIELD + 4) + (all - length) * first / (rows - self.metrics.capacity as i32);
             veil(dc, RECT { left: r.right - px(5), right: r.right - px(2), top, bottom: top + length }, px(1), p.muted, 0.7);
         }
         unsafe {
@@ -487,16 +521,16 @@ impl Finder {
     }
 
     fn row_at(&self, l: LPARAM) -> Option<usize> {
-        let y = (l.0 >> 16) as i16 as i32 - self.from.px(FIELD + 4);
-        let place = y.div_euclid(self.from.px(ROW).max(1));
-        let row = self.first.get() + usize::try_from(place).ok().filter(|&p| p < ROWS)?;
+        let y = (l.0 >> 16) as i16 as i32 - self.metrics.px(FIELD + 4);
+        let place = y.div_euclid(self.metrics.px(ROW).max(1));
+        let row = self.first.get() + usize::try_from(place).ok().filter(|&p| p < self.metrics.capacity)?;
         (row < self.rows()).then_some(row)
     }
 
     fn select(&self, row: usize) {
         if self.chosen.replace(row) != row {
             // (the chosen row is always one that can be seen)
-            self.first.set(self.first.get().clamp((row + 1).saturating_sub(ROWS), row));
+            self.first.set(self.first.get().clamp((row + 1).saturating_sub(self.metrics.capacity), row));
             self.name_choice();
             self.redraw();
         }
@@ -505,10 +539,10 @@ impl Finder {
     fn scroll(&self, delta: i32) {
         let sum = self.wheel.get() - delta;
         self.wheel.set(sum % 40);
-        let last = self.rows().saturating_sub(ROWS) as i32;
+        let last = self.rows().saturating_sub(self.metrics.capacity) as i32;
         let first = (self.first.get() as i32 + sum / 40).clamp(0, last) as usize;
         if self.first.replace(first) != first {
-            self.chosen.set(self.chosen.get().clamp(first, first + ROWS - 1));
+            self.chosen.set(self.chosen.get().clamp(first, first + self.metrics.capacity - 1));
             self.redraw();
         }
     }
@@ -540,11 +574,13 @@ impl Finder {
                 let n = self.rows().max(1);
                 match w.0 {
                     0x1b => self.close(),
+                    0x24 => self.select(0),
+                    0x23 => self.select(n - 1),
                     0x0d => self.choose(self.chosen.get()),
                     0x28 => self.select((self.chosen.get() + 1) % n),
                     0x26 => self.select((self.chosen.get() + n - 1) % n),
-                    0x22 => self.select((self.chosen.get() + ROWS).min(n - 1)),
-                    0x21 => self.select(self.chosen.get().saturating_sub(ROWS)),
+                    0x22 => self.select((self.chosen.get() + self.metrics.capacity).min(n - 1)),
+                    0x21 => self.select(self.chosen.get().saturating_sub(self.metrics.capacity)),
                     _ => return false,
                 }
             }
@@ -586,6 +622,20 @@ unsafe extern "system" fn finder_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_fits_a_small_work_area_at_large_ui_size() {
+        let area = RECT { left: -800, top: 10, right: 0, bottom: 570 };
+        for dpi in [96, 144, 192] {
+            for scale in [50, 100, 150] {
+                let m = Metrics::new(dpi, scale, area);
+                assert!(m.width <= area.right - area.left);
+                assert!(m.height(ROWS) <= area.bottom - area.top);
+                assert!(m.px(ROW) >= dpi / 4);
+                assert!((1..=ROWS).contains(&m.capacity));
+            }
+        }
+    }
 
     #[test]
     fn notes_are_found_by_any_words_without_accents() {

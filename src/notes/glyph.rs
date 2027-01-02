@@ -26,7 +26,10 @@ fn name(id: usize, pinned: bool) -> Option<&'static str> {
         RESTORE_NOTES | tray::FIRST_NOTE.. => "document",
         SAVE | SAVE_AS => "save",
         FIND => "find",
-        MINIMIZE => "minimize",
+        FIT_CONTENT => "fit-page",
+        SHOW_CONTROLS => "toolbar",
+        HIDE_TRAY => "down",
+        SETTINGS => "gear",
         CLOSE | CLOSE_TAB | DISMISS => "close",
         MORE => "more",
         VOICE | SPEAK => "mic",
@@ -96,7 +99,7 @@ pub(super) fn draw(dc: HDC, rect: RECT, id: usize, color: u32, side: i32, dark: 
 }
 
 /// A sign as it is, without the light and shadow of a cut in glass.
-pub(super) fn plain(dc: HDC, rect: RECT, name: &'static str, color: u32, side: i32) -> bool {
+pub(crate) fn plain(dc: HDC, rect: RECT, name: &'static str, color: u32, side: i32) -> bool {
     place(dc, rect, Key { name, side, color, dark: None })
 }
 

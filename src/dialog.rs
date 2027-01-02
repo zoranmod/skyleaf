@@ -34,14 +34,6 @@ impl Drop for ComScope {
 }
 
 pub fn open_file(owner: isize) -> Option<PathBuf> {
-    open(owner, false)
-}
-
-pub fn open_text(owner: isize) -> Option<PathBuf> {
-    open(owner, true)
-}
-
-fn open(owner: isize, text: bool) -> Option<PathBuf> {
     let _com = ComScope::new();
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -53,12 +45,12 @@ fn open(owner: isize, text: bool) -> Option<PathBuf> {
             text_filter,
             COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
         ];
-        dialog.SetFileTypes(if text { std::slice::from_ref(&text_filter) } else { &filters }).ok()?;
+        dialog.SetFileTypes(&filters).ok()?;
         dialog.SetFileTypeIndex(1).ok()?;
-        dialog.SetDefaultExtension(if text { w!("txt") } else { w!("pdf") }).ok()?;
+        dialog.SetDefaultExtension(w!("pdf")).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
-        dialog.SetTitle(if text { w!("Open a text file") } else { w!("Open a file") }).ok()?;
+        dialog.SetTitle(w!("Open a file")).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         shell_path(&dialog.GetResult().ok()?)
     }

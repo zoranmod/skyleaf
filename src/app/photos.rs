@@ -399,10 +399,11 @@ impl Reader {
             self.clean_width(viewport.0) as f32 / native.0
         } else if tight {
             manual.unwrap_or_else(|| {
-                if self.clean_zone {
+                if self.clean_zone || (native.0 < sidebar::MIN_WIDTH * self.scale
+                    && viewport.0 as f32 <= (sidebar::MIN_WIDTH * self.scale).round()) {
                     fit
                 } else {
-                    viewport.0 as f32 / native.0
+                    (viewport.0 as f32 / native.0).min(viewport.1 as f32 / native.1)
                 }
             })
         } else if let Some(z) = self.exit_zoom() {
@@ -969,69 +970,6 @@ impl Reader {
         Some(layout::fit_page(p, vw, vh))
     }
 
-    pub(super) fn photo_arrows(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(p) = &self.t.photo else {
-            return vec![];
-        };
-        let left_shift = if self.flown_out() || self.sidebar_docked() { 0.0 } else { self.t.side.t.clamp(0.0, 1.0) * (SIDE_W + 12.0) };
-        [-1, 1]
-            .into_iter()
-            .filter_map(|dir| {
-                let next = p.index.checked_add_signed(dir as isize)?;
-                if next >= p.folder.len() {
-                    return None;
-                }
-                let (name, edge) = if dir < 0 {
-                    ("left", "photo-left")
-                } else {
-                    ("right", "photo-right")
-                };
-                let arrow_tile = t.hover_tile(false, true);
-                let button = div()
-                    .id(edge)
-                    .occlude()
-                    .relative()
-                    .size(px(36.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(t.pill)
-                    .border_1()
-                    .border_color(t.stroke2)
-                    .opacity(0.)
-                    .group_hover(edge, |s| s.opacity(1.))
-                    .hover(|s| s.opacity(1.))
-                    .cursor(CursorStyle::PointingHand)
-                    // (the glowing tile inside the round button, its arrow in the tile's ink: D21)
-                    .child(
-                        div().absolute().inset_0().rounded_full().group(crate::theme::TILE_GROUP).flex().items_center().justify_center()
-                            .hover(move |s| arrow_tile.on(s))
-                            .child(icon(name, 19., t.text)),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.photo_step(dir, cx)));
-                Some(
-                    div()
-                        .id((edge, 1usize))
-                        .group(edge)
-                        .absolute()
-                        .top(px(self.view.1 * 0.16))
-                        .bottom(px(self.view.1 * 0.16))
-                        .w(px(66.0))
-                        // (beside the small pages when they are out, never under them)
-                        .when(dir < 0, |d| d.left(px(8.0 + left_shift)))
-                        .when(dir > 0, |d| d.right(px(8.0)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(button)
-                        .into_any_element(),
-                )
-            })
-            .collect()
-    }
-
     pub(super) fn photo_error(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.t.photo.as_ref()?.error.clone()?;
         Some(
@@ -1133,23 +1071,23 @@ impl Reader {
             return vec![];
         };
         let range = range.start.min(p.folder.len())..range.end.min(p.folder.len());
-        // (9 px between photos: room for the plate, 4 beyond the photo, DESIGN-NOTES)
-        let row_h = width.min(93.) + 9.;
+        let row_h = thumbnail_strip::photo_row_height(width);
+        let max_h = width.min(56.);
         let mut rows = Vec::with_capacity(range.len());
         for i in range {
             let path = &p.folder[i];
             let image = p.thumbs.get(path);
-            let (w, h) = image.as_ref().map_or((width * 0.75, row_h * 0.68), |im| {
+            let (w, h) = image.as_ref().map_or((width * 0.75, max_h), |im| {
                 let s = im.size(0);
                 let scale =
-                    (width / s.width.0.max(1) as f32).min((row_h - 9.) / s.height.0.max(1) as f32);
+                    (width / s.width.0.max(1) as f32).min(max_h / s.height.0.max(1) as f32);
                 (
                     (s.width.0 as f32 * scale).round().max(1.),
                     (s.height.0 as f32 * scale).round().max(1.),
                 )
             });
             let current = i == p.index;
-            let radius = px(4.);
+            let radius = px(2.);
             let tile = div()
                 .id(("photo-sheet", i))
                 .relative()
@@ -1168,12 +1106,9 @@ impl Reader {
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |r, _: &ClickEvent, _, cx| r.go_photo(i, cx)));
-            // the photo shown in the family's ring of a chosen thing (2 px of `lit`, a gap inside):
-            // a plate alone was lost against photos of its own tone, and there is no number here
-            // to mark it; the one under the pointer on the hover tile
             let (lit, ring) = (t.hover_tile(false, true), t.lit);
             let plate = div()
-                .p(px(2.))
+                .p(px(1.)).flex_none()
                 .border_2()
                 .border_color(gpui::transparent_black())
                 .rounded(px(crate::theme::tokens::radius::CONTROL))
@@ -1184,10 +1119,11 @@ impl Reader {
                 div()
                     .w_full()
                     .h(px(row_h))
-                    .flex()
+                    .flex().flex_col()
                     .items_center()
                     .justify_center()
                     .child(plate)
+                    .child(thumbnail_strip::thumbnail_number(i, current, t))
                     .into_any_element(),
             );
         }

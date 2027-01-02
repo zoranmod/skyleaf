@@ -108,7 +108,7 @@ impl Reader {
                     .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
                     .child(div().flex().items_center().gap(px(8.0))
                         .child(icon("lock", 20.0, t.accent_fg))
-                        .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("This PDF is protected")))
+                        .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("This PDF is protected")))
                     .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(format!("Enter the password to open {name}.")))
                     .child(
                         div()
@@ -184,7 +184,7 @@ impl Reader {
                     .shadow(vec![BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) }])
                     .child(div().flex().items_center().gap(px(8.0))
                         .child(icon(glyph, 20.0, if failed { t.err } else { t.accent_fg }))
-                        .child(div().flex_1().min_w_0().whitespace_normal().font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(if failed { t.err } else { t.text }).child(err.title())))
+                        .child(div().flex_1().min_w_0().whitespace_normal().font_family(DISPLAY_FONT).text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(if failed { t.err } else { t.text }).child(err.title())))
                     .child(div().text_size(px(13.0)).line_height(px(20.0)).text_color(t.text2).child(err.detail()))
                     .child(div().text_size(px(12.0)).text_color(t.text3).truncate().child(name))
                     .child(div().mt(px(12.0)).flex().justify_end().child(self.primary_button("open-other", "Open a file", t, cx)

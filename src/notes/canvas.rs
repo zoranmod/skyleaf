@@ -196,7 +196,7 @@ impl Note {
                 let saved = SaveDC(dc);
                 IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
                 chrome::fill(dc, area, ground << 8);
-                if area.bottom > self.top() && area.top < h - self.foot() {
+                if area.top < h - self.foot() {
                     self.print(self.edit, dc);
                 }
                 if self.finding.get() {
@@ -246,17 +246,14 @@ impl Note {
         let (w, h) = (c.picture.size.0 as usize, c.picture.size.1 as usize);
         let (text, quieter) = (self.palette().text >> 8, self.palette().muted >> 8);
         let glass = self.glass();
-        // the controls fade as a whole; the editor between them never does
-        let (head, foot) = (self.top() as usize, h.saturating_sub(self.foot() as usize));
-        let tools = (self.tools.get() * 255.) as u32;
-        let low = if self.finding.get() || self.says_failed() {
-            255
-        } else if self.notice.borrow().is_some() {
+        // Fade only a temporary message. The editor stays at full contrast.
+        let foot = h.saturating_sub(self.foot() as usize);
+        let low = if !self.finding.get() && self.notice.borrow().is_some() {
             (self.notice_strength() * 255.) as u32
         } else {
-            tools
+            255
         };
-        let row = |y: usize| if y < head { tools } else if y >= foot { low } else { 255 };
+        let row = |y: usize| if y >= foot { low } else { 255 };
         let (x0, x1) = (area.left as usize, area.right as usize);
         let (y0, y1) = (area.top as usize, area.bottom as usize);
         let wide = x1 - x0;
@@ -422,6 +419,7 @@ impl Note {
             }
             let mut p = POINT { x: info.rcCaret.left, y: info.rcCaret.top };
             (ours
+                && !self.rails.focused()
                 && ClientToScreen(info.hwndCaret, &mut p).as_bool()
                 && ScreenToClient(self.hwnd, &mut p).as_bool())
             .then(|| RECT {
@@ -484,7 +482,7 @@ impl Note {
     }
 
     fn draw_caret(&self, dc: HDC) {
-        let Some(r) = self.caret.get().filter(|_| self.caret_on.get()) else { return };
+        let Some(r) = self.caret.get().filter(|_| self.caret_on.get() && !self.rails.focused()) else { return };
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let Some(mut bar) = Dib::new(w, h) else { return };
         bar.pixels().fill(0xff00_0000 | self.palette().accent >> 8);

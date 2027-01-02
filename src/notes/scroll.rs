@@ -16,6 +16,7 @@ pub(super) struct Scroll {
     hot: Cell<bool>,
     drag: Cell<Option<i32>>,
     remainder: Cell<i32>,
+    zoom_remainder: Cell<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -320,11 +321,17 @@ impl Note {
 }
 
 unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
-    if msg == WM_MOUSEWHEEL
-        && w.0 & 8 == 0
-        && let Some(n) = lookup(hwnd)
-    {
-        n.wheel(w);
+    if msg == WM_MOUSEWHEEL && let Some(n) = lookup(hwnd) {
+        if w.0 & 8 == 0 {
+            n.wheel(w);
+        } else {
+            // Keep RichEdit, the size menu and Fit using the same percentage.
+            let units = n.scroll.zoom_remainder.get() + (w.0 >> 16) as i16 as i32;
+            n.scroll.zoom_remainder.set(units % 120);
+            for _ in 0..(units.abs() / 120).min(10) {
+                n.command(if units > 0 { BIGGER } else { SMALLER });
+            }
+        }
         return LRESULT(0);
     }
     let pass = || unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, w, l) };

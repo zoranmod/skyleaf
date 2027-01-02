@@ -8,6 +8,7 @@ pub(super) const REFRESH: usize = 305;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Appearance {
+    pub(super) ui_size: u8,
     pub(super) choice: theme::Choice,
     pub(super) kind: Kind,
     pub(super) glass: bool,
@@ -16,11 +17,20 @@ pub(super) struct Appearance {
 /// Whether a contrast theme is on in Windows, and if so whether its windows are light.
 fn high_contrast() -> Option<bool> {
     use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    let mut info = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let mut info = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
     let size = info.cbSize;
     unsafe {
         let flags = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some((&mut info as *mut HIGHCONTRASTW).cast()), flags).ok()?;
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            size,
+            Some((&mut info as *mut HIGHCONTRASTW).cast()),
+            flags,
+        )
+        .ok()?;
         if !info.dwFlags.contains(HCF_HIGHCONTRASTON) {
             return None;
         }
@@ -30,17 +40,28 @@ fn high_contrast() -> Option<bool> {
 }
 
 pub(super) fn reload() {
-    Appearance::new(Settings::load().theme).apply_all();
+    Appearance::new(&Settings::load()).apply_all();
 }
 
 impl Appearance {
-    pub(super) fn new(choice: theme::Choice) -> Self {
+    pub(super) fn new(settings: &Settings) -> Self {
+        let (choice, ui_size) = (settings.theme, settings.ui_size);
         if let Some(light) = high_contrast() {
             // A contrast theme of Windows comes first: solid black or white, as its own windows.
-            return Self { choice, kind: if light { Kind::Light } else { Kind::Oled }, glass: false };
+            return Self {
+                choice,
+                ui_size,
+                kind: if light { Kind::Light } else { Kind::Oled },
+                glass: false,
+            };
         }
         let kind = theme::kind_for(choice, crate::backdrop::system_light());
-        Self { choice, kind, glass: crate::backdrop::transparency_on() }
+        Self {
+            choice,
+            ui_size,
+            kind,
+            glass: crate::backdrop::transparency_on(),
+        }
     }
     pub(super) fn apply_all(self) {
         for note in all() {
@@ -64,13 +85,19 @@ impl Appearance {
     }
 }
 
-impl Note {
-    pub(super) fn palette(&self) -> &'static tokens::Palette {
-        match self.appearance.get().kind {
+impl Appearance {
+    pub(super) fn palette(self) -> &'static tokens::Palette {
+        match self.kind {
             Kind::Light => &tokens::LIGHT,
             Kind::Dark => &tokens::DARK,
             Kind::Oled => &tokens::OLED,
         }
+    }
+}
+
+impl Note {
+    pub(super) fn palette(&self) -> &'static tokens::Palette {
+        self.appearance.get().palette()
     }
     fn recolour(&self, hwnd: HWND) {
         let p = self.palette();
@@ -90,7 +117,7 @@ impl Note {
     }
 
     pub(super) fn schedule_paper(&self) {
-        if self.selected.get() && self.appearance.get().glass && self.paper.borrow().is_none() {
+        if self.selected.get() && self.alpha.get() < 100 && self.appearance.get().glass && self.paper.borrow().is_none() {
             unsafe {
                 SetTimer(Some(self.hwnd), REFRESH_GLASS, 80, None);
             }

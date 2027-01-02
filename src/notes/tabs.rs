@@ -15,17 +15,6 @@ pub(super) fn next_title(preferred: usize) -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Drag {
-    tab: HWND,
-    origin: POINT,
-    offset: POINT,
-    torn: bool,
-    slid: bool,
-}
-/// Room for the number of tabs that don't fit.
-const MORE_TABS: i32 = 38;
-
 /// A tab just closed, as Undo needs it.
 pub(super) struct Closed {
     pub(super) name: String,
@@ -33,73 +22,44 @@ pub(super) struct Closed {
     reminder: Option<reminders::Item>,
 }
 
-struct Slot {
-    tab: HWND,
-    r: RECT,
-    name: String,
-    selected: bool,
-}
-
-fn screen(h: HWND, p: POINT) -> POINT {
-    let mut q = p;
-    unsafe {
-        let _ = ClientToScreen(h, &mut q);
-    }
-    q
-}
-fn rect(h: HWND) -> RECT {
+pub(super) fn rect(h: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
         let _ = GetWindowRect(h, &mut r);
     }
     r
 }
-fn near(r: RECT, others: &[RECT], gap: i32) -> RECT {
-    let (mut dx, mut dy) = (gap + 1, gap + 1);
-    for t in others {
-        let overlap_y = r.bottom >= t.top - gap && r.top <= t.bottom + gap;
-        let overlap_x = r.right >= t.left - gap && r.left <= t.right + gap;
-        if overlap_y {
-            for delta in [t.left - r.right, t.right - r.left] {
-                if delta.abs() < dx.abs() {
-                    dx = delta;
-                }
-            }
+
+/// Reorder just the slots belonging to this group. Other windows can be
+/// interleaved in WINDOWS, and keep both their slots and keyboard order.
+fn reorder<T>(list: &mut [T], from: usize, to: usize, belongs: impl Fn(&T) -> bool) {
+    let slots: Vec<_> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| belongs(item))
+        .map(|(i, _)| i)
+        .collect();
+    if from >= slots.len() {
+        return;
+    }
+    let to = to.min(slots.len() - 1);
+    if from < to {
+        for i in from..to {
+            list.swap(slots[i], slots[i + 1]);
         }
-        if overlap_x {
-            for delta in [t.top - r.bottom, t.bottom - r.top] {
-                if delta.abs() < dy.abs() {
-                    dy = delta;
-                }
-            }
-        }
-        if overlap_y && ((r.right - t.left).abs() <= gap || (r.left - t.right).abs() <= gap) {
-            for delta in [t.top - r.top, t.bottom - r.bottom] {
-                if delta.abs() < dy.abs() {
-                    dy = delta;
-                }
-            }
-        }
-        if overlap_x && ((r.top - t.bottom).abs() <= gap || (r.bottom - t.top).abs() <= gap) {
-            for delta in [t.left - r.left, t.right - r.right] {
-                if delta.abs() < dx.abs() {
-                    dx = delta;
-                }
-            }
+    } else {
+        for i in (to..from).rev() {
+            list.swap(slots[i], slots[i + 1]);
         }
     }
-    if dx.abs() > gap {
-        dx = 0;
-    }
-    if dy.abs() > gap {
-        dy = 0;
-    }
-    RECT { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
 }
 
 impl Note {
     pub(super) fn members(&self) -> Vec<Rc<Note>> {
-        all().into_iter().filter(|n| n.group.get() == self.group.get()).collect()
+        all()
+            .into_iter()
+            .filter(|n| n.group.get() == self.group.get())
+            .collect()
     }
     pub(super) fn active_tab(&self) -> bool {
         self.selected.get()
@@ -107,173 +67,79 @@ impl Note {
     pub(super) fn has_tabs(&self) -> bool {
         self.members().len() > 1
     }
-    fn peers(&self) -> Vec<Rc<Note>> {
-        all()
-            .into_iter()
-            .filter(|n| {
-                n.group.get() != self.group.get()
-                    && n.selected.get()
-                    && !n.modal.get()
-                    && unsafe { IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool() }
-            })
-            .collect()
+    fn arrange_tab(&self, to: usize) {
+        let group = self.group.get();
+        let Some(from) = self.members().iter().position(|tab| tab.hwnd == self.hwnd) else {
+            return;
+        };
+        WINDOWS.with_borrow_mut(|list| reorder(list, from, to, |n| n.group.get() == group));
+        self.remember_tabs();
+        if let Some(current) = self.members().iter().find(|tab| tab.selected.get()) {
+            current.update_rails();
+        }
     }
 
-    /// The tabs that fit, and how many more there are.
-    fn slots(&self, left: i32, end: i32) -> (Vec<Slot>, usize) {
-        let tabs = self.members();
-        let Some(active) = tabs.iter().position(|n| n.hwnd == self.hwnd) else { return (vec![], 0) };
-        if tabs.len() < 2 {
-            return (vec![], 0);
-        }
-        let all = (end - left).max(1);
-        let least = self.px(84);
-        let fit = |room: i32| (room / least).max(1).min(tabs.len() as i32) as usize;
-        let mut count = fit(all);
-        let mut width = all;
-        if count < tabs.len() {
-            width = (all - self.px(MORE_TABS)).max(1);
-            count = fit(width);
-        }
-        let start = active.saturating_sub(count / 2).min(tabs.len() - count);
-        let stride = (width / count as i32).min(self.px(210));
-        let slots = tabs
-            .iter()
-            .skip(start)
-            .take(count)
-            .enumerate()
-            .map(|(i, n)| {
-                let x = left + stride * i as i32;
-                Slot {
-                    tab: n.hwnd,
-                    r: RECT { left: x, top: self.px(4), right: x + stride - self.px(4), bottom: self.top() - self.px(4) },
-                    name: n.name(),
-                    selected: n.hwnd == self.hwnd,
-                }
-            })
-            .collect();
-        (slots, tabs.len() - count)
-    }
-
-    /// Where the number of hidden tabs stands, when there are any.
-    fn more_tabs(&self, left: i32, end: i32) -> Option<(RECT, usize)> {
-        let (slots, hidden) = self.slots(left, end);
-        let last = slots.last()?.r;
-        (hidden > 0).then(|| (RECT { left: last.right, right: last.right + self.px(MORE_TABS), ..last }, hidden))
-    }
-
-    /// The list of every tab, when `p` is on the number of hidden ones.
-    fn open_tab_list(&self, p: POINT) -> bool {
-        let (left, end) = self.tab_span();
-        let Some((r, _)) = self.more_tabs(left, end).filter(|(r, _)| chrome::inside(*r, p)) else { return false };
-        let tabs = self.members();
-        let at = screen(self.hwnd, POINT { x: r.left, y: r.bottom + self.px(4) });
-        if !self.modal.replace(true) {
-            let chosen = self.tab_menu(at, &tabs);
-            self.modal.set(false);
-            if let Some(n) = chosen {
-                n.activate_tab();
-            }
-        }
-        true
-    }
-
-    pub(super) fn draw_tabs(&self, dc: HDC, left: i32, end: i32) -> bool {
-        let (slots, _) = self.slots(left, end);
-        if slots.is_empty() {
-            return false;
-        }
-        let p = self.palette();
-        let font = chrome::Font::new(self.px(13), 400);
-        let bold = chrome::Font::new(self.px(13), 600);
-        for slot in slots {
-            let mut r = slot.r;
-            let hot = self.hover_tab.get() == slot.tab;
-            if slot.selected {
-                let y = r.bottom - self.px(2);
-                let line = RECT { left: r.left + self.px(4), right: r.right - self.px(4), top: y, bottom: r.bottom };
-                chrome::veil(dc, line, self.px(1), p.accent, 1.);
-            } else if hot {
-                chrome::veil(dc, r, self.px(6), p.text, 0.08);
-            }
-            r.left += self.px(6);
-            r.right -= self.px(6);
-            if hot && self.wide(slot.r) {
-                let cross = RECT { left: r.right - self.px(14), ..r };
-                glyph::plain(dc, cross, "close", p.muted, self.px(14));
-                r.right = cross.left - self.px(2);
-            }
-            let ink = if slot.selected { p.text } else { p.muted };
-            chrome::label(dc, r, &slot.name, if slot.selected { bold.0 } else { font.0 }, ink, DT_LEFT);
-        }
-        if let Some((r, hidden)) = self.more_tabs(left, end) {
-            chrome::label(dc, r, &format!("+{hidden}"), chrome::Font::numbers(self.px(12)).0, p.accent_fg, DT_CENTER);
-        }
-        true
-    }
-
-    fn wide(&self, r: RECT) -> bool {
-        r.right - r.left > self.px(56)
-    }
-
-    /// The tab under `p`, and whether `p` is on its closing sign.
-    pub(super) fn hit_tab(&self, p: POINT) -> Option<(HWND, bool)> {
-        if p.y >= self.top() || !self.tools_visible() {
-            return None;
-        }
-        let (left, right) = self.tab_span();
-        if !self.has_tabs()
-            && p.y >= self.px(5)
-            && p.x >= left
-            && p.x < right.min(left + self.px(155))
-            && !unsafe { IsZoomed(self.hwnd) }.as_bool()
-        {
-            return Some((self.hwnd, false));
-        }
-        self.slots(left, right)
-            .0
-            .into_iter()
-            .find(|s| chrome::inside(s.r, p))
-            .map(|s| (s.tab, self.wide(s.r) && p.x >= s.r.right - self.px(22)))
-    }
-
-    pub(super) fn on_tab_row(&self, p: POINT) -> bool {
-        let (left, right) = self.tab_span();
-        self.hit_tab(p).is_some()
-            || self.tools_visible() && self.more_tabs(left, right).is_some_and(|(r, _)| chrome::inside(r, p))
-    }
-
-    /// Takes the place of the tab at `p` in the row, among the tabs of this window.
-    fn move_to(&self, over: &Note, p: POINT) {
-        let (left, right) = over.tab_span();
-        let Some(slot) = over.slots(left, right).0.into_iter().find(|s| (s.r.left..s.r.right).contains(&p.x)) else { return };
-        if slot.tab == self.hwnd {
+    pub(super) fn move_tab(&self, from: usize, owner: isize, to: usize, pt: POINT) {
+        let members = self.members();
+        let Some(tab) = members.get(from).filter(|tab| !tab.modal.get()) else {
+            return;
+        };
+        if owner == self.hwnd.0 as isize {
+            tab.arrange_tab(to);
             return;
         }
-        // (wait for the middle of the neighbour, or a wide one would keep jumping back)
-        WINDOWS.with(|list| {
-            let mut list = list.borrow_mut();
-            let place = |h: HWND, l: &[Rc<Note>]| l.iter().position(|n| n.hwnd == h);
-            let (Some(from), Some(to)) = (place(self.hwnd, &list), place(slot.tab, &list)) else { return };
-            let middle = (slot.r.left + slot.r.right) / 2;
-            if (from < to && p.x > middle) || (from > to && p.x < middle) {
-                let note = list.remove(from);
-                list.insert(to, note);
-            }
-        });
-        over.repaint();
+        if owner == 0 {
+            tab.detach(Some(POINT {
+                x: pt.x - self.px(24),
+                y: pt.y + self.px(8),
+            }));
+            return;
+        }
+
+        // Only a live selected frame on this UI thread can host a native tab.
+        let hwnd = HWND(owner as *mut _);
+        let Some(target) = lookup(hwnd).filter(|t| {
+            t.hwnd == hwnd
+                && t.group.get() != self.group.get()
+                && t.selected.get()
+                && !t.modal.get()
+                && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        }) else {
+            return;
+        };
+        let remaining = members
+            .iter()
+            .filter(|n| n.hwnd != tab.hwnd)
+            .max_by_key(|n| n.selected.get());
+        if tab.selected.get()
+            && let Some(next) = remaining
+        {
+            next.replace(tab, false);
+        }
+        tab.replace(&target, true);
+        tab.arrange_tab(to);
+        if let Some(next) = remaining {
+            next.remember_tabs();
+            next.update_rails();
+        }
     }
 
     fn present(&self, focus: bool) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOWNOACTIVATE });
+            let _ = ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
             self.set_pin(self.pinned.get());
             if focus {
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(if self.finding.get() { self.find } else { self.edit }));
             }
         }
-        self.reveal();
         self.redraw_all();
         self.schedule_paper();
     }
@@ -295,14 +161,14 @@ impl Note {
         self.pinned.set(other.pinned.get());
         self.alpha.set(other.alpha.get());
         self.least.set(other.least.get());
-        self.tools.set(other.tools.get());
+        other.rails.hide();
         other.canvas.take();
         other.caret.set(None);
         unsafe {
             if IsIconic(other.hwnd).as_bool() {
                 let _ = ShowWindow(other.hwnd, SW_RESTORE);
             }
-            let r = rect(other.hwnd);
+            let r = self.tab_bounds(other);
             if IsZoomed(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
@@ -316,8 +182,10 @@ impl Note {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
             if IsZoomed(other.hwnd).as_bool() {
-                let mut placement =
-                    WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
                 if GetWindowPlacement(other.hwnd, &mut placement).is_ok() {
                     let _ = SetWindowPlacement(self.hwnd, &placement);
                 }
@@ -343,7 +211,11 @@ impl Note {
         self.replace(parent, true);
     }
     pub(super) fn activate_tab(&self) {
-        if let Some(active) = self.members().into_iter().find(|n| n.selected.get() && n.hwnd != self.hwnd) {
+        if let Some(active) = self
+            .members()
+            .into_iter()
+            .find(|n| n.selected.get() && n.hwnd != self.hwnd)
+        {
             if active.modal.get() {
                 return;
             }
@@ -363,17 +235,37 @@ impl Note {
     }
 
     pub(super) fn detach(&self, at: Option<POINT>) {
-        let Some(next) = self.members().into_iter().find(|n| n.hwnd != self.hwnd) else { return };
-        let r = rect(self.hwnd);
+        let Some(next) = self
+            .members()
+            .into_iter()
+            .filter(|n| n.hwnd != self.hwnd)
+            .max_by_key(|n| n.selected.get())
+        else {
+            return;
+        };
+        let r = rect(if self.selected.get() { self.hwnd } else { next.hwnd });
         if self.selected.get() {
             next.replace(self, false);
+        } else {
+            // A background tab's old HWND is not the visible frame.
+            self.pinned.set(next.pinned.get());
+            self.alpha.set(next.alpha.get());
+            self.least.set(next.least.get());
+            let _ = self.tab_bounds(&next);
         }
+        self.paper.take();
         self.group.set(new_id());
         self.selected.set(true);
-        let mut target = at.unwrap_or(POINT { x: r.left + self.px(32), y: r.top + self.px(32) });
-        if at.is_none() {
-            let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if unsafe { GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool() {
+        let mut target = at.unwrap_or(POINT {
+            x: r.left + self.px(32),
+            y: r.top + self.px(32),
+        });
+        {
+            let mut m = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(MonitorFromPoint(target, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool() {
                 let w = m.rcWork;
                 target.x = target.x.clamp(w.left, (w.right - (r.right - r.left)).max(w.left));
                 target.y = target.y.clamp(w.top, (w.bottom - (r.bottom - r.top)).max(w.top));
@@ -383,16 +275,25 @@ impl Note {
             if IsZoomed(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
             }
-            let _ = SetWindowPos(self.hwnd, None, target.x, target.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                target.x,
+                target.y,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
         }
+        next.remember_tabs();
+        next.update_rails();
         self.present(true);
         self.layout();
-        self.reveal();
         self.remember();
     }
 
     /// Closes a tab that may not be the one shown.
-    fn close_from(&self, shown: &Note) {
+    pub(super) fn close_from(&self, shown: &Note) {
         if self.hwnd == shown.hwnd {
             return self.command(CLOSE_TAB);
         }
@@ -406,6 +307,7 @@ impl Note {
                     let _ = DestroyWindow(self.hwnd);
                 }
                 shown.remember_tabs();
+                shown.update_rails();
                 if let Some(closed) = closed {
                     shown.say(chrome::Said::Closed(closed));
                 }
@@ -495,14 +397,26 @@ impl Note {
 
     /// Takes the tab out of the notebook and stops its reminder. The text stays on disk.
     fn forget_tab(&self) -> Result<Option<Closed>, String> {
-        let Some(file) = self.path.borrow().clone() else { return Ok(None) };
+        let Some(file) = self.path.borrow().clone() else {
+            return Ok(None);
+        };
         let reminder = self.stop_reminder(&file)?;
         notebook::remove(&file).map_err(|_| "Couldn't update the list of open notes. Your note is still saved.")?;
-        Ok(Some(Closed { name: self.name(), file, reminder }))
+        Ok(Some(Closed {
+            name: self.name(),
+            file,
+            reminder,
+        }))
     }
 
     pub(super) fn reopen_closed(&self) {
-        let Some(chrome::Notice { said: chrome::Said::Closed(closed), .. }) = self.notice.take() else { return };
+        let Some(chrome::Notice {
+            said: chrome::Said::Closed(closed),
+            ..
+        }) = self.notice.take()
+        else {
+            return;
+        };
         if let Err(e) = create(Some(closed.file.clone()), Some(self), false) {
             return error(Some(self.hwnd), &e);
         }
@@ -510,166 +424,22 @@ impl Note {
             let _ = reminders::change(&closed.file, Some(item), true);
         }
     }
-
-    fn target(&self, cursor: POINT) -> Option<Rc<Note>> {
-        self.peers().into_iter().find(|n| {
-            let r = rect(n.hwnd);
-            cursor.x >= r.left && cursor.x < r.right && (r.top..r.top + n.top()).contains(&cursor.y)
-        })
-    }
-    fn snap(&self, r: RECT) -> RECT {
-        if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
-            return r;
-        }
-        let bounds: Vec<_> = self.peers().iter().map(|n| rect(n.hwnd)).collect();
-        near(r, &bounds, self.px(12))
-    }
-    pub(super) fn tab_event(&self, msg: u32, w: WPARAM, l: LPARAM) -> bool {
-        let p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
-        unsafe {
-            match msg {
-                WM_ACTIVATE if w.0 & 0xffff != 0 => tray::focused(self.hwnd),
-                WM_MOUSEWHEEL if self.has_tabs() && !self.modal.get() => {
-                    let mut cursor = p;
-                    if ScreenToClient(self.hwnd, &mut cursor).as_bool()
-                        && (0..self.top()).contains(&cursor.y)
-                        && self.tools_visible()
-                    {
-                        let delta = self.tab_delta.get() + (w.0 >> 16) as i16 as i32;
-                        if delta.abs() >= 120 {
-                            self.tab_delta.set(0);
-                            self.next_tab(delta > 0);
-                        } else {
-                            self.tab_delta.set(delta);
-                        }
-                        return true;
-                    }
-                }
-                WM_LBUTTONDOWN => {
-                    self.key_focus.set(0);
-                    if self.tools_visible() && self.button_at(p) == 0 && self.open_tab_list(p) {
-                        return true;
-                    }
-                    if let Some((tab, close)) = self.hit_tab(p) {
-                        if close {
-                            if let Some(n) = lookup(tab) {
-                                n.close_from(self);
-                            }
-                            return true;
-                        }
-                        let origin = screen(self.hwnd, p);
-                        SetCapture(self.hwnd);
-                        self.drag.set(Some(Drag { tab, origin, offset: p, torn: false, slid: false }));
-                        return true;
-                    }
-                }
-                WM_MBUTTONUP => {
-                    if let Some(n) = self.hit_tab(p).and_then(|(tab, _)| lookup(tab)) {
-                        n.close_from(self);
-                        return true;
-                    }
-                }
-                WM_MOUSEMOVE | WM_LBUTTONUP if self.drag.get().is_some() => {
-                    let Some(mut d) = self.drag.get() else { return false };
-                    let Some(note) = lookup(d.tab) else {
-                        self.drag.set(None);
-                        return false;
-                    };
-                    let point = screen(self.hwnd, p);
-                    let mut pos = POINT { x: point.x - d.offset.x, y: point.y - d.offset.y };
-                    // Along the row a tab takes another place; out of it, it gets a window.
-                    let window = rect(self.hwnd);
-                    let in_row = self.has_tabs()
-                        && (window.left..window.right).contains(&point.x)
-                        && (window.top - self.px(12)..window.top + self.top() + self.px(18)).contains(&point.y);
-                    let far = (point.y - d.origin.y).abs().max((point.x - d.origin.x).abs()) > self.px(8);
-                    if !d.torn && in_row && far && msg == WM_MOUSEMOVE {
-                        note.move_to(self, p);
-                        d.slid = true;
-                        self.drag.set(Some(d));
-                    }
-                    if !d.torn && !in_row && far {
-                        d.torn = true;
-                        self.drag.set(None);
-                        if !note.selected.get() {
-                            note.replace(self, true);
-                        }
-                        note.detach(Some(pos));
-                        SetCapture(note.hwnd);
-                    }
-                    if d.torn {
-                        let r = rect(note.hwnd);
-                        let area = note.snap(RECT {
-                            left: pos.x,
-                            top: pos.y,
-                            right: pos.x + r.right - r.left,
-                            bottom: pos.y + r.bottom - r.top,
-                        });
-                        pos = POINT { x: area.left, y: area.top };
-                        let _ = SetWindowPos(
-                            note.hwnd,
-                            None,
-                            pos.x,
-                            pos.y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    if msg == WM_LBUTTONUP || w.0 & 1 == 0 {
-                        self.drag.set(None);
-                        note.drag.set(None);
-                        if GetCapture() == note.hwnd || GetCapture() == self.hwnd {
-                            let _ = ReleaseCapture();
-                        }
-                        if d.slid && !d.torn {
-                            self.remember_tabs();
-                        } else if !d.torn {
-                            note.activate_tab();
-                        } else if let Some(target) = note.target(point) {
-                            note.join(&target);
-                        }
-                        note.remember();
-                    } else if d.torn {
-                        note.drag.set(Some(d));
-                    }
-                    return true;
-                }
-                WM_CANCELMODE | WM_CAPTURECHANGED => self.drag.set(None),
-                WM_MOVING if l.0 != 0 => {
-                    self.moving.set(true);
-                    let r = l.0 as *mut RECT;
-                    *r = self.snap(*r);
-                    return true;
-                }
-                WM_EXITSIZEMOVE => {
-                    if self.moving.replace(false) && !self.has_tabs() {
-                        let mut cursor = POINT::default();
-                        if GetCursorPos(&mut cursor).is_ok()
-                            && let Some(other) = self.target(cursor)
-                        {
-                            self.join(&other);
-                        }
-                    }
-                    self.remember();
-                }
-                _ => {}
-            }
-        }
-        false
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::reorder;
+
     #[test]
-    fn magnet_only_catches_nearby_edges() {
-        let a = RECT { left: -603, top: 14, right: -3, bottom: 414 };
-        let b = RECT { left: 0, top: 10, right: 500, bottom: 470 };
-        let result = near(a, &[b], 10);
-        assert_eq!((result.left, result.top, result.right, result.bottom), (-600, 10, 0, 410));
-        assert_eq!(near(a, &[b], 2), a);
-        assert_eq!(near(a, &[RECT { top: 500, bottom: 900, ..b }], 10), a);
+    fn reordering_uses_the_final_index_without_disturbing_other_windows() {
+        let mut list = ['a', '1', 'b', '2', 'c', 'd'];
+        reorder(&mut list, 0, 2, char::is_ascii_alphabetic);
+        assert_eq!(list, ['b', '1', 'c', '2', 'a', 'd']);
+        reorder(&mut list, 3, 0, char::is_ascii_alphabetic);
+        assert_eq!(list, ['d', '1', 'b', '2', 'c', 'a']);
+        reorder(&mut list, 0, usize::MAX, char::is_ascii_alphabetic);
+        assert_eq!(list, ['b', '1', 'c', '2', 'a', 'd']);
+        reorder(&mut list, 10, 0, char::is_ascii_alphabetic);
+        assert_eq!(list, ['b', '1', 'c', '2', 'a', 'd']);
     }
 }

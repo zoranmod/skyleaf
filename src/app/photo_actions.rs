@@ -143,6 +143,8 @@ impl Reader {
             return;
         }
         self.asking = true;
+        self.release_alpha();
+        cx.notify();
         let file = path.clone();
         let expected = self.t.photo.as_ref().and_then(|p| p.stamp);
         cx.spawn(async move |this, cx| {
@@ -202,8 +204,8 @@ impl Reader {
                     cx.stop_propagation();
                 }
             }))
-            .w(px((self.win.0 - 16.).clamp(1., 360.)))
-            .p(px(16.))
+            .w(px((self.win.0 - 16.).clamp(1., 400.)))
+            .p(px(20.))
             .rounded(px(crate::theme::tokens::radius::WINDOW))
             .bg(t.pill)
             .border_1()
@@ -214,12 +216,12 @@ impl Reader {
             .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Move photo to Recycle Bin?"),
             )
             .child(div().truncate().text_color(t.text2).child(name))
-            .child(div().text_size(px(12.5)).text_color(t.text3).child("Press Delete again to move it, Enter to keep it."))
+            .child(div().text_size(px(12.5)).text_color(t.text3).child("Press Delete again to move it or Enter to keep it."))
             .child(
                 div()
                     .flex()
@@ -235,7 +237,7 @@ impl Reader {
                             .on_click(cx.listener(|r, _: &ClickEvent, _, cx| r.recycle_photo(cx))),
                     )
                     .child(
-                        super::primary_look(button("recycle-cancel", "Cancel"), t)
+                        super::primary_look(button("recycle-cancel", "Keep photo"), t)
                             .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.dismiss(w, cx))),
                     ),
             );

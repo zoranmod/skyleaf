@@ -66,7 +66,7 @@ impl Note {
             if !busy {
                 let sent = SendInput(&keys, size_of::<INPUT>() as i32);
                 if sent == 4 {
-                    self.hide_tools();
+                    self.rails.hide();
                     return;
                 }
                 // Release only the keys left down after a partial send.

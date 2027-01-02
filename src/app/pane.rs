@@ -3,18 +3,18 @@
 use super::*;
 
 impl Reader {
-    /// One document's area: its pages, scroll bar and size bar. The live pane also has the
+    /// One document's area: its pages and scroll indicator. The live pane also has the
     /// keyboard, the side panel, the password card and the pointer's notes; a press or wheel in
     /// the other pane makes it the live one first.
     pub(super) fn pane(&mut self, t: &Theme, pages: Vec<PaintPage>, bar: Option<Bar>, side: usize, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let page_shadow = t.page_shadow;
-        let clean = self.clean;
+        let wrapped = self.clean && !self.clean_zone;
         let photo = self.t.photo.is_some();
         let photo_paint = if photo { self.photo_paint() } else { None };
         let photo_matte = with_alpha(t.bg, 1.0);
         // While the normal window shrinks, paint the continuous paper only inside its
         // animated bounds. Once settled, the pane itself supplies the paper background.
-        let transition_paper = if !photo && clean && self.clean_anim.is_some() {
+        let transition_paper = if !photo && wrapped && self.clean_anim.is_some() {
             self.t.layout.as_ref().map(|(_, l)| {
                 let (vw, vh) = self.view_dev();
                 let x = -(self.t.scroll.0.floor() as i32);
@@ -39,8 +39,12 @@ impl Reader {
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window: &mut Window, app: &mut App| {
                 if let Some(reader) = pointer_reader {
-                    // Observe the whole window. The grip, page controls and thumb each have an
-                    // occluding hitbox, and the pointer can leave the client during a thumb drag.
+                    let exited = reader.clone();
+                    window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = exited.update(cx, |r, cx| r.scroll_edge(-1., -1., cx));
+                        }
+                    });
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, w, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = reader.update(cx, |r, cx| {
@@ -48,7 +52,7 @@ impl Reader {
                                     r.on_move(ev, w, cx);
                                     cx.stop_propagation();
                                 } else if r.drag.is_none() {
-                                    r.clean_pointer(ev.position.x.into(), ev.position.y.into(), cx);
+                                    r.scroll_edge(ev.position.x.into(), ev.position.y.into(), cx);
                                 }
                             });
                         }
@@ -82,7 +86,7 @@ impl Reader {
                     let t0 = Instant::now();
                     for p in &pages {
                         let rect = r(p.x as f32, p.y as f32, p.w as f32, p.h as f32);
-                        if !clean && page_shadow.a > 0.0 {
+                        if !wrapped && page_shadow.a > 0.0 {
                             window.paint_shadows(
                                 rect,
                                 Corners::default(),
@@ -92,20 +96,20 @@ impl Reader {
                                 ],
                             );
                         }
-                        if !clean { window.paint_quad(gpui::fill(rect, paper)); }
+                        if !wrapped { window.paint_quad(gpui::fill(rect, paper)); }
                         for tl in p.under.iter().chain(p.tiles.iter()) {
                             let _ = window.paint_image(r(tl.x, tl.y, tl.w, tl.h), Corners::default(), tl.image.clone(), 0, false);
                         }
                         for &(x, y, w, h, kind) in &p.marks {
                             let b = r(x, y, w, h);
                             let q = match kind {
-                                1 => gpui::fill(b, gpui::rgba(0xff8a0070)).border_widths(px(1.5)).border_color(gpui::rgba(0xe25c00ff)).corner_radii(px(2.5)),
+                                1 => gpui::fill(b, gpui::rgba(0x398fff60)).border_widths(px(2.)).border_color(gpui::rgba(0x197be8ff)).corner_radii(px(2.)),
                                 2 => gpui::fill(b, gpui::rgba(0x0078d74a)),
-                                _ => gpui::fill(b, gpui::rgba(0xffc40052)).corner_radii(px(2.5)),
+                                _ => gpui::fill(b, gpui::rgba(0x398fff30)).border_widths(px(1.)).border_color(gpui::rgba(0x398fff88)).corner_radii(px(2.)),
                             };
                             window.paint_quad(q);
                         }
-                        if !clean && page_edge.a > 0.0 {
+                        if !wrapped && page_edge.a > 0.0 {
                             window.paint_quad(gpui::outline(rect, page_edge, gpui::BorderStyle::Solid));
                         }
                     }
@@ -122,13 +126,9 @@ impl Reader {
         let dragging_pan = matches!(self.drag, Some(Drag::Pan { .. }));
         let drop_bg = t.drop;
         // Without the gutter the thumb is over the document, including white paper in dark mode.
-        // (the family's thumb: `border_strong`, `muted` under the pointer, section 6)
-        let (thumb, thumb_hot) = if self.clean {
-            let c = with_alpha(if paper.l > 0.5 { gpui::black() } else { gpui::white() }, 0.56);
-            (c, with_alpha(c, 0.76))
-        } else {
-            (t.border_strong, t.text2)
-        };
+        let thumb = with_alpha(if paper.l > 0.5 { gpui::black() } else { gpui::white() }, 0.56);
+        let thumb_hot = with_alpha(thumb, 0.76);
+        let outline = if paper.l > 0.5 { gpui::white() } else { gpui::black() };
         let bar_hot = self.bar_hover == Some(side) || matches!(self.drag, Some(Drag::Thumb { .. }));
         // the bar's last moment after scrolling: it fades (one animation, started once)
         let bar_fade = if self.bar_near != Some(side) && !bar_hot {
@@ -138,12 +138,8 @@ impl Reader {
         };
         let has_doc = self.t.doc.is_some();
         let welcome = !has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none();
-        let dock = live && clean && self.clean_dock && !self.clean_controls_blocked()
-            && !self.menu_open() && self.drag.is_none() && !self.t.page_edit
-            && self.clean_anim.is_none() && self.view.0 >= 258. && self.view.1 >= 144.
-            && self.t.side.target == 0. && !self.t.find.open;
-        let size_bar = (has_doc || photo) && (dock || !clean || (live && self.t.page_edit));
-        let note_bottom = if size_bar { 64.0 } else { 20.0 };
+        let edit_page = live && has_doc && self.t.page_edit;
+        let note_bottom = if edit_page { 64.0 } else { 20.0 };
         let turn_action = self.rotation_hint == Some(self.t.doc_id) && self.photo_save_ready();
         let saving_photo = live && photo && self.t.saving;
         let note = if saving_photo {
@@ -158,7 +154,7 @@ impl Reader {
             .id(("pane", side))
             .relative()
             .when(photo, |d| d.bg(photo_matte))
-            .when(clean && self.clean_anim.is_none() && has_doc, |d| d.bg(paper))
+            .when(wrapped && self.clean_anim.is_none() && has_doc, |d| d.bg(paper))
             .h_full()
             .when(single, |d| d.flex_1().w_full())
             .when(!single, |d| d.w(px(width)).flex_none())
@@ -189,7 +185,6 @@ impl Reader {
                 _ => d,
             })
             .child(doc_view)
-            .when(photo && live && self.drag.is_none() && self.menu.is_none() && !self.clean_controls_blocked(), |d| d.children(self.photo_arrows(t, cx)))
             .when_some(bar.filter(|_| has_doc && show_bar), |d, bar| {
                 d.child(
                     div()
@@ -217,19 +212,14 @@ impl Reader {
                         .on_mouse_move(cx.listener(Self::on_move))
                         .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
                         .child({
-                            // 3 px, 6 under the pointer (a hover style can't change a size in
-                            // GPUI: the pointer is followed instead)
-                            let w = if bar_hot { 6.0 } else if self.clean { 4.0 } else { 3.0 };
+                            let w = if bar_hot { 6. } else { 4. };
                             let thumb_el = div()
                                 .absolute()
                                 .right(px(2.0))
                                 .top(px(bar.top))
                                 .h(px(bar.len))
                                 .w(px(w))
-                                .when(self.clean, |d| {
-                                    let outline = if paper.l > 0.5 { gpui::white() } else { gpui::black() };
-                                    d.border_1().border_color(with_alpha(outline, 0.56))
-                                })
+                                .border_1().border_color(with_alpha(outline, 0.56))
                                 .rounded(px(crate::theme::tokens::radius::SCROLL_THUMB))
                                 .bg(if bar_hot { thumb_hot } else { thumb });
                             match bar_fade {
@@ -249,26 +239,10 @@ impl Reader {
                 )
             })
             .when(live && (has_doc || photo) && self.sidebar_pref().enabled && self.t.side.t > 0.0 && !self.flown_out() && !self.sidebar_docked(), |d| d.child(self.side_panel(t, cx)))
-            .when(size_bar, |d| {
-                // (the pane without the keyboard: a quieter size bar)
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(16.0))
-                        .flex()
-                        .justify_center()
-                        .when(!live, |d| d.opacity(0.62))
-                        .child(if dock {
-                            self.clean_tools(t, cx).into_any_element()
-                        } else if self.clean {
-                            let pages = self.t.doc.as_ref().map_or(0, |doc| doc.pages.len());
-                            self.page_editor(t, pages, cx).into_any_element()
-                        } else {
-                            self.size_bar(t, cx).into_any_element()
-                        }),
-                )
+            .when(edit_page, |d| {
+                let pages = self.t.doc.as_ref().map_or(0, |doc| doc.pages.len());
+                d.child(div().absolute().left_0().right_0().bottom(px(12.0))
+                    .flex().justify_center().child(self.page_editor(t, pages, cx)))
             })
             .when(welcome, |d| {
                 d.child(self.empty_state(t, cx))

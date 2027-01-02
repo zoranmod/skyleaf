@@ -46,11 +46,6 @@ impl DefaultZoom {
     }
 }
 
-/// Shared by the reader, notes and Settings. Opacity has eleven stops.
-pub(crate) fn opacity_at(fraction: f32) -> u8 {
-    50 + (fraction.clamp(0., 1.) * 10.).round() as u8 * 5
-}
-
 pub fn stepped(value: i32, min: u8, max: u8) -> u8 {
     let value = value.clamp(min.into(), max.into());
     ((value + 2) / 5 * 5) as u8
@@ -80,9 +75,7 @@ pub struct Settings {
     pub image_side: Sidebar,
     pub new_windows: bool,
     pub image_windows: bool,
-    pub clean_toolbar: bool,
     pub default_zoom: DefaultZoom,
-    pub pin_opacity: u8,
     pub ui_size: u8,
     /// The mouse wheel speeds up while it keeps turning.
     pub fast_wheel: bool,
@@ -91,8 +84,6 @@ pub struct Settings {
     pub clean_pdfs: bool,
     /// The notes come back as they were left when the user signs in.
     pub notes_login: bool,
-    /// A pinned window fades while the pointer is elsewhere.
-    pub ghost: bool,
     /// Look for a new version once a day.
     pub updates: bool,
     /// When that was last done (seconds since 1970).
@@ -104,7 +95,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Choice::System, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, clean_toolbar: false, default_zoom: DefaultZoom::Page, pin_opacity: 90, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, notes_login: false, ghost: true, updates: true, update_checked: 0, update_skip: String::new(), saved: Saved::default() }
+        Settings { theme: Choice::System, zoom: Zoom::Width, night: false, recent: true, pdf_side: Sidebar { enabled: true, edge: true }, image_side: Sidebar { enabled: true, edge: true }, new_windows: true, image_windows: true, default_zoom: DefaultZoom::Page, ui_size: 100, fast_wheel: true, clean_images: false, clean_pdfs: false, notes_login: false, updates: true, update_checked: 0, update_skip: String::new(), saved: Saved::default() }
     }
 }
 
@@ -182,8 +173,8 @@ impl Settings {
             )* };
         }
         // (the zoom and night pages belong to what each window shows)
-        adopt!(theme recent pdf_side image_side new_windows image_windows clean_toolbar default_zoom pin_opacity
-            ui_size fast_wheel clean_images clean_pdfs notes_login ghost updates update_checked update_skip);
+        adopt!(theme recent pdf_side image_side new_windows image_windows default_zoom
+            ui_size fast_wheel clean_images clean_pdfs notes_login updates update_checked update_skip);
     }
 
     pub fn parse(text: &str) -> Settings {
@@ -203,12 +194,10 @@ impl Settings {
                 "image_edge_thumbnails" => image_edge = Some(v != "0"),
                 "image_windows" => s.image_windows = v != "0",
                 "new_windows" => s.new_windows = v != "0",
-                "clean_toolbar" => s.clean_toolbar = v == "1",
                 "edge_thumbnails" => s.pdf_side.edge = v != "0",
                 "default_zoom" => s.default_zoom = match v {
                     "width" => DefaultZoom::Width, "last" => DefaultZoom::Last, _ => DefaultZoom::Page,
                 },
-                "pin_opacity" => if let Ok(n) = v.parse() { s.pin_opacity = stepped(n, 50, 100); },
                 "ui_size" => if let Ok(n) = v.parse() { s.ui_size = stepped(n, 50, 150); },
                 "updates" => s.updates = v != "0",
                 "fast_wheel" => s.fast_wheel = v != "0",
@@ -216,7 +205,6 @@ impl Settings {
                 "clean_images" => images = Some(v == "1"),
                 "clean_pdfs" => pdfs = Some(v == "1"),
                 "notes_login" => s.notes_login = v == "1",
-                "ghost" => s.ghost = v != "0",
                 "update_checked" => s.update_checked = v.parse().unwrap_or(0),
                 "update_skip" => s.update_skip = v.chars().filter(|c| c.is_ascii_digit() || *c == '.').take(24).collect(),
                 _ => {}
@@ -235,7 +223,7 @@ impl Settings {
 
     pub fn text(&self) -> String {
         format!(
-            "theme={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nimage_thumbnails={}\nimage_edge_thumbnails={}\nnew_windows={}\nimage_windows={}\nclean_toolbar={}\ndefault_zoom={}\npin_opacity={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nnotes_login={}\nghost={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
+            "theme={}\nzoom={}\nnight={}\nrecent={}\nthumbnails={}\nedge_thumbnails={}\nimage_thumbnails={}\nimage_edge_thumbnails={}\nnew_windows={}\nimage_windows={}\ndefault_zoom={}\nui_size={}\nfast_wheel={}\nclean_images={}\nclean_pdfs={}\nnotes_login={}\nupdates={}\nupdate_checked={}\nupdate_skip={}\n",
             self.theme.key(),
             self.zoom.key(),
             self.night as u8,
@@ -246,15 +234,12 @@ impl Settings {
             self.image_side.edge as u8,
             self.new_windows as u8,
             self.image_windows as u8,
-            self.clean_toolbar as u8,
             self.default_zoom.key(),
-            self.pin_opacity,
             self.ui_size,
             self.fast_wheel as u8,
             self.clean_images as u8,
             self.clean_pdfs as u8,
             self.notes_login as u8,
-            self.ghost as u8,
             self.updates as u8,
             self.update_checked,
             self.update_skip
@@ -342,7 +327,7 @@ mod tests {
     #[test]
     fn closing_another_window_preserves_new_preferences() {
         let old = Settings::default();
-        let disk = Settings { new_windows: false, clean_toolbar: true, ..old.clone() };
+        let disk = Settings { new_windows: false, clean_images: true, ..old.clone() };
         let local = Settings { night: true, ..old.clone() };
         assert_eq!(Settings::parse(&merge_settings(&old.text(), &local.text(), &disk.text())), Settings { night: true, ..disk });
     }
@@ -384,41 +369,32 @@ mod tests {
     }
 
     #[test]
-    fn opacity_stops_clamp_and_match_persisted_values() {
-        assert_eq!(opacity_at(-0.1), 50);
-        assert_eq!(opacity_at(1.2), 100);
-        assert_eq!(opacity_at(0.54), 75);
-        assert_eq!(opacity_at(0.55), 80);
-        for step in 0..=10 {
-            let value = opacity_at(step as f32 / 10.);
-            assert_eq!(value, 50 + step * 5);
-            assert_eq!(Settings::parse(&format!("pin_opacity={value}\n")).pin_opacity, value);
-        }
-        assert_eq!(Settings::parse("pin_opacity=108").pin_opacity, 100);
-        assert_eq!(Settings::parse("pin_opacity=48").pin_opacity, 50);
+    fn legacy_opening_choices_survive_the_unified_window() {
+        let settings = Settings::parse("clean_images=1\nclean_pdfs=0\nghost=1\npin_opacity=50\nclean_toolbar=1\n");
+        assert!(settings.clean_images && !settings.clean_pdfs);
+        assert_eq!(Settings::parse(&settings.text()), settings);
+        assert!(!settings.text().contains("clean_toolbar="));
     }
 
     #[test]
     fn legacy_sidebar_and_out_of_range_values() {
         let s = Settings::parse("sidebar=1\npin_opacity=61\nui_size=500");
         assert!(!s.text().contains("sidebar="));
-        assert_eq!((s.pin_opacity, s.ui_size), (60, 150));
+        assert_eq!(s.ui_size, 150);
         assert_eq!(s.default_zoom, DefaultZoom::Page);
         assert!(s.pdf_side.edge);
         assert_eq!(stepped(-1, 50, 90), 50);
         assert_eq!(stepped(98, 50, 150), 100);
-        for opacity in (50..=100).step_by(5) {
-            for size in (50..=150).step_by(5) {
-                let s = Settings { pin_opacity: opacity, ui_size: size, ..Settings::default() };
-                assert_eq!(Settings::parse(&s.text()), s);
-            }
+        for size in (50..=150).step_by(5) {
+            let s = Settings { ui_size: size, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.text()), s);
         }
     }
 
     #[test]
     fn round_trip_and_bad_values() {
         for zoom in [Zoom::Width, Zoom::Page, Zoom::Fixed(1.0), Zoom::Fixed(1.25)] {
-            let s = Settings { theme: Choice::Oled, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, clean_toolbar: true, default_zoom: DefaultZoom::Last, pin_opacity: 70, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, notes_login: true, ghost: false, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into(), saved: Saved::default() };
+            let s = Settings { theme: Choice::Oled, zoom, night: true, recent: false, pdf_side: Sidebar { enabled: false, edge: false }, image_side: Sidebar { enabled: false, edge: false }, new_windows: false, image_windows: false, default_zoom: DefaultZoom::Last, ui_size: 115, fast_wheel: false, clean_images: true, clean_pdfs: false, notes_login: true, updates: false, update_checked: 1_790_000_000, update_skip: "0.8.0".into(), saved: Saved::default() };
             assert_eq!(Settings::parse(&s.text()), s);
         }
         let t = Settings::parse("theme=purple\nwidth=980\nnoise\nzoom=huge\n");

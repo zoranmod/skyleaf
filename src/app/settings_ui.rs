@@ -33,7 +33,6 @@ pub(super) enum Key {
     CleanImages,
     CleanPdfs,
     NotesLogin,
-    Ghost,
     Night,
     Daily,
 }
@@ -58,14 +57,13 @@ enum Item {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Group { Pdf, Photos, Toolbar, Theme, Zoom, PdfSide, ImageSide, Keys }
+enum Group { Pdf, Photos, Theme, Zoom, PdfSide, ImageSide, Keys }
 
 impl Group {
     fn label(self) -> &'static str {
         match self {
             Self::Pdf => "Open PDFs in",
             Self::Photos => "Open images in",
-            Self::Toolbar => "Clean view controls",
             Self::Theme => "Theme", Self::Zoom => "Default PDF zoom",
             Self::PdfSide => "PDF sidebar", Self::ImageSide => "Image sidebar", Self::Keys => "Show",
         }
@@ -74,11 +72,10 @@ impl Group {
     fn choices(self) -> &'static [&'static str] {
         match self {
             Self::Pdf | Self::Photos => &["New window", "New tab"],
-            Self::Toolbar => &["Top right", "Top edge"],
             Self::Theme => &["System", "Light", "Dark", "OLED"],
             Self::Zoom => &["Fit page", "Fit width", "As last time"],
             Self::PdfSide | Self::ImageSide => &["Edge + F9", "F9 only", "Off"],
-            Self::Keys => &["Files", "Reading", "Editing"],
+            Self::Keys => &["Files", "Reading", "Editing", "Notes"],
         }
     }
 }
@@ -99,7 +96,6 @@ fn item_icon(item: Item) -> &'static str {
         Item::Segment(group, _) => match group {
             Group::Photos => "photo",
             Group::Pdf => "document",
-            Group::Toolbar => "toolbar",
             Group::Theme => "theme",
             Group::Zoom => "fit-page",
             Group::PdfSide | Group::ImageSide => "sidebar",
@@ -112,11 +108,9 @@ fn item_icon(item: Item) -> &'static str {
             Key::Recent => "history",
             Key::FastWheel => "scroll",
             Key::Night => "moon",
-            Key::Ghost => "fade",
             Key::Daily => "daily",
         },
         Item::Slider(Slider::Size, _) => "size",
-        Item::Slider(Slider::Opacity, _) => "opacity",
         Item::DefaultApps => "system",
         Item::Reminders => "pin",
         Item::DataFolder => "open",
@@ -146,17 +140,17 @@ fn shortcut_caps(keys: &'static str, t: &Theme) -> Div {
 
 const ZOOMS: [DefaultZoom; 3] = [DefaultZoom::Page, DefaultZoom::Width, DefaultZoom::Last];
 // The selector is a filter, not a preference. Keep the height steady while browsing.
-const SHORTCUTS: [[(&str, &str); 9]; 3] = [
+const SHORTCUTS: [[(&str, &str); 9]; 4] = [
     [
-        ("Open / Notes / Print", "Ctrl+O / Ctrl+N / Ctrl+P"),
-        ("Save / Save as", "Ctrl+S / F12"),
+        ("Open / New note / Print", "Ctrl+O / Ctrl+N / Ctrl+P"),
+        ("Save / Save a copy", "Ctrl+S / F12"),
         ("Next tab / Close tab", "Ctrl+Tab / Ctrl+W"),
         ("Previous tab", "Ctrl+Shift+Tab"),
-        ("Two side by side", "Ctrl+Shift+S"),
+        ("Two side by side", "Ctrl+\\"),
         ("Sync scroll", "Ctrl+Shift+L"),
-        ("Pin on top", "Ctrl+Shift+T"),
+        ("Pin / Glass", "Ctrl+Shift+T / Ctrl+Shift+O"),
         ("More / Settings", "F10 / Ctrl+,"),
-        ("Dismiss a menu or dialog", "Esc"),
+        ("Show controls / Dismiss", "F6 / Esc"),
     ], [
         ("Find / Go to page", "Ctrl+F / Ctrl+G"),
         ("Next match / Previous match", "F3 / Shift+F3"),
@@ -166,7 +160,7 @@ const SHORTCUTS: [[(&str, &str); 9]; 3] = [
         ("First page / Last page", "Home / End"),
         ("Sidebar", "F9"),
         ("Night pages", "Ctrl+I"),
-        ("Clean view", "Ctrl+Shift+F"),
+        (crate::one_app::FIT_LABEL, "Ctrl+Shift+F"),
     ], [
         ("Rotate right / Rotate left", "Ctrl+R / Ctrl+Shift+R"),
         ("Previous photo / Next photo", "← / →"),
@@ -177,6 +171,16 @@ const SHORTCUTS: [[(&str, &str); 9]; 3] = [
         ("Cut / Paste in a form", "Ctrl+X / Ctrl+V"),
         ("Undo / Redo in a form", "Ctrl+Z / Ctrl+Y"),
         ("Save rotation / Export PNG", "Ctrl+S / F12"),
+    ], [
+        ("New note", "Ctrl+N"),
+        ("Find a note", "Ctrl+Shift+P"),
+        ("Find in this note", "Ctrl+F"),
+        ("Save now / Save a copy", "Ctrl+S / Ctrl+Shift+S"),
+        ("Move tab to new window", "Ctrl+Shift+N"),
+        ("Toggle checklist", "Ctrl+Enter"),
+        ("Voice typing", "Win+H"),
+        ("Text size / Reset", "Ctrl+± / Ctrl+0"),
+        (crate::one_app::FIT_LABEL, "Ctrl+Shift+F"),
     ],
 ];
 
@@ -185,20 +189,18 @@ const KNOB_PAD: f32 = 9.0;
 const RUN: f32 = TRACK - 2.0 * KNOB_PAD;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Slider { Size, Opacity }
+enum Slider { Size }
 
 impl Slider {
     fn bounds(self) -> (f32, f32) {
         match self {
             Self::Size => (slider::MIN, slider::MAX),
-            Self::Opacity => (50., 100.),
         }
     }
 
     fn value(self, snap: &Snap) -> u8 {
         match self {
             Self::Size => snap.size,
-            Self::Opacity => snap.opacity,
         }
     }
 
@@ -206,7 +208,6 @@ impl Slider {
         let start = W - PAD - 1.0 - 12.0 - TRACK + KNOB_PAD;
         let fraction = ((x - start) / RUN).clamp(0.0, 1.0);
         match self {
-            Self::Opacity => crate::settings::opacity_at(fraction),
             Self::Size => crate::settings::stepped((slider::MIN + fraction * (slider::MAX - slider::MIN)).round() as i32,
                 slider::MIN as u8, slider::MAX as u8),
         }
@@ -251,12 +252,8 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
         1 => vec![
             vec![Item::Segment(Group::Zoom, 0), Item::Switch(Key::FastWheel)],
             vec![Item::Segment(Group::PdfSide, 0), Item::Segment(Group::ImageSide, 0)],
-            vec![Item::Segment(Group::Toolbar, 0)],
         ],
-        2 => vec![
-            vec![Item::Segment(Group::Theme, 0), Item::Slider(Slider::Size, 0), Item::Switch(Key::Night)],
-            vec![Item::Switch(Key::Ghost), Item::Slider(Slider::Opacity, 0)],
-        ],
+        2 => vec![vec![Item::Segment(Group::Theme, 0), Item::Slider(Slider::Size, 0), Item::Switch(Key::Night)]],
         SHORTCUTS_TAB => vec![std::iter::once(Item::Segment(Group::Keys, 0))
             .chain((0..SHORTCUTS[0].len()).map(Item::Shortcut)).collect()],
         _ => vec![vec![Item::Switch(Key::Daily)], vec![Item::DataFolder], vec![Item::Source, Item::License, Item::Log]],
@@ -279,8 +276,8 @@ fn card_index(tab: usize, item: Item) -> Option<usize> {
 
 const DESCRIPTIONS: [&str; 5] = [
     "Choose where files open and how Skyleaf starts.",
-    "Set zoom, navigation and clean view controls.",
-    "Choose colours, control size and window opacity.",
+    "Set zoom, navigation and thumbnails.",
+    "Choose colours and control size.",
     "Choose a category to see its keyboard shortcuts.",
     "PDFs, photos and notes",
 ];
@@ -291,14 +288,12 @@ struct Snap {
     choice: Choice,
     windows: bool,
     images: bool,
-    toolbar: bool,
     zoom: DefaultZoom,
     pdf_side: usize,
     image_side: usize,
-    opacity: u8,
     size: u8,
     last_check: u64,
-    flags: [(Key, bool); 8],
+    flags: [(Key, bool); 7],
 }
 
 pub(super) struct SettingsWindow {
@@ -338,7 +333,7 @@ fn stand_over(window: &Window, pinned: bool) {
 impl Reader {
     /// Opens Settings (or brings it to the front): centred on this window, on glass taken
     /// before it shows.
-    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_settings(cx);
         self.close_menus();
         if let Some(h) = self.settings_window
@@ -385,7 +380,7 @@ impl Reader {
         }
     }
 
-    /// The menu, grip and keyboard share the same change and persistence
+    /// The menu and keyboard share the same change and persistence
     /// path as Settings. Only these entry points need a reader notification.
     pub(super) fn toggle_setting(&mut self, key: Key, cx: &mut Context<Self>) {
         if !self.apply_setting(Item::Switch(key), cx) {
@@ -395,7 +390,6 @@ impl Reader {
         let on = self.setting_on(key);
         let label = match key {
             Key::Night => if on { "Night pages on" } else { "Night pages off" },
-            Key::Ghost => if on { "Pinned window fades" } else { "Pinned window stays opaque" },
             // (the others are only in Settings, which says "Saved" itself)
             _ => return,
         };
@@ -423,14 +417,6 @@ impl Reader {
                 }
                 self.settings.notes_login = on;
             }
-            Item::Switch(Key::Ghost) => {
-                self.settings.ghost = !self.settings.ghost;
-                // Older builds allowed a 100% fade. Give the switch a visible effect.
-                if self.settings.ghost && self.settings.pin_opacity == 100 {
-                    self.settings.pin_opacity = crate::settings::Settings::default().pin_opacity;
-                }
-                self.sync_pin_fade(cx);
-            }
             Item::Switch(Key::Night) => {
                 self.settings.night = !self.settings.night;
                 self.drop_thumbs();
@@ -438,10 +424,6 @@ impl Reader {
             Item::Switch(Key::Daily) => self.settings.updates = !self.settings.updates,
             Item::Segment(Group::Pdf, n) => self.settings.new_windows = n == 0,
             Item::Segment(Group::Photos, n) => self.settings.image_windows = n == 0,
-            Item::Segment(Group::Toolbar, n) => {
-                self.settings.clean_toolbar = n == 1;
-                self.grip = false;
-            }
             Item::Segment(Group::Zoom, n) => {
                 self.settings.default_zoom = ZOOMS[n];
                 if !self.clean && self.t.doc.is_some() && ZOOMS[n] != DefaultZoom::Last {
@@ -454,7 +436,6 @@ impl Reader {
                     enabled: n != 2, edge: n == 0,
                 });
             }
-            Item::Slider(Slider::Opacity, n) => self.apply_pin_opacity(n, cx),
             Item::Slider(Slider::Size, n) => self.settings.ui_size = n,
             Item::Segment(Group::Theme, n) => {
                 self.settings.theme = THEMES[n];
@@ -474,11 +455,11 @@ impl Reader {
     }
 
     fn settings_snap(&self) -> Snap {
-        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::NotesLogin, Key::Ghost, Key::Night, Key::Daily];
+        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::NotesLogin, Key::Night, Key::Daily];
         Snap { kind: theme::kind_for(self.settings.theme, self.system_light), choice: self.settings.theme,
-            windows: self.settings.new_windows, images: self.settings.image_windows, toolbar: self.settings.clean_toolbar,
+            windows: self.settings.new_windows, images: self.settings.image_windows,
             zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
-            opacity: self.saved_pin_percent(), size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
+            size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
     }
 
     fn setting_on(&self, key: Key) -> bool {
@@ -488,7 +469,6 @@ impl Reader {
             Key::CleanImages => self.settings.clean_images,
             Key::CleanPdfs => self.settings.clean_pdfs,
             Key::NotesLogin => self.settings.notes_login,
-            Key::Ghost => self.settings.ghost,
             Key::Night => self.settings.night,
             Key::Daily => self.settings.updates,
         }
@@ -500,7 +480,6 @@ impl Snap {
         match group {
             Group::Pdf => usize::from(!self.windows),
             Group::Photos => usize::from(!self.images),
-            Group::Toolbar => usize::from(self.toolbar),
             Group::Theme => THEMES.iter().position(|&c| c == self.choice).unwrap_or(0),
             Group::Zoom => ZOOMS.iter().position(|&z| z == self.zoom).unwrap_or(0),
             Group::PdfSide => self.pdf_side,
@@ -1001,10 +980,9 @@ impl Render for SettingsWindow {
                             let (title, sub): (&str, &str) = match key {
                                 Key::Recent => ("Show recent files", "Keep a list on the start screen"),
                                 Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
-                                Key::CleanImages => ("Open images in clean view", "Show just the photo, without the title bar"),
+                                Key::CleanImages => ("Fit window to photos", "Keep the window shaped like the photo"),
                                 Key::NotesLogin => ("Bring notes back at sign-in", "All of them, as you left them"),
-                                Key::CleanPdfs => ("Open PDFs in clean view", "Show just the pages, without the title bar"),
-                                Key::Ghost => ("Fade when pinned", "Lower opacity when the pointer leaves"),
+                                Key::CleanPdfs => ("Fit window to PDFs", "Keep the window shaped like the page"),
                                 Key::Night => ("Night pages", "Darken PDFs on screen only"),
                                 Key::Daily => ("Check for updates daily", ""),
                             };
@@ -1046,8 +1024,7 @@ impl Render for SettingsWindow {
                             let detail = match group {
                                 Group::Photos => Some(if compact { "JPG, PNG and more" } else { "JPG, PNG, WebP and more" }),
                                 Group::Pdf => Some("Documents and forms"),
-                                Group::Toolbar => Some(if snap.toolbar { "Full toolbar on hover" } else { "Compact on hover" }),
-                                Group::Zoom => Some("In normal view"),
+                                Group::Zoom => Some("When opening PDFs"),
                                 Group::PdfSide => Some("Pages and contents"),
                                 Group::ImageSide => Some("Folder thumbnails"),
                                 Group::Theme => Some(match snap.choice {
@@ -1062,9 +1039,7 @@ impl Render for SettingsWindow {
                         }
                         Item::Slider(which, _) => {
                             let (name, title, detail) = match which {
-                                Slider::Size => ("menu-size", "Control size", "Menus and toolbars"),
-                                Slider::Opacity => ("pin-opacity", "Pinned opacity",
-                                    if on(Key::Ghost) { "When faded" } else { "Lower to enable fade" }),
+                                Slider::Size => ("menu-size", "Control size", "Menus and window controls"),
                             };
                             let value = self.dragging.filter(|(active, _)| *active == which)
                                 .map_or_else(|| which.value(&self.snap), |(_, n)| n);
@@ -1136,6 +1111,24 @@ impl Render for SettingsWindow {
             body.push(card(rows).into_any_element());
         }
 
+        if self.tab == 2 {
+            let scale = f32::from(self.dragging.map_or(snap.size, |(_, n)| n)) / 100.;
+            let sample = |name| div().size(px((32. * scale).max(24.))).flex().items_center().justify_center()
+                .child(icon(name, (17. * scale).max(12.), t.text));
+            let width = (116. * scale).min(if compact { 94. } else { 174. });
+            let track = div().relative().w(px(width)).h(px(32.)).mx(px(10.))
+                .child(div().absolute().top(px(14.5)).w_full().h(px(3.)).rounded(px(2.)).bg(t.stroke2))
+                .child(div().absolute().top(px(14.5)).w(px(width * 0.75)).h(px(3.)).rounded(px(2.)).bg(t.lit))
+                .child(super::opacity::slider_knob(width * 0.75, 16., &t));
+            body.push(card(vec![
+                div().p(px(16.)).flex().items_center().gap(px(10.))
+                    .child(super::logo(18.))
+                    .child(div().text_color(t.text).font_weight(FontWeight::SEMIBOLD).child("Control preview"))
+                    .into_any_element(),
+                div().h(px(80.)).flex().items_center().justify_center().overflow_hidden()
+                    .child(sample("plus")).child(sample("pin")).child(track).into_any_element()
+            ]).into_any_element());
+        }
         // One scroll child per note keeps Tab navigation and Page Down usable
         // even when the list is taller than the entire Settings window.
         if self.tab == 0 {
@@ -1214,7 +1207,7 @@ impl Render for SettingsWindow {
                         0 if self.general.reminders.is_some() => "Notes open in the background.",
                         0 => "Files opened together share a window.",
                         1 => if compact { "Drag a photo to move. Shift+drag pans." }
-                        else { "In clean view, drag to move a photo. Shift+drag pans." },
+                        else { "Drag a fitted photo to move the window. Shift+drag pans." },
                         2 if narrow => "Document zoom stays the same.",
                         2 => "Control size leaves document zoom unchanged.",
                         SHORTCUTS_TAB if height < H => "Use Page Up and Page Down to scroll.",
@@ -1261,18 +1254,16 @@ mod tests {
     }
 
     #[test]
-    fn opacity_mouse_and_keyboard_share_all_stops() {
+    fn control_size_mouse_and_keyboard_share_all_stops() {
         let start = W - PAD - 1. - 12. - TRACK + KNOB_PAD;
-        let opacity = Slider::Opacity;
-        assert_eq!(opacity.at(0.), 50);
-        assert_eq!(opacity.at(W), 100);
-        assert_eq!(opacity.key(75, "end"), 100);
-        assert_eq!(opacity.key(75, "home"), 50);
-        for i in 0..=10 {
-            let n = opacity.at(start + RUN * i as f32 / 10.);
+        let size = Slider::Size;
+        assert_eq!(size.key(75, "end"), 150);
+        assert_eq!(size.key(75, "home"), 50);
+        for i in 0..=20 {
+            let n = size.at(start + RUN * i as f32 / 20.);
             assert_eq!(n, 50 + i * 5);
-            assert_eq!(opacity.key(n, "left"), (n - 5).max(50));
-            assert_eq!(opacity.key(n, "right"), (n + 5).min(100));
+            assert_eq!(size.key(n, "left"), (n - 5).max(50));
+            assert_eq!(size.key(n, "right"), (n + 5).min(150));
         }
     }
 

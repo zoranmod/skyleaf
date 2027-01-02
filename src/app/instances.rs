@@ -52,13 +52,19 @@ pub fn listen_theme(cx: &mut App) {
     .detach();
 }
 
-pub fn take_request(path: crate::ipc::Request, cx: &mut App) {
+pub fn take_request(request: crate::ipc::Request, cx: &mut App) {
+    let path = match request {
+        crate::ipc::Request::Activate => None,
+        crate::ipc::Request::File(path) => Some(path),
+        _ => return,
+    };
     let Some(window) = front(cx) else {
         open_window(path, None, cx);
         return;
     };
     let _ = window.update(cx, |r, window, cx| {
         if !path.is_some_and(|p| r.open(p, cx)) {
+            tray::restore(r.hwnd);
             window.activate_window();
         }
         cx.notify();
@@ -73,6 +79,10 @@ pub fn finished(cx: &App) -> bool {
 /// A window of its own for `path` in this process. If Windows refuses it, the file opens in a
 /// tab of `from`.
 pub(super) fn open_window(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reader>>, cx: &mut App) {
+    open_at(path, from, None, cx);
+}
+
+pub(super) fn open_at(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reader>>, transfer: Option<tabs::Transfer>, cx: &mut App) {
     COMING.set(COMING.get() + 1);
     let settings = Settings::load();
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
@@ -91,9 +101,14 @@ pub(super) fn open_window(path: Option<PathBuf>, from: Option<gpui::WeakEntity<R
         }
         let _ = cx.update(|cx| {
             COMING.set(COMING.get().saturating_sub(1));
-            match new_window(cx, worker, first_photo, path.clone(), settings, None) {
+            let origin = transfer.as_ref().and_then(|t| t.origin);
+            match create(cx, worker, first_photo, path.clone(), settings, None, origin) {
                 Some(window) => {
-                    let _ = window.update(cx, |_, w, _| w.activate_window());
+                    let _ = window.update(cx, |r, w, cx| {
+                        r.chrome.transfer = transfer;
+                        w.activate_window();
+                        cx.notify();
+                    });
                 }
                 None => {
                     let shown = from.zip(path).and_then(|(r, p)| r.update(cx, |r, cx| {
@@ -138,25 +153,35 @@ pub(crate) fn work_area() -> Option<(f32, f32, f32, f32)> {
 /// The start screen's window (logical px): room for its recent files.
 const START: (f32, f32) = (920.0, 720.0);
 
+/// Only the initial, unsnapped sheet needs room on the monitor for the two
+/// external rows. Its entire client area still belongs to the document.
+pub(super) fn first_sheet_height(work_height: f32, ui_size: u8) -> f32 {
+    let (title, foot) = crate::one_app::heights(ui_size);
+    // A gap at each edge and room for the native resize border.
+    (work_height.floor() - 2. * (title.max(foot) as f32 + 12.)).max(sidebar::MIN_HEIGHT)
+}
+
 pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
+    create(cx, worker, first_photo, path, settings, print_paths, None)
+}
+
+fn create(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings,
+          print_paths: Option<Vec<PathBuf>>, origin: Option<(i32, i32)>) -> Option<gpui::WindowHandle<Reader>> {
     use gpui::{TitlebarOptions, WindowOptions};
     let print_only = print_paths.is_some();
     // WIC knows the dimensions before it decodes the preview. PDFium will
     // usually have sent the first page sizes by now too. Never wait for either.
     let positions = if print_only { Positions::default() } else { Positions::load() };
-    let client_origin = if print_only { None } else { placement::load() };
+    let client_origin = if print_only { None } else { origin.or_else(placement::load) };
     let monitor = placement::work(client_origin);
     let work = monitor.map(|m| m.0).or_else(work_area);
     let mut first_pdf = None;
     let mut sized = false;
-    let mut short = false;
-    let mut compact = false;
     let (mut width, mut height) = (980.0, 1000.0);
-    let start_clean = !print_only && settings.start_clean(path.as_deref());
     if !print_only && let Some((_, _, ww, wh)) = work {
-        let h = wh.round().max(320.0);
-        (width, height) = ((h * 0.82).round().clamp(420.0, (ww * 0.9).max(420.0)), h);
-        if !start_clean && let Some(path) = path.as_ref() {
+        let h = if path.is_some() { first_sheet_height(wh, settings.ui_size) } else { wh };
+        (width, height) = ((h * 0.82).round().min(ww * 0.92).max(sidebar::MIN_WIDTH), h);
+        if let Some(path) = path.as_ref() {
             let mut turn = positions.rot(path);
             let content = if let Some(photos) = &first_photo {
                 photos.first_size().map(|(size, stamp)| {
@@ -171,16 +196,14 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
                 }
             };
             let scale = monitor.map_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96., |m| m.1);
-            if let Some(size) = content.and_then(|c| c.opening_size(h, scale, turn, Reader::title_height(settings.ui_size), 0.)) {
-                (width, height) = (size.width.min(ww * 0.92).max(420.), size.short_height.unwrap_or(h));
-                short = size.short_height.is_some();
+            if let Some(size) = content.and_then(|c| c.opening_size(ww, h, scale, turn, 0.)) {
+                (width, height) = (size.width, size.height);
                 sized = true;
             }
         }
         // nothing to show yet but a few lines: not a window of the screen's whole height
         if path.is_none() || matches!(first_pdf, Some(Msg::OpenFailed { .. })) {
             (width, height) = (START.0.min(ww * 0.92), START.1.min(h));
-            (short, compact) = (true, true);
         }
     }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(width), px(height)) };
@@ -190,16 +213,19 @@ pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo
     };
     // (it opens as a window, never maximized: a maximized window showed pages full-screen and
     // enlarged; the user maximizes it when they want to)
-    let wait_for_content = start_clean && path.is_some();
-    let opening = Opening { path, settings, print_paths, positions, first_pdf, sized, compact, origin: client_origin };
+    let wait_for_content = !print_only && path.is_some();
+    let opening = Opening { path, settings, print_paths, positions, first_pdf, sized, origin: client_origin };
     let handle = cx
         .open_window(
             WindowOptions {
                 windows_wait_for_content: wait_for_content,
-                windows_work_area_fit: (!print_only).then_some(gpui::WindowsWorkAreaFit { client_origin, full_height: !short, max_width: 0.92 }),
+                // The content is already fitted to 92% of the work width. This
+                // outer-width cap must leave room for the invisible resize edges.
+                windows_work_area_fit: (!print_only).then_some(gpui::WindowsWorkAreaFit { client_origin, full_height: false, max_width: 1. }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some(if print_only { "Print with Skyleaf" } else { "Skyleaf" }.into()), appears_transparent: true, ..Default::default() }),
-                window_min_size: Some(size(px(420.0), px(320.0))),
+                window_min_size: Some(if print_only { size(px(420.), px(320.)) }
+                    else { size(px(sidebar::MIN_WIDTH), px(sidebar::MIN_HEIGHT)) }),
                 app_id: Some("Skyleaf".into()),
                 ..Default::default()
             },

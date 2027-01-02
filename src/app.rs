@@ -29,7 +29,7 @@ use crate::{backdrop, dialog, icons, print, trace};
 actions!(
     skyleaf,
     [
-        Open, NewNote, Print, AddText, ZoomIn, ZoomOut, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
+        Open, NewNote, FindNote, Print, AddText, ZoomIn, ZoomOut, ActualSize, FitPage, PageDown, PageUp, LineDown, LineUp, LineLeft,
         LineRight, Top, Bottom, Find, FindNext, FindPrev, CloseFind, CopyText, SelectAllText,
         GoToPage, NextTab, PrevTab, CloseTab, ToggleSplit, ToggleSync, RotateRight, RotateLeft, ToggleNight, Save, SaveAs,
         FormCopy, FormCut, FormPaste, FormSelectAll, FormUndo, FormRedo, PrintGo, PrintPrev, PrintNext, PrintFirst,
@@ -38,7 +38,18 @@ actions!(
     ]
 );
 
+actions!(skyleaf, [StepGlass, FocusGlass, DetachTab]);
+
+pub(crate) fn launch_settings() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe).arg("--settings").spawn()
+        .map(drop).map_err(|e| format!("Couldn’t open Settings.\n\n{e}"))
+}
+
 mod card;
+mod chrome;
+use crate::notes::viewer_tray as tray;
+pub(crate) use clean::paper_window::arranged;
 mod clean;
 mod doc_cards;
 mod find;
@@ -79,7 +90,6 @@ use forms_ui::AskSave;
 use instances::{open_window, other_windows, readers, work_area};
 use photo_files::PhotoTab;
 use print_dialog::PrintDialog;
-use side_panel::SIDE_W;
 use updates::UpdateCard;
 use welcome::RecentFile;
 use widgets::*;
@@ -422,9 +432,6 @@ pub struct Reader {
     print_shown: bool,
     /// The window has not yet been fitted to the first document's page (once, until sized by the user).
     size_to_doc: bool,
-    /// The window opened small (the start screen, or a password to ask for): its first document
-    /// takes the screen's height.
-    compact: bool,
     /// The corner it opened at (where a window was last put), and when it was last in front.
     first_origin: Option<(i32, i32)>,
     last_active: Instant,
@@ -452,10 +459,8 @@ pub struct Reader {
     toast_error: bool,
     toast_id: u64,
     rotation_hint: Option<u64>,
-    /// The grip and the scrollbar at the pointer, and the document whose scroll line is lingering.
+    /// Fit the native frame to the sheet. Commands are independent of geometry.
     clean: bool,
-    grip: bool,
-    clean_dock: bool,
     bar_near: Option<usize>,
     bar_until: Option<(u64, Instant)>,
     /// The scroll bar under the pointer (its thumb widens, Sky design section 6).
@@ -471,10 +476,9 @@ pub struct Reader {
     /// Pinned above other windows; the window's see-through amount (255 solid); the pointer
     /// watch running.
     pinned: bool,
-    opacity: Option<opacity::Popup>,
+    chrome: chrome::Chrome,
     alpha: u8,
     owns_layer: bool,
-    watching: bool,
     /// Exists only while the pages panel wants a separate native window.
     flyout: Option<Rc<flyout::FlyoutSession>>,
     /// Clean view's way in and out: the window wrapping round the paper (or letting go), the
@@ -499,6 +503,7 @@ pub struct Reader {
     /// When the wheel last turned by less than a notch (a touchpad, or a wheel that turns freely).
     wheel_fine: Option<Instant>,
     paper_window: Option<clean::PaperWindow>,
+    first_placement: Option<clean::PaperWindow>,
     /// A clean window's zoom under way: its picture stretched in a layered window over it.
     zoom_cover: Option<clean::ZoomCover>,
     /// The drawn glass of the floating panels open now, taken as each opened (by panel), and
@@ -578,7 +583,7 @@ pub struct Reader {
     /// The list of tabs that don't fit in the title bar.
     tab_menu: bool,
     /// The find bar moved to the left, off a hit at the top of the document.
-    find_left: bool,
+    find_above: bool,
     /// Which of the find, page, password and page-range fields has the keyboard.
     field_on: [bool; 4],
     /// The open menu's keyboard: what holds it, and the item it is on.
@@ -623,13 +628,18 @@ struct Opening {
     positions: Positions,
     first_pdf: Option<Msg>,
     sized: bool,
-    compact: bool,
     origin: Option<(i32, i32)>,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        tray::forget(self.hwnd);
+    }
 }
 
 impl Reader {
     fn new(window: &mut Window, cx: &mut Context<Self>, worker: Worker, first_photo: Option<crate::photo::Worker>, opening: Opening) -> Self {
-        let Opening { path, settings, print_paths, positions, first_pdf, sized, compact, origin } = opening;
+        let Opening { path, settings, print_paths, positions, first_pdf, sized, origin } = opening;
         let print_only = print_paths.is_some();
         let clean_start = !print_only && settings.start_clean(path.as_deref());
         let focus = cx.focus_handle();
@@ -671,8 +681,8 @@ impl Reader {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.last_active = Instant::now();
+                if this.settings_window.is_some() { cx.notify(); }
             } else if !this.print_only {
-                this.close_opacity(cx);
                 // (Windows can end Skyleaf without closing its windows, when it restarts)
                 this.save_places();
             }
@@ -720,7 +730,6 @@ impl Reader {
             opened_size: (initial.width.into(), initial.height.into()),
             print_shown: false,
             size_to_doc: !print_only && !sized,
-            compact,
             first_origin: origin,
             last_active: Instant::now(),
             focus,
@@ -755,6 +764,7 @@ impl Reader {
             painted: Default::default(),
             wheel_fine: None,
             paper_window: None,
+            first_placement: None,
             zoom_cover: None,
             backdrops: Default::default(),
             backdrops_shown: Default::default(),
@@ -762,7 +772,7 @@ impl Reader {
             settings_window: None,
             presented_file: None,
             opening_paper: None,
-            presentation_held: clean_start && opening.is_some(),
+            presentation_held: !print_only && opening.is_some(),
             paper_unavailable: false,
             clean_shape: None,
             clean_zone: false,
@@ -773,8 +783,6 @@ impl Reader {
             clean_work_height: 0,
             before_clean: None,
             clean: clean_start,
-            grip: false,
-            clean_dock: false,
             bar_near: None,
             bar_until: None,
             bar_hover: None,
@@ -785,10 +793,9 @@ impl Reader {
             sidebar_t: 0.0,
             sidebar_step: None,
             pinned: false,
-            opacity: None,
+            chrome: chrome::Chrome::new(),
             alpha: 255,
             owns_layer: false,
-            watching: false,
             flyout: None,
             printing: false,
             printing_doc: None,
@@ -825,7 +832,7 @@ impl Reader {
             more: false,
             more_closed: None,
             tab_menu: false,
-            find_left: false,
+            find_above: false,
             field_on: [false; 4],
             menu_focus: cx.focus_handle(),
             menu_key: None,
@@ -1007,10 +1014,6 @@ impl Reader {
             self.applied = None;
         }
         self.recent_dirty |= self.settings.recent != old.recent;
-        self.grip &= self.settings.clean_toolbar == old.clean_toolbar;
-        if self.settings.ghost != old.ghost {
-            self.sync_pin_fade(cx);
-        }
         cx.notify();
     }
 
@@ -1047,14 +1050,19 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_request(crate::ipc::NEW_NOTE, window, cx);
+    }
+
+    fn note_request(&mut self, verb: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.clean_controls_blocked() || self.print_only { return; }
         if self.menu_open() {
             self.close_menus();
             window.focus(&self.focus);
             cx.notify();
         }
-        if let Err(error) = crate::notes::launch(None) {
-            self.show_error(error, cx);
+        let result = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(verb).spawn());
+        if let Err(error) = result {
+            self.show_error(format!("Couldn’t open Notes.\n\n{error}"), cx);
         }
     }
 
@@ -1199,8 +1207,6 @@ impl Reader {
         } else if self.menu_open() {
             self.close_menus();
             cx.notify();
-        } else if self.opacity.is_some() {
-            self.close_opacity(cx);
         } else if self.t.form_focus.is_some() {
             self.form_leave(cx);
         } else if self.t.page_edit {
@@ -1211,8 +1217,8 @@ impl Reader {
             self.close_find(window, cx);
         } else if self.t.selection.take().is_some() {
             cx.notify();
-        } else if self.clean {
-            self.toggle_clean(cx);
+        } else {
+            if let Some(rails) = self.chrome.rails.as_mut() { rails.hide(); }
         }
     }
 
@@ -1260,6 +1266,8 @@ impl Reader {
         self.close_menus();
         let owner = hwnd.0 as isize;
         self.asking = true;
+        self.release_alpha();
+        cx.notify();
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(dialog::open_file(owner));
@@ -1432,6 +1440,7 @@ impl Render for Reader {
         }
         let vp = window.viewport_size();
         self.scale = window.scale_factor();
+        self.process_rails(window, cx);
         let top_this_frame = self.top_h();
         let (ww, wh) = (f32::from(vp.width), (f32::from(vp.height) - top_this_frame).max(1.0));
         self.win = (ww, wh);
@@ -1482,7 +1491,6 @@ impl Render for Reader {
             self.sync_flyout(window, cx);
         }
         // (the shift for this frame is worked out from where the pages land in it)
-        self.watch_pointer(cx);
         let mut want = vec![];
         let (pages, bar, visible_tiles) = self.prepare(window, &mut want);
         self.evict_thumbs(window, cx);
@@ -1565,21 +1573,19 @@ impl Render for Reader {
             _ => panes = panes.child(live),
         }
 
-        let title = if !self.clean {
-            Some(self.title_bar(&t, window, cx).into_any_element())
-        } else if top_this_frame > 0.0 {
-            // The first document frame supplies the normal anchor for Start in clean view.
-            Some(div().h(px(top_this_frame)).flex_none().into_any_element())
-        } else { None };
+        self.update_rails(&t);
+        let title = (top_this_frame > 0.0).then(|| self.title_bar(&t, window, cx).into_any_element());
         let modal = self.modal_open();
         let root = div().id("root").key_context(if modal { "ReaderDialog" } else { "Reader" })
             .on_action(cx.listener(|this, _: &Open, w, cx| this.ask_open(w, cx)))
             .on_action(cx.listener(|this, _: &NewNote, w, cx| this.new_note(w, cx)))
+            .on_action(cx.listener(|this, _: &FindNote, w, cx| this.note_request(crate::ipc::FIND_NOTE, w, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| {
-                if this.tabs.len() > 1 {
+                if this.tabs.len() > 1 || this.document_sheet() {
                     this.request_close_tab(this.cur, cx);
                 } else if this.request_close_window(cx) { w.remove_window(); }
             }))
+            .on_action(cx.listener(|this, _: &DetachTab, _, cx| this.detach_current(cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                 this.switch_to((this.cur + 1) % this.tabs.len(), cx);
             }))
@@ -1605,12 +1611,16 @@ impl Render for Reader {
             return root.size_full().child(div().size_full().track_focus(&self.focus)
                 .when(self.t.photo.is_some(), |d| d.key_context("Doc")));
         }
+        let root = root
+            .on_action(cx.listener(|r, _: &StepGlass, _, cx| r.step_glass(cx)))
+            .on_action(cx.listener(|r, _: &FocusGlass, _, _| r.reveal_chrome()));
+        let ground = t.bg;
         root
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(t.bg)
+            .bg(ground)
             .font_family(UI_FONT)
             .text_color(t.text)
             .text_size(px(13.0))
@@ -1666,7 +1676,7 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &input::SubmitBack, w, cx| this.on_submit(true, w, cx)))
             .on_mouse_move(cx.listener(Self::on_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
-            .when(self.clean || matches!(self.drag, Some(Drag::Thumb { .. })), |d| {
+            .when(matches!(self.drag, Some(Drag::Thumb { .. })), |d| {
                 d.on_mouse_up_out(MouseButton::Left, cx.listener(|r, ev, w, cx| {
                     if matches!(r.drag, Some(Drag::Thumb { .. })) {
                         r.on_up(ev, w, cx);
@@ -1675,11 +1685,8 @@ impl Render for Reader {
             })
             .children(title)
             .child(panes)
-            .when(self.clean && (self.clean_home() || self.grip || self.more) && !self.clean_controls_blocked()
-                && (!self.t.find.open || self.grip_button_rows() == 0 || self.win.1 >= self.grip_bottom() + 88.0), |d| d.child(self.clean_grip(&t, cx)))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
-            .when(self.opacity.is_some() && !self.menu_open() && !self.clean_controls_blocked(), |d| d.child(self.opacity_pill(&t, cx)))
-            .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !self.clean && !modal),
+            .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !modal),
                 |d| d.child(self.popup_menu(&t, cx)))
             .children(self.print_overlay(&t, window, cx))
             .children(self.note_overlay(&t, window, cx))

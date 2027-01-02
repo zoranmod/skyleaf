@@ -1,4 +1,5 @@
-//! One notification icon for the note UI thread, independent of the reader.
+//! One notification icon per UI thread. Notes register on launch. The viewer
+//! registers only while it has hidden windows and shares the same native menu.
 //! The owner is a hidden top-level window so it receives TaskbarCreated when
 //! Explorer restarts. Notes never hide to an unregistered icon.
 use super::*;
@@ -19,6 +20,7 @@ pub(super) const FIRST_NOTE: usize = 10_000;
 #[derive(Clone, Copy)]
 struct Tray {
     hwnd: HWND,
+    viewer: bool,
     icon: HICON,
     created: u32,
     registered: bool,
@@ -30,31 +32,40 @@ thread_local! {
     static TRAY:Cell<Option<Tray>>=const {Cell::new(None)};
     static CURRENT:Cell<HWND>=const {Cell::new(HWND(std::ptr::null_mut()))};
     static BUSY:Cell<bool>=const {Cell::new(false)};
-    static MENU:RefCell<Option<Rc<Note>>>=const {RefCell::new(None)};
 }
 
 pub(super) fn focused(hwnd: HWND) {
     CURRENT.set(hwnd);
 }
 
+pub(super) fn current() -> Option<Rc<Note>> {
+    let notes = all();
+    let available = |note: &&Rc<Note>| note.active_tab() && !note.modal.get();
+    notes.iter().rev().filter(available).find(|n| n.hwnd == CURRENT.get())
+        .or_else(|| notes.iter().rev().find(available)).cloned()
+}
+
 pub(super) fn active() -> bool {
     TRAY.get().is_some_and(|t| t.registered)
 }
 
-fn simulate() -> bool {
+pub(super) fn simulate() -> bool {
     cfg!(any(test, feature = "test-harness"))
         && std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
-        && std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("simulate")
+        && (std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("simulate")
+            || (std::env::var("SKYLEAF_NO_TRAY").as_deref() == Ok("1")
+                && std::env::var("SKYLEAF_TEST_TRAY").as_deref() == Ok("1")))
 }
 
 pub(super) fn init(icon: HICON) -> bool {
+    register_icon(icon, false)
+}
+
+pub(super) fn register_icon(icon: HICON, viewer: bool) -> bool {
     if TRAY.get().is_some() {
-        return active();
+        return TRAY.get().is_some_and(|t| t.registered && t.viewer == viewer);
     }
-    if !simulate()
-        && std::env::var("SKYLEAF_NEW_WINDOW").as_deref() == Ok("1")
-        && matches!(std::env::var("SKYLEAF_NO_TRAY").as_deref(), Ok("1" | "simulate"))
-    {
+    if !simulate() && matches!(std::env::var("SKYLEAF_NO_TRAY").as_deref(), Ok("1" | "simulate")) {
         return false;
     }
     unsafe {
@@ -85,10 +96,16 @@ pub(super) fn init(icon: HICON) -> bool {
             let _ = UnregisterClassW(OWNER, Some(instance));
             return false;
         };
-        let tray = Tray { hwnd, icon, created, registered: false, modern: false, attempts: 0 };
+        let tray = Tray { hwnd, viewer, icon, created, registered: false, modern: false, attempts: 0 };
         tray.register();
     }
     active()
+}
+
+pub(super) fn stop_viewer() {
+    if !BUSY.get() && TRAY.get().is_some_and(|t| t.viewer) {
+        shutdown();
+    }
 }
 
 pub(super) fn shutdown() {
@@ -117,7 +134,8 @@ impl Tray {
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             ..Default::default()
         };
-        for (dest, c) in data.szTip.iter_mut().zip("Skyleaf Notes".encode_utf16()) {
+        let label = if self.viewer { "Skyleaf" } else { "Skyleaf Notes" };
+        for (dest, c) in data.szTip.iter_mut().zip(label.encode_utf16()) {
             *dest = c;
         }
         data
@@ -137,14 +155,18 @@ impl Tray {
             // fallback if the shell stays unavailable. No idle polling.
             if self.registered {
                 self.attempts = 0;
-            } else if self.attempts < 4 {
+            } else if !self.viewer && self.attempts < 4 {
                 SetTimer(Some(self.hwnd), RETRY, 1000 << self.attempts, None);
                 self.attempts += 1;
             }
         }
         TRAY.set(Some(self));
-        if self.registered != was_active {
-            taskbar_fallback(!self.registered);
+        if was_active && !self.registered {
+            if self.viewer {
+                viewer_tray::reveal_hidden();
+            } else {
+                reveal_hidden();
+            }
         }
     }
 
@@ -171,6 +193,10 @@ impl Tray {
     }
 
     fn click(self, menu: bool, w: WPARAM) {
+        if self.viewer {
+            viewer_tray::click(self.hwnd, self.point(w), menu);
+            return;
+        }
         let notes = all();
         if let Some(showing) = notes.iter().find(|n| n.modal.get()) {
             // Do not change tabs under a Save As dialog or an unsaved prompt.
@@ -192,6 +218,7 @@ impl Tray {
                 unsafe {
                     if !IsWindowVisible(note.hwnd).as_bool() {
                         let _ = ShowWindow(note.hwnd, SW_SHOWNOACTIVATE);
+                        note.update_rails();
                     }
                 }
             }
@@ -205,16 +232,19 @@ impl Tray {
             let _ = SetWindowPos(self.hwnd, None, pt.x, pt.y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
             let _ = SetForegroundWindow(self.hwnd);
         }
-        MENU.set(Some(current.clone()));
         let selected = current.tray_menu(self.hwnd, pt, &notes);
-        MENU.set(None);
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         }
         // Dispatch only to windows that are still registered after the modal loop.
         let still_open = |target: &Rc<Note>| all().iter().any(|n| Rc::ptr_eq(n, target));
         match selected {
-            NEW | FINDER | RESTORE_NOTES if still_open(current) => {
+            NEW => {
+                if let Err(reason) = requested_blank() {
+                    error(None, &reason);
+                }
+            }
+            FINDER | RESTORE_NOTES if still_open(current) => {
                 current.activate_tab();
                 current.command(selected);
             }
@@ -241,32 +271,14 @@ impl Tray {
     }
 }
 
-/// If the tray goes away, reveal each selected tab and provide a taskbar
-/// button for its group. Never surface the inactive members of a tab group.
-fn taskbar_fallback(show: bool) {
+/// Every selected frame already has a taskbar button when visible. If the
+/// tray disappears, reveal hidden groups without activating inactive tabs.
+fn reveal_hidden() {
     for note in all() {
         unsafe {
-            let h = note.hwnd;
-            let old = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-            let style = if show {
-                (old & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0
-            } else {
-                (old & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0
-            };
-            if old != style {
-                SetWindowLongW(h, GWL_EXSTYLE, style as i32);
-                let _ = SetWindowPos(
-                    h,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                );
-            }
-            if show && note.active_tab() && !IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            if note.active_tab() && !IsWindowVisible(note.hwnd).as_bool() {
+                let _ = ShowWindow(note.hwnd, SW_SHOWNOACTIVATE);
+                note.update_rails();
             }
         }
     }
@@ -285,9 +297,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return LRESULT(0);
             }
             WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => {
-                if let Some(note) = MENU.with_borrow(Clone::clone)
-                    && let Some(result) = note.menu_item_message(msg, w, l)
-                {
+                if let Some(result) = viewer_tray_message(msg, w, l) {
                     return result;
                 }
             }
@@ -301,6 +311,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 if !BUSY.replace(true) {
                     tray.click(open, w);
                     BUSY.set(false);
+                    if tray.viewer {
+                        viewer_tray::finish_menu();
+                    }
                 }
                 return LRESULT(0);
             }

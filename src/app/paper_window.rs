@@ -35,7 +35,7 @@ pub(super) fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
 
 /// Windows 10 1903 added the shell's authoritative Snap query. Keep 1703 loadable:
 /// its restore rectangle differs in size from the live window after Aero Snap.
-pub(in crate::app) fn arranged(hwnd: HWND) -> bool {
+pub(crate) fn arranged(hwnd: HWND) -> bool {
     type Query = unsafe extern "system" fn(HWND) -> BOOL;
     static QUERY: OnceLock<Option<Query>> = OnceLock::new();
     if let Some(query) = QUERY.get_or_init(|| unsafe {
@@ -88,6 +88,7 @@ pub(super) struct Paper {
     /// Uncropped page height divided by width. A page taller than the work area scrolls inside.
     pub ratio: f64,
     pub min_width: i32,
+    pub min_height: i32,
     pub max_width: i32,
     /// Photos keep the entire image inside a floating window at its fit size.
     pub fit_height: bool,
@@ -95,15 +96,15 @@ pub(super) struct Paper {
 
 impl Paper {
     pub(in crate::app) fn limits(self, work: RECT) -> (i32, i32) {
-        let width_limit = self.max_width.min(width(work));
+        let width_limit = self.max_width.max(self.min_width).min(width(work));
         let max = if self.fit_height {
-            width_limit.min((f64::from(height(work)) / self.ratio).round() as i32)
+            width_limit.min(((f64::from(height(work)) / self.ratio).round() as i32).max(self.min_width))
         } else { width_limit }.max(1);
         (self.min_width.clamp(1, max), max)
     }
 
     pub(super) fn height(self, w: i32, work: RECT) -> i32 {
-        ((w as f64 * self.ratio).round() as i32).clamp(1, height(work).max(1))
+        ((w as f64 * self.ratio).round() as i32).max(self.min_height).clamp(1, height(work).max(1))
     }
 
     /// Largest complete page on this monitor, in device pixels. Native photo
@@ -437,7 +438,7 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
 mod tests {
     use super::*;
 
-    const LANDSCAPE: Paper = Paper { ratio: 0.625, min_width: 120, max_width: 4000, fit_height: false };
+    const LANDSCAPE: Paper = Paper { ratio: 0.625, min_width: 120, min_height: 1, max_width: 4000, fit_height: false };
     const WORK: RECT = RECT { left: -1700, top: 40, right: -100, bottom: 1040 };
     const START: RECT = RECT { left: -1300, top: 200, right: -820, bottom: 500 };
 
@@ -459,7 +460,7 @@ mod tests {
     #[test]
     fn opening_keeps_the_requested_corner_until_a_screen_edge() {
         let work = RECT { left: -1600, top: 40, right: 0, bottom: 940 };
-        let photo = Paper { ratio: 0.5, min_width: 1, max_width: 4000, fit_height: true };
+        let photo = Paper { ratio: 0.5, min_width: 1, min_height: 1, max_width: 4000, fit_height: true };
         let anchor = Some((-1400, 190));
         for w in [400, 600, 800] {
             let r = photo.opening(work, Some(w), anchor);
@@ -470,9 +471,20 @@ mod tests {
     }
 
     #[test]
+    fn tiny_and_panoramic_photos_keep_a_usable_window() {
+        let photo = Paper { min_width: 390, min_height: 225, fit_height: true, ..LANDSCAPE };
+        for ratio in [0.01, 0.75, 50.] {
+            let paper = Paper { ratio, ..photo };
+            let r = paper.opening(WORK, Some(16), None);
+            assert_eq!(width(r), 390);
+            assert!((225..=height(WORK)).contains(&height(r)));
+        }
+    }
+
+    #[test]
     fn opening_fits_work_area_and_never_enlarges_photos() {
         let work = RECT { left: -1920, top: 40, right: 0, bottom: 1080 };
-        let page = Paper { ratio: 1.6, min_width: 1, max_width: 20000, fit_height: false };
+        let page = Paper { ratio: 1.6, min_width: 1, min_height: 1, max_width: 20000, fit_height: false };
         let r = page.opening(work, None, None);
         assert_eq!((r.left, r.top, width(r), height(r)), (-1285, 40, 650, 1040));
         let wide = Paper { ratio: 0.25, ..page }.opening(work, None, None);

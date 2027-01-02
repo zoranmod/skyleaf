@@ -2,49 +2,8 @@
 
 use super::*;
 
-pub(super) const SIDE_W: f32 = 168.0;
-/// One small page in the panel: the box it fits in, and the row it takes.
-const THUMB_BOX: (f32, f32) = (112.0, 140.0);
-const THUMB_ROW: f32 = 172.0;
-const TOC_ROW: f32 = 30.0;
 /// The panel slides away this long after the last scroll (unless the pointer is on it).
 const HIDE_AFTER: Duration = Duration::from_millis(1400);
-
-/// A page's thumbnail and its number on one plate (Preview's shape): the page shown has the
-/// quiet in-use tile under both, 6 px beyond the thumbnail, and the row under the pointer the
-/// hover tile (Sky design D21).
-fn page_plate(t: &Theme, here: bool, (w, h): (f32, f32), (paper, stroke): (Hsla, Hsla), image: Option<Arc<RenderImage>>, number: usize) -> Div {
-    let tile = t.hover_tile(false, false);
-    div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(6.0))
-        .pt(px(6.0))
-        .pb(px(3.0))
-        .rounded(px(crate::theme::tokens::radius::CARD))
-        .when(here, |d| t.in_use_tile().on(d))
-        .when(!here, |d| d.group_hover(ROW_GROUP, move |s| tile.on(s)))
-        .child(
-            div()
-                .w(px(w))
-                .h(px(h))
-                .flex_none()
-                .bg(paper)
-                .rounded(px(crate::theme::tokens::radius::MENU_ITEM))
-                .overflow_hidden()
-                .when(!here, |d| d.border_1().border_color(stroke))
-                .when_some(image, |d, im| d.child(img(im).size_full())),
-        )
-        .child(
-            div()
-                .font_family(NUM_FONT)
-                .text_size(px(11.0))
-                .text_color(if here { t.text } else { t.text3 })
-                .child(number.to_string()),
-        )
-}
 
 impl Reader {
     pub(super) fn hide_side(&mut self) {
@@ -167,17 +126,9 @@ impl Reader {
         let now = Instant::now();
         let dt = s.last_step.map(|l| (now - l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.001, 0.05);
         s.last_step = Some(now);
-        let (show, hide) = if self.clean { (0.17, 0.16) } else { (0.20, 0.26) };
+        let (show, hide) = (0.12, 0.20);
         s.t = if s.target > s.t { (s.t + dt / show).min(s.target) } else { (s.t - dt / hide).max(s.target) };
         window.request_animation_frame();
-    }
-
-    /// The size a page is drawn at in the panel (logical pixels).
-    fn thumb_size(&self, page: usize) -> (f32, f32) {
-        let (w, h) = self.t.doc.as_ref().and_then(|d| d.pages.get(page).copied()).unwrap_or((612.0, 792.0));
-        let (w, h) = if self.t.rot % 2 == 1 { (h, w) } else { (w, h) };
-        let k = (THUMB_BOX.0 / w).min(THUMB_BOX.1 / h);
-        ((w * k).round().max(8.0), (h * k).round().max(8.0))
     }
 
     pub(super) fn thumbnail_image(&mut self, page: usize, dimensions: (i32, i32), look: u8, missing: &mut Vec<ThumbnailRequest>) -> Option<Arc<RenderImage>> {
@@ -200,46 +151,6 @@ impl Reader {
         }
     }
 
-    /// The rows the panel's page list shows: asks for the small pages it lacks.
-    fn thumb_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, scale: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let current = self.current_page();
-        let look = self.look();
-        let paper = self.paper_color();
-        let mut missing = vec![];
-        let rows: Vec<AnyElement> = range
-            .clone()
-            .map(|i| {
-                let (w, h) = self.thumb_size(i);
-                let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-                let image = self.thumbnail_image(i, (dw, dh), look, &mut missing);
-                let here = i == current;
-                let stroke = t.stroke2;
-                div()
-                    .id(("thumb", i))
-                    .h(px(THUMB_ROW))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .group(ROW_GROUP)
-                    .child(page_plate(t, here, (w, h), (paper, stroke), image, i + 1))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.go_to_page(i, cx)))
-                    .into_any_element()
-            })
-            .collect();
-        // a few rows beyond the view too, so scrolling the list shows pages at once
-        let n = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
-        for i in range.end..(range.end + 3).min(n) {
-            let (w, h) = self.thumb_size(i);
-            let (dw, dh) = ((w * scale).round() as i32, (h * scale).round() as i32);
-            if !self.t.side.thumbs.get(&(i as u32)).is_some_and(|th| th.w == dw && th.h == dh && th.look == look) {
-                missing.push((self.t.doc_id, i as u32, dw, dh, look));
-            }
-        }
-        self.request_thumbnails(missing);
-        rows
-    }
-
     /// The outline entry the reader is in: the last one starting at or before the current page.
     pub(super) fn current_section(&self) -> Option<usize> {
         let items = self.t.side.outline.as_ref()?;
@@ -247,144 +158,18 @@ impl Reader {
         items.iter().rposition(|it| matches!(it.target, Some(Target::Page { page: p, .. }) if p <= page))
     }
 
-    fn toc_rows(&mut self, range: std::ops::Range<usize>, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(items) = self.t.side.outline.clone() else { return vec![] };
-        let here = self.current_section();
-        range
-            .filter_map(|i| items.get(i).map(|it| (i, it.clone())))
-            .map(|(i, it)| {
-                let current = here == Some(i);
-                let tile = t.hover_tile(false, false);
-                let target = it.target.clone();
-                div()
-                    .id(("toc", i))
-                    .h(px(TOC_ROW))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .pl(px(10.0 + it.depth as f32 * 12.0))
-                    .pr(px(8.0))
-                    .rounded(px(crate::theme::tokens::radius::CONTROL))
-                    .text_size(px(12.5))
-                    .text_color(if current { t.text } else { t.text2 })
-                    .when(current, |d| t.in_use_tile().on(d).font_weight(FontWeight::SEMIBOLD))
-                    .when(!current, move |d| d.hover(move |s| tile.on(s)))
-                    .child(div().min_w_0().truncate().child(it.title.clone()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(tg) = target.clone() {
-                            this.follow(tg, cx);
-                        }
-                    }))
-                    .into_any_element()
-            })
-            .collect()
-    }
-
+    /// The same strip in a bounded panel when there is no outside space.
+    /// Keep the list's request ownership in sync with the actual host.
     pub(super) fn side_panel(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.clean {
-            return self.clean_thumbnail_strip(t, self.scale, self.view, false, cx);
-        }
-        if self.t.photo.is_some() {
-            let w = thumbnail_strip::WIDTH.min(self.view.0).max(1.0);
-            let (top, height) = self.strip_vertical(w, self.view.1);
-            let bd = self.panel_glass("photos", (self.left, self.top_h() + top, w, height), t);
-            let strip = self.clean_thumbnail_strip(t, self.scale, (w, height), true, cx);
-            return glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
-                .id("photo-panel").absolute().left_0().top(px(top)).w(px(w)).h(px(height))
-                .opacity(self.t.side.t)
-                .on_hover(cx.listener(|r, hover: &bool, _, cx| r.side_hover(*hover, cx)))
-                .child(strip).into_any_element();
-        }
-        let scale = self.scale;
-        let e = 1.0 - (1.0 - self.t.side.t).powi(3); // ease-out
-        let x = 12.0 - (1.0 - e) * (SIDE_W + 24.0);
-        let pages = self.t.doc.as_ref().map(|d| d.pages.len()).unwrap_or(0);
-        let has_toc = self.t.side.outline.as_ref().is_some_and(|o| !o.is_empty());
-        let contents = self.t.side.contents && has_toc;
-        let toc_len = self.t.side.outline.as_ref().map(|o| o.len()).unwrap_or(0);
-        // keep the current page (or section) in the middle of the list while reading
-        let current = self.current_page();
-        if !self.t.side.hovered && self.t.side.followed != Some((current, contents)) {
-            self.t.side.followed = Some((current, contents));
-            if contents {
-                if let Some(s) = self.current_section() {
-                    self.t.side.toc.scroll_to_item(s, ScrollStrategy::Center);
-                }
-            } else {
-                self.t.side.pages.scroll_to_item(current, ScrollStrategy::Center);
-            }
-        }
-        // (a segmented choice: the chosen segment white on `fill`, D22; the other lit by the hover tile)
-        let tab = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
-            let (tile, fill) = (t.hover_tile(false, true), t.fill);
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(crate::theme::tokens::radius::CONTROL))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if on { t.fill_text } else { t.text2 })
-                .when(on, move |d| d.bg(fill))
-                .when(!on, move |d| d.hover(move |s| tile.on(s)))
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.t.side.contents = id == "tab-toc";
-                    this.t.side.followed = None;
-                    cx.notify();
-                }))
-        };
-        let theme = t.clone();
-        let theme2 = t.clone();
-        let bottom = if self.view.0 >= 2.0 * (SIDE_W + 24.0) + 380.0 { 12.0 } else { 72.0 };
-        // (on the family's drawn glass, D13: taken where it comes to rest, once, as it starts to
-        // slide in; it slides with the panel)
-        let bd = self.panel_glass("side", (self.left + 12.0, self.top_h() + 12.0, SIDE_W, (self.view.1 - 12.0 - bottom).max(1.0)), t);
-        glass_box(bd.as_ref(), t, crate::theme::tokens::radius::WINDOW, self.scale)
-            .id("side")
-            .occlude()
-            .absolute()
-            // as far from the bottom as from the top; above the size bar only where they'd meet
-            .top(px(12.0))
-            .bottom(px(bottom))
-            .left(px(x))
-            .w(px(SIDE_W))
-            .opacity(e)
-            .flex()
-            .flex_col()
-            .p(px(6.0))
-            .gap(px(4.0))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.side_hover(*hovered, cx)))
-            .when(has_toc, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap(px(2.0))
-                        .p(px(2.0))
-                        .rounded(px(crate::theme::tokens::radius::CARD))
-                        .bg(t.hover)
-                        .child(tab("tab-pages", "Pages", !contents, cx))
-                        .child(tab("tab-toc", "Contents", contents, cx)),
-                )
-            })
-            .child(
-                div().flex_1().min_h_0().child(if contents {
-                    uniform_list("toc", toc_len, cx.processor(move |this, range, _, cx| this.toc_rows(range, &theme2, cx)))
-                        .track_scroll(self.t.side.toc.clone())
-                        .size_full()
-                        .into_any_element()
-                } else {
-                    uniform_list("pages", pages, cx.processor(move |this, range, _, cx| this.thumb_rows(range, &theme, scale, cx)))
-                        .track_scroll(self.t.side.pages.clone())
-                        .size_full()
-                        .into_any_element()
-                }),
-            )
-            .into_any_element()
+        let w = thumbnail_strip::WIDTH.min(self.view.0).max(1.);
+        let (top, height) = self.strip_vertical(w, self.view.1);
+        let bd = self.panel_glass("thumbnails", (self.left, self.top_h() + top, w, height), t);
+        let strip = self.thumbnail_strip(t, self.scale, (w, height), false, cx);
+        glass_box(bd.as_ref(), t, theme::tokens::radius::WINDOW, self.scale)
+            .id("thumbnail-panel").absolute().left_0().top(px(top)).w(px(w)).h(px(height))
+            .opacity(self.t.side.t)
+            .on_hover(cx.listener(|r, hover: &bool, _, cx| r.side_hover(*hover, cx)))
+            .child(strip).into_any_element()
     }
 
     /// Frees small pages beyond MAX_THUMBS, the least recently shown first.

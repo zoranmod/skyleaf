@@ -412,9 +412,9 @@ impl Reader {
                 .items_center()
                 .gap(px(8.0))
                 .child(super::logo(20.0))
-                .child(div().when(self.win.0 < 400.0, |d| d.flex_1().min_w_0()).text_size(px(16.0)).child(with_figures(text, t.text, FontWeight::SEMIBOLD)))
+                .child(div().when(self.win.0 < 400.0, |d| d.flex_1().min_w_0()).text_size(px(20.0)).child(with_figures(text, t.text, FontWeight::SEMIBOLD)))
         };
-        let line = |text: String| div().text_size(px(13.0)).line_height(px(20.0)).child(with_figures(text, t.text2, FontWeight::NORMAL));
+        let line = |text: String| div().text_size(px(14.0)).line_height(px(21.0)).child(with_figures(text, t.text2, FontWeight::NORMAL));
         let narrow = self.win.0 < 400.0;
         let row = || div().mt(px(12.0)).flex().gap(px(8.0)).when(narrow, |r| r.flex_col()).when(!narrow, |r| r.items_center());
         let mut card = div()
@@ -463,7 +463,7 @@ impl Reader {
                 card = card
                     .child(title(format!("Skyleaf {} is here", rel.version)))
                     .child(line(if can_install {
-                        format!("You have {current}. Installing takes a moment; Skyleaf then starts again with your files open.")
+                        format!("You have {current}. Skyleaf will restart with your files open.")
                     } else {
                         format!("You have {current}. Skyleaf can't write to its folder, so the download page opens instead.")
                     }))
@@ -477,8 +477,8 @@ impl Reader {
                                 .p(px(12.0))
                                 .rounded(px(crate::theme::tokens::radius::CONTROL))
                                 .bg(t.hover)
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
+                                .text_size(px(14.0))
+                                .line_height(px(21.0))
                                 .text_color(t.text2)
                                 .children(notes.lines().map(|l| div().min_h(px(8.0)).child(l.to_string()))),
                         )

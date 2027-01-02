@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::placement::monitor_work;
 use super::*;
 
-const GAP: f32 = 4.0;
+const GAP: f32 = 8.0;
 
 /// Prefer the same monitor. Never squeeze or partially cover a sheet to make it fit.
 fn beside(paper: RECT, work: RECT, width: i32, gap: i32) -> Option<RECT> {
@@ -208,12 +208,11 @@ impl Render for Flyout {
                 }
                 let theme = r.theme();
                 theme.use_for_icons();
-                let strip = r.clean_thumbnail_strip(&theme, scale, (viewport.width.into(), viewport.height.into()), true, cx);
-                Some(if session.opaque {
-                    div().relative().size_full().bg(theme.bg).child(strip).into_any_element()
-                } else {
-                    strip
-                })
+                let strip = r.thumbnail_strip(&theme, scale, (viewport.width.into(), viewport.height.into()), true, cx);
+                let bg = if session.opaque { theme.bg } else { with_alpha(theme.pill, 0.96) };
+                Some(div().relative().size_full().bg(bg)
+                    .rounded(px(theme::tokens::radius::WINDOW)).border_1().border_color(theme.stroke2)
+                    .opacity(r.t.side.t).child(strip).into_any_element())
             })
         });
         div().id("flyout").relative().size_full().font_family(UI_FONT).text_size(px(13.0)).children(panel)
@@ -221,10 +220,6 @@ impl Render for Flyout {
 }
 
 impl Reader {
-    pub(super) fn flyout_hwnd(&self) -> Option<HWND> {
-        self.flyout.as_ref()?.hwnd.get()
-    }
-
     pub(super) fn flown_out(&self) -> bool {
         self.flyout.as_ref().is_some_and(|s| !s.failed.get())
     }
@@ -233,11 +228,20 @@ impl Reader {
         self.flyout.as_ref().is_some_and(|s| !s.failed.get() && s.right.get())
     }
 
-    // Keep the usual left edge trigger. When the strip belongs on the right,
-    // the adjacent edge also opens it so there is no race across the document.
-    pub(super) fn right_edge_opens_strip(&self, window: &Window) -> bool {
-        if self.flyout.is_some() { return self.flyout_right(); }
-        popup_bounds(HWND(self.hwnd as *mut _), window).is_some_and(|p| p.right)
+    pub(super) fn outside_strip_fits(&self, window: &Window) -> bool {
+        popup_bounds(HWND(self.hwnd as *mut _), window).is_some()
+    }
+
+    /// Left is always the discovery edge. If the strip opens on the right,
+    /// admit that edge too. Never occlude a page in response to hover alone.
+    pub(super) fn strip_edge(&self, window: &Window, x: f32) -> bool {
+        let left = x >= self.left && x < self.left + 16.;
+        let right = x >= self.win.0 - 16. && x < self.win.0;
+        if !left && !right { return false; }
+        if let Some(state) = &self.flyout {
+            return !state.failed.get() && (left || state.right.get());
+        }
+        popup_bounds(HWND(self.hwnd as *mut _), window).is_some_and(|p| left || p.right)
     }
 
     pub(super) fn sync_flyout(&mut self, window: &mut Window, cx: &mut Context<Self>) {

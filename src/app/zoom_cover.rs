@@ -1,4 +1,4 @@
-//! A clean window's zoom, shown the way Skyshot shows a pinned picture's: what the window showed
+//! A window zooming with its content. Capture the visible sheet once
 //! when the zoom began, stretched to each new size in a layered window laid over it. Windows
 //! moves, sizes and fills a layered window in one step (`UpdateLayeredWindow`), so the screen
 //! never shows a window grown but not yet drawn (grey bands, a blank frame). The real window is

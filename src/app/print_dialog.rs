@@ -143,8 +143,15 @@ struct Geo {
     picker: (f32, f32, f32, f32),
 }
 
-const COL_W: f32 = 308.0;
+const COL_W: f32 = 352.0;
 const LABEL_W: f32 = 76.0;
+
+/// In portrait windows a preview above the controls can still leave the
+/// options and the final Print button reachable.
+fn inline_preview(height: f32, wide: bool, compact: bool, batch: bool) -> f32 {
+    if wide || compact || (!batch && height < 510.) { return 0.; }
+    (height * 0.36).clamp(145., 220.).min((height - 188.).max(0.))
+}
 
 /// "1-3, 5" as 0-based pages in the order typed (see the spec in the tests below).
 pub(super) fn parse_range(text: &str, count: u32) -> Range {
@@ -504,6 +511,8 @@ impl Reader {
         d.seq = next_seq();
         let seq = d.seq;
         self.asking = true;
+        self.release_alpha();
+        cx.notify();
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(setup.edit(owner,color).and_then(caps_of));
@@ -901,28 +910,28 @@ impl Reader {
         let d = self.print.as_ref()?;
         let (ww, wh) = self.win;
         let wide = ww >= 640.0 && wh >= 384.0;
-        let compact = self.clean && (ww < 312.0 || wh < 182.0);
+        let compact = ww < 312.0 || wh < 210.0;
         let color_row = d.caps().is_some_and(|c| c.color_device);
         let custom = d.mode == PagesMode::Custom;
         let error = custom && (matches!(d.range, Range::Format | Range::Beyond | Range::TooMany) || d.empty_error);
         let content: f32 = 24.0 + 14.0 + 32.0 + 4.0 + 20.0 + 8.0 + 32.0 + if custom { 6.0 + 32.0 } else { 0.0 }
             + if error { 2.0 + 16.0 } else { 0.0 } + 8.0 + 32.0 + if color_row { 8.0 + 32.0 } else { 0.0 } + 8.0 + 32.0 + 16.0 + 32.0;
         let (cw, ch) = if wide {
-            // as tall as the window allows (up to 1000), as wide as the paper at that height needs
-            // (the preview fills its well), never under the 720 × 480 it starts from
-            let ch = if wh - 48.0 > 480.0 { (wh - 48.0).min(1000.0) } else { (wh - 32.0).min(480.0) };
-            let p = self.shown_paper();
-            let aspect = p.map_or(210.0 / 297.0, |p| (p.size.0 as f32 / p.dpi.0 as f32) / (p.size.1 as f32 / p.dpi.1 as f32));
-            let well_w = (ch - 32.0 - 20.0 - 60.0) * aspect + 40.0;
-            let cw = (well_w + COL_W + 48.0).max(720.0).min(ww - if ww - 48.0 > 720.0 { 48.0 } else { 32.0 });
+            let target_h: f32 = if d.batch.is_some() { 520. } else { 440. };
+            let ch = (wh - 32.).min(target_h);
+            let aspect = self.shown_paper().map_or(210. / 297., |p| (p.size.0 as f32 / p.dpi.0 as f32) / (p.size.1 as f32 / p.dpi.1 as f32));
+            let well_w = (ch - 112.) * aspect + 40.;
+            let cw = (well_w + COL_W + 48.).max(700.).min(ww - 32.);
             (cw.round(), ch.round())
         } else {
-            ((ww - 16.0).min(328.0), (content + 32.0 + if d.batch.is_some() { 250.0 } else { 0.0 }).min(wh - 16.0))
+            let extra = if d.batch.is_some() || wh >= 540. { 250. } else { 0. };
+            ((ww - 16.).clamp(1., COL_W + 32.), (content + 32. + extra).min(wh - 16.).max(1.))
         };
         let (cx_, cy_) = (((ww - cw) / 2.0).round(), ((wh - ch) / 2.0).round());
-        let well = (cw - COL_W - 48.0, ch - 32.0);
+        let preview = inline_preview(ch, wide, compact, d.batch.is_some());
+        let well = if wide { (cw - COL_W - 48., ch - 32.) } else { (cw - 32., preview) };
         let col_x = if wide { cx_ + 16.0 + well.0 + 16.0 } else { cx_ + 16.0 };
-        let preview_above = if !wide && !compact && d.batch.is_some() { (ch*0.36).clamp(145.,220.)+8. } else {0.};
+        let preview_above = if preview > 0. { preview + 8. } else { 0. };
         let picker = (col_x + LABEL_W, cy_ + 16.0 + 24.0 + 14.0 + preview_above, (if wide { COL_W } else { cw - 32.0 }) - LABEL_W, 32.0);
         Some(Geo { wide, compact, card: (cx_, cy_, cw, ch), well, picker })
     }
@@ -1007,8 +1016,8 @@ impl Reader {
         };
 
         // the preview: ask for the page as it will print, if not asked yet
-        let inline = !geo.wide && self.print.as_ref()?.batch.is_some() && !geo.compact;
-        let well = if inline { (geo.card.2-32.,(geo.card.3*0.36).clamp(145.,220.)) } else { geo.well };
+        let well = geo.well;
+        let inline = !geo.wide && well.1 > 0.;
         let sheet = if geo.wide || inline { self.sheet(well) } else { None };
         if let Some((_, Some((_, req)))) = &sheet {
             let req = *req;
@@ -1063,7 +1072,11 @@ impl Reader {
             .on_action(cx.listener(|this, _: &PrintFirst, _, cx| this.print_step(i64::MIN, cx)))
             .on_action(cx.listener(|this, _: &PrintLast, _, cx| this.print_step(i64::MAX, cx)))
             .when(geo.wide || inline, |c| c.child(self.print_well(t, well, sheet, cx)))
-            .child(self.print_settings(t, &geo, cx));
+            .child(self.print_settings(t, &geo, cx))
+            .when(!geo.compact && !self.print_only, |c| c.child(
+                self.ghost_close("print-close", t, 32., 32., "Close (Esc)".into(), cx,
+                    |r, _, cx| r.close_print(cx)).absolute().top(px(4.)).right(px(4.))
+            ));
 
         let list = d.list_open.then(|| self.printer_list(t, &geo, cx));
         Some(
@@ -1169,31 +1182,24 @@ impl Reader {
         let counter = if n == 0 {
             "No pages".to_string()
         } else {
-            format!("Page {} of {n}", d.shown + 1)
+            format!("{} / {n}", d.shown + 1)
         };
-        let doc_page = d.page_at(d.shown).filter(|_| d.mode != PagesMode::All).map(|p| format!(" · p. {}", p + 1));
+        let control = if well.0 < 275. { 24. } else { 32. };
+        let doc_page = d.page_at(d.shown).filter(|_| d.mode != PagesMode::All && well.0 >= 340.).map(|p| format!(" · p. {}", p + 1));
         let nav = div()
             .id("print-nav")
             .occlude()
             .flex()
             .items_center()
-            .p(px(4.0))
-            .gap(px(2.0))
-            .rounded(px(crate::theme::tokens::radius::WINDOW))
-            .bg(t.pill)
-            .border_1()
-            .border_color(t.stroke2)
-            .shadow(vec![
-                BoxShadow { color: t.shadow2, offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.) },
-                BoxShadow { color: t.shadow1, offset: point(px(0.), px(1.)), blur_radius: px(3.), spread_radius: px(0.) },
-            ])
+            .px(px(4.0)).gap(px(2.0))
+            .when(d.zoom > 1., |p| p.rounded(px(crate::theme::tokens::radius::CONTROL)).bg(t.pill))
             .when(n > 1, |p| {
-                p.child(self.ghost("print-prev", t, 32.0, 32.0, d.shown > 0, false, "Previous page (Page Up)".into(),
+                p.child(self.ghost("print-prev", t, control, 32.0, d.shown > 0, false, "Previous page (Page Up)".into(),
                     |c| icon("left", 16.0, c).into_any_element(), cx, |this, _, cx| this.print_step(-1, cx)))
             })
             .child(
                 div()
-                    .min_w(px(104.0))
+                    .min_w(px(48.)).max_w(px((well.0 - 4. * control - 74.).max(48.))).overflow_hidden()
                     .h(px(28.0))
                     .when(n <= 1, |c| c.px(px(12.0)))
                     .flex()
@@ -1205,17 +1211,17 @@ impl Reader {
                     .children(doc_page.map(|s| super::with_figures(s, t.text3, FontWeight::NORMAL))),
             )
             .when(n > 1, |p| {
-                p.child(self.ghost("print-next", t, 32.0, 32.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
+                p.child(self.ghost("print-next", t, control, 32.0, d.shown + 1 < n, false, "Next page (Page Down)".into(),
                     |c| icon("right", 16.0, c).into_any_element(), cx, |this, _, cx| this.print_step(1, cx)))
             })
             .when(n > 0, |p| {
                 let z = d.zoom;
                 p.child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(t.stroke2))
-                    .child(self.ghost("print-zoom-out", t, 32.0, 32.0, z > 1.0, false, "Smaller (Ctrl + wheel)".into(),
+                    .child(self.ghost("print-zoom-out", t, control, 32.0, z > 1.0, false, "Smaller (Ctrl + wheel)".into(),
                         |c| icon("minus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(-1, cx)))
                     .child(div().min_w(px(40.0)).flex().justify_center().font_family(NUM_FONT).text_size(px(12.0)).text_color(t.text2)
                         .child(format!("{:.0}%", z * 100.0)))
-                    .child(self.ghost("print-zoom-in", t, 32.0, 32.0, z < 6.0, false, "Larger (Ctrl + wheel; drag to move)".into(),
+                    .child(self.ghost("print-zoom-in", t, control, 32.0, z < 6.0, false, "Larger (Ctrl + wheel; drag to move)".into(),
                         |c| icon("plus", 14.0, c).into_any_element(), cx, |this, _, cx| this.print_zoom(1, cx)))
             });
 
@@ -1287,6 +1293,11 @@ impl Reader {
             .when_some(d.batch.as_ref().and_then(|b|b.plan.as_ref()).and_then(|p|p.low_ppi(d.shown)),|w,ppi|w.child(
                 div().absolute().top(px(6.)).left(px(6.)).px(px(7.)).py(px(3.)).rounded(px(5.)).bg(t.pill)
                     .text_size(px(11.)).child(super::with_figures(format!("Low resolution · {ppi} ppi"), t.text2, FontWeight::NORMAL))))
+            .when(matches!(d.printers, Printers::Failed) || matches!(&d.printers, Printers::Ready(l) if l.is_empty()), |w| {
+                w.child(div().absolute().inset_0().flex().items_center().justify_center()
+                    .child(div().px(px(10.)).py(px(6.)).bg(t.pill).rounded(px(6.)).text_size(px(12.))
+                        .text_color(t.text2).child("Choose a printer to preview")))
+            })
             .when(d.failed.is_some() && d.failed == d.asked, |w| {
                 w.child(
                     div()
@@ -1310,7 +1321,7 @@ impl Reader {
         let stacked = geo.compact && geo.card.2 < 292.0;
         let tiny = stacked && geo.card.2 < 158.0;
         let label = |s: &'static str| div().flex_none().when(!stacked, |d| d.w(px(LABEL_W))).text_size(px(12.0)).text_color(t.text2).child(s);
-        let row = || div().flex().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
+        let row = || div().flex().flex_none().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
         let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: OnSegment| {
             // (the chosen segment white on `fill`, D22; the others lit by the hover tile, D21)
             let (tile, fill, fill_text) = (t.hover_tile(false, true), t.fill, t.fill_text);
@@ -1648,7 +1659,7 @@ impl Reader {
             .when(!geo.wide, |c| c.flex_1().min_w_0())
             .when(geo.compact, |c| c.overflow_y_scroll())
             .h_full()
-            .when(!geo.wide && d.batch.is_some() && !geo.compact,|s|s.h_auto().flex_1().min_h_0())
+            .when(!geo.wide && geo.well.1 > 0., |s| s.h_auto().flex_1().min_h_0())
             .flex()
             .flex_col()
             .child(
@@ -1750,6 +1761,15 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portrait_preview_leaves_room_for_print_options() {
+        assert_eq!(super::inline_preview(440., true, false, false), 0.);
+        assert_eq!(super::inline_preview(480., false, false, false), 0.);
+        assert_eq!(super::inline_preview(150., false, true, true), 0.);
+        assert_eq!(super::inline_preview(640., false, false, false), 220.);
+        assert!(super::inline_preview(350., false, false, true) <= 162.);
+    }
 
     #[test]
     fn page_ranges_as_typed() {

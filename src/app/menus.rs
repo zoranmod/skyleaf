@@ -14,8 +14,10 @@ pub(super) enum MenuStep {
 /// What a menu item does (the same for a click and for Enter on it).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuCmd {
-    Save, SaveAs, Print, RotateRight, RotateLeft, Night, Clean, Pin, Update, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
-    SelectAll, Find, GoTo, TextTool, BlankNote, Opacity, Tab(usize),
+    Save, SaveAs, Print, RotateRight, RotateLeft, Night, FitSheet, Hide, ShowControls, Settings, Open, FitWindow, Actual, CopyPhoto, Folder, Recycle, CopyText,
+    SelectAll, Find, GoTo, TextTool, BlankNote, FindNote, SplitView, SyncScroll, Close, Detach, Tab(usize),
+    FitWidth, Smaller, Larger,
+    Sidebar,
 }
 
 /// The same entries drive drawing, keyboard navigation and activation.
@@ -46,13 +48,21 @@ impl MenuCmd {
             RotateRight => "rotate-right",
             RotateLeft => "rotate-left",
             Night => "moon",
-            Clean => "clean",
-            Pin => "pin",
-            Opacity => "fade",
-            Update => "update",
+            FitSheet => "clean",
+            Hide => "minimize",
+            ShowControls => "more",
+            FindNote => "find",
+            SplitView => "split",
+            SyncScroll => "link",
+            Close => "close",
+            Detach => "launch",
             Settings => "gear",
             Open | Folder => "open",
             FitWindow => "fit-page",
+            FitWidth => "fit-width",
+            Smaller => "minus",
+            Larger => "plus",
+            Sidebar => "sidebar",
             Actual => "actual",
             CopyPhoto | CopyText => "copy",
             Recycle => "trash",
@@ -95,11 +105,7 @@ impl Entry {
             .child(div().flex_1().min_w_0()
                 .when(tab, |d| d.truncate())
                 .when(self.cmd == MenuCmd::Settings, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .child(if self.cmd == MenuCmd::Opacity {
-                    with_figures(self.label.to_string(), ink, FontWeight::NORMAL).into_any_element()
-                } else {
-                    self.label.clone().into_any_element()
-                }))
+                .child(self.label.clone()))
             .when(tab, |d| d.tooltip(tip(self.label.clone(), t)));
         if !narrow && !self.keys.is_empty() {
             row = row.child(div().flex_none().font_family(NUM_FONT).text_size(px(12.0 * font)).text_color(hint)
@@ -183,56 +189,65 @@ impl Reader {
                 .collect();
         }
         if self.more {
-            let has_doc = self.t.doc.is_some() || self.photo_ready();
-            let writable = self.t.doc.as_ref().is_some_and(|d| d.forms == 1 || d.can_annotate);
-            let mut l = vec![];
-            if self.t.doc.is_some() {
-                l.push(item(TextTool, "Add text", "Ctrl+T", None, self.note_ready()));
-            }
-            if writable {
-                let ready = !self.t.saving && !self.asking;
+            let pdf = self.t.doc.is_some();
+            let image = self.photo_ready();
+            let mut l = vec![item(Open, "Open a file…", "Ctrl+O", None, true)];
+            if !pdf && !image {
                 l.extend([
-                    item(Save, "Save", "Ctrl+S", None, ready && (self.t.dirty || self.t.inflight > 0)),
-                    item(SaveAs, "Save as…", "F12", None, ready),
-                    MenuLine::Sep,
+                    item(BlankNote, "New note", "Ctrl+N", None, true),
+                    item(FindNote, "Find a note…", "Ctrl+Shift+P", None, true),
                 ]);
             }
-            l.extend(self.photo_save_lines());
-            if self.clean {
-                l.push(item(Open, "Open a file…", "Ctrl+O", None, true));
+            if pdf {
+                l.push(item(Find, "Find…", "Ctrl+F", None, true));
+                l.push(item(TextTool, "Add text", "Ctrl+T", None, self.note_ready()));
+                if self.t.doc.as_ref().is_some_and(|d| d.forms == 1 || d.can_annotate) {
+                    if self.t.dirty || self.t.inflight > 0 {
+                        l.push(item(Save, "Save", "Ctrl+S", None, !self.t.saving));
+                    }
+                    l.push(item(SaveAs, "Save a copy…", "Ctrl+Shift+S", None, !self.t.saving));
+                }
             }
-            l.extend([item(BlankNote, "Notes", "Ctrl+N", None, true), MenuLine::Sep]);
-            if self.clean && has_doc {
-                l.extend([item(Print, "Print…", "Ctrl+P", None, !self.printing && self.t.doc.as_ref().is_none_or(|d| d.can_print)), MenuLine::Sep]);
+            if image {
+                if self.t.rot != 0 {
+                    l.extend(self.photo_save_lines());
+                } else {
+                    l.push(item(SaveAs, "Export PNG copy…", "F12", None, self.photo_save_ready()));
+                }
             }
-            l.extend([
-                item(RotateRight, "Rotate right", "Ctrl+R", None, has_doc),
-                item(RotateLeft, "Rotate left", "Ctrl+Shift+R", None, has_doc),
-                MenuLine::Sep,
-            ]);
-            // What is done to this window or file now. Lasting preferences are in Settings.
-            // (night pages: PDFs only, a photo's pixels never take that palette)
-            if self.t.photo.is_none() {
-                l.push(item(Night, "Night pages", "Ctrl+I", Some(self.settings.night), true));
+            if image || pdf {
+                l.push(item(Print, "Print…", "Ctrl+P", None, !self.printing && self.t.doc.as_ref().is_none_or(|d| d.can_print)));
+                l.push(item(RotateRight, "Rotate right", "Ctrl+R", None, true));
+                if pdf { l.push(item(Night, "Night pages", "Ctrl+I", Some(self.settings.night), true)); }
+                l.push(item(Sidebar, "Thumbnails", "F9", None, self.sidebar_pref().enabled));
+                if self.tabs.len() > 1 {
+                    l.push(item(SplitView, "Side by side", "Ctrl+\\", Some(self.split.is_some()), true));
+                    if let Some(split) = self.split {
+                        l.push(item(SyncScroll, "Sync scroll", "Ctrl+Shift+L", Some(split.sync), true));
+                    }
+                }
+                l.push(MenuLine::Sep);
+                if let Some(rows) = self.chrome.rails.as_ref() {
+                    if pdf && !rows.has_page() {
+                        l.push(item(GoTo, "Go to page…", "Ctrl+G", None, true));
+                    }
+                    if !rows.has_zoom() {
+                        l.push(item(FitWindow, "Fit to window", "Ctrl+9", None, true));
+                        l.push(item(Smaller, "Zoom out", "Ctrl+−", None, true));
+                        l.push(item(Actual, "Actual size", "Ctrl+0", None, true));
+                        l.push(item(Larger, "Zoom in", "Ctrl++", None, true));
+                    }
+                }
+                l.push(item(FitSheet, crate::one_app::FIT_LABEL, "Ctrl+Shift+F", Some(self.clean), true));
+                if tray::available() { l.push(item(Hide, "Hide to tray", "", None, true)); }
             }
-            l.extend([
-                item(Clean, "Clean view", "Ctrl+Shift+F", Some(self.clean), true),
-                item(Pin, "Pin on top", "Ctrl+Shift+T", Some(self.pinned), true),
-            ]);
-            if self.pinned {
-                l.push(item(Opacity, format!("Pinned opacity…   {}%", self.pin_percent()), "", None, true));
-            }
-            l.extend([
-                MenuLine::Sep,
-                item(Update, "Check for updates", "", None, true),
-                // Always the last keyboard stop, even when pinned below a short list.
-                item(Settings, "Settings…", "Ctrl+,", None, true),
-            ]);
+            l.push(item(Settings, "Settings…", "Ctrl+,", None, true));
             return l;
         }
         if self.t.photo.is_some() {
             let has_image = self.photo_ready();
             let mut lines = vec![
+                item(ShowControls, "Show controls", "F6", None, true),
                 item(FitWindow, "Fit to window", "Ctrl+9", None, has_image),
                 item(Actual, "Actual pixels", "Ctrl+0", None, has_image),
                 MenuLine::Sep,
@@ -245,6 +260,8 @@ impl Reader {
                 item(CopyPhoto, "Copy image", "Ctrl+C", None, has_image),
                 item(Print, "Print…", "Ctrl+P", None, has_image && !self.printing),
                 item(Folder, "Show in folder", "", None, true),
+                item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.tabs.len() > 1),
+                item(Close, "Close tab", "Ctrl+W", None, true),
                 MenuLine::Sep,
                 item(Recycle, "Move to Recycle Bin…", "Delete", None, self.t.opening.is_none() && !self.t.saving && !self.asking),
             ]);
@@ -253,6 +270,11 @@ impl Reader {
         let can_copy = self.t.selection.is_some_and(|s| !s.is_empty()) && self.t.doc.as_ref().is_some_and(|d| d.can_copy);
         let editing = self.menu.and_then(|pos| self.note_under(pos)).is_some();
         vec![
+            item(ShowControls, "Show controls", "F6", None, true),
+            item(FitWindow, "Fit page", "Ctrl+9", None, true),
+            item(FitWidth, "Fit width", "", None, true),
+            item(Actual, "Actual size", "Ctrl+0", None, true),
+            MenuLine::Sep,
             item(TextTool, if editing { "Edit text…" } else { "Add text" }, "Ctrl+T", None, self.note_ready()),
             MenuLine::Sep,
             item(CopyText, "Copy", "Ctrl+C", None, can_copy),
@@ -263,6 +285,9 @@ impl Reader {
             MenuLine::Sep,
             item(RotateRight, "Rotate right", "Ctrl+R", None, true),
             item(RotateLeft, "Rotate left", "Ctrl+Shift+R", None, true),
+            MenuLine::Sep,
+            item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.tabs.len() > 1),
+            item(Close, "Close tab", "Ctrl+W", None, true),
         ]
     }
 
@@ -281,14 +306,26 @@ impl Reader {
             RotateRight => self.rotate(1, cx),
             RotateLeft => self.rotate(-1, cx),
             Night => self.toggle_setting(settings_ui::Key::Night, cx),
-            Clean => self.toggle_clean(cx),
-            Pin => self.toggle_pin(cx),
-            Opacity => self.show_opacity(cx),
-            Update => self.check_updates(false, cx),
+            FitSheet => self.toggle_clean(cx),
+            Hide => {
+                if !tray::hide(self.hwnd, Self::tab_name(&self.t)) {
+                    self.show_toast("The notification area is unavailable. Try minimizing instead.".into(), cx);
+                }
+            }
+            ShowControls => self.focus_controls(),
+            FindNote => self.note_request(crate::ipc::FIND_NOTE, window, cx),
+            SplitView => self.toggle_split(cx),
+            SyncScroll => self.toggle_sync(cx),
+            Close => self.request_close_tab(self.cur, cx),
+            Detach => self.detach_current(cx),
             Settings => self.open_settings(window, cx),
             Open => self.ask_open(window, cx),
             BlankNote => self.new_note(window, cx),
             FitWindow => self.set_fit(Fit::Page, cx),
+            FitWidth => self.set_fit(Fit::Width, cx),
+            Smaller => self.zoom_step(-1, cx),
+            Larger => self.zoom_step(1, cx),
+            Sidebar => self.toggle_sidebar(cx),
             Actual => self.zoom_to(1., None, cx),
             CopyPhoto => self.copy_photo(cx),
             Folder => self.show_photo_in_folder(cx),
@@ -443,11 +480,11 @@ impl Reader {
         let (id, requested) = if self.tab_menu {
             ("tab-menu", 280.)
         } else if self.more {
-            ("more-menu", 296.)
+            ("more-menu", 344.)
         } else if photo {
-            ("photo-menu", 276.)
+            ("photo-menu", 300.)
         } else {
-            ("menu", theme::tokens::size::menu::MIN_WIDTH)
+            ("menu", theme::tokens::size::menu::MIN_WIDTH.max(300.))
         };
         let width = (requested * font).min((ww - 8.).max(1.));
         let narrow = width + 1. < requested * font;
@@ -459,22 +496,10 @@ impl Reader {
         } else { 0. };
         let border = 2. / self.scale.max(1.);
         let height = natural + extra + border;
-        let (left, top) = if self.tab_menu {
-            (ww - self.title_fit().rail - width, self.top_h() + 2.)
-        } else if self.more {
-            let top = if self.clean {
-                let below = if self.corner_controls() { self.grip_button() + 20. } else { self.grip_bottom() + 4. };
-                if wh - below < 96. { 4. } else { below }
-            } else { self.top_h() + 2. };
-            let left = if self.corner_controls() {
-                ww - width - 8.
-            } else if self.clean {
-                (ww - width) / 2.
-            } else {
-                let fit = self.title_fit();
-                ww - 3. * fit.caption - 6. - width
-            };
-            (left, top)
+        let (left, top) = if self.tab_menu || self.more {
+            let (x, y) = self.control_anchor().unwrap_or((ww - 8., self.top_h() + 2.));
+            let y = if y > wh / 2. { (y - height - 4.).max(4.) } else { (y + 2.).max(4.) };
+            (x - width, y.min((wh - height - 4.).max(4.)))
         } else {
             let (x, y) = self.menu.unwrap_or_default();
             let top = if y + height <= wh - 4. { y }

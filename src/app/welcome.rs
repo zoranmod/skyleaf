@@ -50,15 +50,21 @@ impl StartItem {
     }
 }
 
-const RECENT_ROW: f32 = theme::tokens::size::menu::ROW;
+const RECENT_ROW: f32 = 42.;
+const START_TOP: f32 = 52.;
+
+fn recent_count(height: f32, available: usize) -> usize {
+    // Actions, drop hint, recent header, version and the gaps between them.
+    let room = (height - START_TOP - 188.).max(0.);
+    available.min(8).min((room / RECENT_ROW) as usize)
+}
 
 impl Reader {
     fn visible_recent(&self) -> usize {
         if !self.settings.recent {
             return 0;
         }
-        let available = (self.win.1 - 400.).max(0.);
-        self.recent.len().min(8).min((available / RECENT_ROW) as usize)
+        recent_count(self.win.1, self.recent.len())
     }
 
     pub(super) fn on_start_key(&mut self, ev: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
@@ -109,7 +115,11 @@ impl Reader {
         self.start_key = None;
         match target {
             StartItem::Open => self.ask_open(window, cx),
-            StartItem::BlankNote => self.new_note(window, cx),
+            StartItem::BlankNote => {
+                if let Err(error) = crate::notes::launch(None) {
+                    self.show_error(error, cx);
+                }
+            }
             StartItem::Settings => self.open_settings(window, cx),
             StartItem::Recent(i) if i < self.visible_recent() => {
                 let file = self.recent[i].clone();
@@ -147,8 +157,9 @@ impl Reader {
 
     pub(super) fn empty_state(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         use self::StartItem::*;
-        let short = self.win.1 < 360.;
-        let small = self.win.1 < 230.;
+        let narrow = self.view.0 < 390.;
+        let short = self.view.1 < 205.;
+        let listed = self.visible_recent() > 0;
         let radius = theme::tokens::radius::CONTROL;
         let open = primary_look(
             div()
@@ -166,7 +177,7 @@ impl Reader {
         .tooltip(tip("Open (Ctrl+O), or drop files anywhere in the window", t))
         .on_click(cx.listener(|r, _: &ClickEvent, w, cx| r.start_action(Open, w, cx)));
         let action = |id: &'static str, label: &'static str, glyph: &'static str, tip: &str, target, cx: &mut Context<Self>| self.ghost(
-            id, t, 100., 32., true, false, tip.into(),
+            id, t, if narrow { 36. } else { 100. }, 32., true, false, tip.into(),
             |color| {
                 div()
                     .flex()
@@ -176,13 +187,13 @@ impl Reader {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color)
                     .child(icon(glyph, 16., color))
-                    .child(label)
+                    .when(!narrow, |d| d.child(label))
                     .into_any_element()
             },
             cx,
             move |r, w, cx| r.start_action(target, w, cx),
-        );
-        let note = action("welcome-note", "Notes", "document", "Open notes (Ctrl+N)", BlankNote, cx);
+        ).border_1().border_color(t.stroke).bg(t.control_track());
+        let note = action("welcome-note", "Notes", "document", "Resume your notebook", BlankNote, cx);
         let settings = action("welcome-settings", "Settings", "gear", "Settings (Ctrl+,)", Settings, cx);
         div()
             .absolute()
@@ -190,28 +201,27 @@ impl Reader {
             .flex()
             .flex_col()
             .items_center()
-            .justify_center()
-            .when(!short && !self.clean, |d| d.pb(px(self.top_h())))
-            .when(!small, |d| d.child(logo(if short { 56. } else { 88. })))
+            .when(listed, |d| d.pt(px(START_TOP)))
+            .when(!listed, |d| d.justify_center())
+            .when(!listed && !short && self.view.1 > 315., |d| {
+                d.child(div().mb(px(14.)).child(logo(58.)))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
+                    .child(div().mt(px(4.)).mb(px(20.)).text_size(px(14.)).text_color(t.text2).child("PDFs, photos and notes"))
+            })
             .child(
                 div()
-                    .mt(px(8.))
-                    .font_family(DISPLAY_FONT)
-                    .text_size(px(theme::tokens::type_::page_title::SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text)
-                    .child("Skyleaf"),
-            )
-            .child(
-                div()
-                    .mt(px(if short { 12. } else { 24. }))
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(if narrow { 8. } else { 12. }))
                     .child(key_ring(open, self.start_key == Some(Open), radius, t))
                     .child(key_ring(note, self.start_key == Some(BlankNote), radius, t))
                     .child(key_ring(settings, self.start_key == Some(Settings), radius, t)),
             )
+            .when(!short, |d| {
+                d.child(div().mt(px(12.)).px(px(12.)).text_center().whitespace_normal()
+                    .text_size(px(12.)).line_height(px(18.)).text_color(t.text2)
+                    .child("Or drop a PDF, photo or text file anywhere in this window."))
+            })
             .children(self.recent_list(t, cx))
             .when(!short, |d| {
                 d.child(
@@ -301,7 +311,7 @@ impl Reader {
         if n == 0 {
             return None;
         }
-        let (text2, text) = (t.text2, t.text);
+        let (link_color, text) = (t.accent_fg, t.text);
         let (tile, remove) = (t.hover_tile(false, false), t.hover_tile(true, true));
         let radius = theme::tokens::radius::CONTROL;
         let link = |id: &'static str, label: &'static str, tooltip: &'static str, item: StartItem| {
@@ -312,7 +322,7 @@ impl Reader {
                 .flex()
                 .items_center()
                 .text_size(px(12.5))
-                .text_color(text2)
+                .text_color(link_color)
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.text_color(text).underline())
                 .child(label)
@@ -321,9 +331,8 @@ impl Reader {
             key_ring(link, self.start_key == Some(item), radius, t)
         };
         let header = div()
-            .h(px(28.))
-            .px(px(6.))
-            .mb(px(4.))
+            .h(px(36.))
+            .px(px(4.))
             .flex()
             .items_center()
             .justify_between()
@@ -348,13 +357,16 @@ impl Reader {
             );
         let rows = self.recent.iter().take(n).enumerate().map(|(i, f)| {
             let name = file_name(&f.path);
-            let folder = match f.path.parent() {
-                Some(p) if p.parent().is_none() => p.to_string_lossy().into_owned(),
-                Some(p) => file_name(p),
-                None => String::new(),
-            };
             let photo = crate::photo::is_photo(&f.path);
-            let page = (!photo && f.page > 0).then(|| format!(" · p. {}", f.page.saturating_add(1)));
+            let text_file = crate::notes::is_text(&f.path);
+            let detail = if photo || text_file {
+                f.path.extension().unwrap_or_default().to_string_lossy().to_uppercase()
+            } else {
+                format!("Page {}", f.page.saturating_add(1))
+            };
+            let ink = if photo {
+                gpui::rgb(if t.dark() { 0xff9fc9 } else { 0xa62f69 }).into()
+            } else if text_file { t.warn } else { t.accent_fg };
             let group: SharedString = format!("recent{i}").into();
             let (key, expected) = (f.key.clone(), f.key.clone());
             let full = f.path.to_string_lossy().into_owned();
@@ -363,15 +375,16 @@ impl Reader {
                 .id(("recent", i))
                 .group(group.clone())
                 .h(px(RECENT_ROW))
+                .border_t_1().border_color(t.stroke)
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(12.))
                 .rounded(px(radius))
                 .cursor(CursorStyle::PointingHand)
                 .when(focused, |d| d.bg(t.chosen))
                 .hover(move |s| tile.on(s))
-                .child(icon(if photo { "photo" } else { "document" }, 16., t.text2))
+                .child(icon(if photo { "photo" } else { "document" }, 20., ink))
                 .child(
                     div()
                         .flex_1()
@@ -381,18 +394,9 @@ impl Reader {
                         .text_color(t.text)
                         .child(name),
                 )
-                .when(self.view.0 >= 360., |d| {
-                    d.child(
-                        // (a long folder name is cut short, the page never)
-                        div()
-                            .flex_none()
-                            .max_w(px(160.))
-                            .flex()
-                            .text_size(px(12.))
-                            .text_color(t.text2)
-                            .child(div().min_w_0().truncate().child(folder))
-                            .children(page.map(|p| div().flex_none().child(with_figures(p, t.text2, FontWeight::NORMAL)))),
-                    )
+                .when(self.view.0 >= 324., |d| {
+                    d.child(div().flex_none().text_size(px(12.))
+                        .child(with_figures(detail, t.text2, FontWeight::NORMAL)))
                 })
                 .child(
                     div()
@@ -425,22 +429,11 @@ impl Reader {
             div()
                 .id("recent-list")
                 .occlude()
-                .mt(px(20.))
-                .w(px((self.view.0 - 32.).clamp(0., 440.)))
-                .flex()
-                .flex_col()
+                .mt(px(32.))
+                .w(px((self.view.0 - 32.).clamp(0., 420.)))
+                .flex().flex_col()
                 .child(header)
-                .child(
-                    div()
-                        .p(px(4.))
-                        .flex()
-                        .flex_col()
-                        .border_1()
-                        .border_color(t.stroke)
-                        .bg(t.pill)
-                        .rounded(px(theme::tokens::radius::WINDOW))
-                        .children(rows),
-                )
+                .children(rows)
                 .into_any_element(),
         )
     }
@@ -449,6 +442,14 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::StartItem::*;
+
+    #[test]
+    fn recent_rows_fit_above_the_version() {
+        assert_eq!(super::recent_count(150., 30), 0);
+        assert_eq!(super::recent_count(400., 30), 3);
+        assert_eq!(super::recent_count(600., 30), 8);
+        assert_eq!(super::recent_count(600., 1), 1);
+    }
 
     #[test]
     fn start_tab_order_only_includes_visible_actions() {

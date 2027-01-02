@@ -6,16 +6,19 @@ mod canvas;
 mod finder;
 mod reminders;
 mod scroll;
+mod sizing;
 mod tabs;
 mod tray;
+pub(crate) mod viewer_tray;
 mod voice;
 use reminders::notebook;
 pub use reminders::{at_login, reminders, remove_reminder, restore};
 use std::rc::Rc;
-mod chrome;
+pub(crate) mod chrome;
 mod find;
-mod glyph;
-mod material;
+pub(crate) use chrome::menu::{viewer_tray_menu, viewer_tray_message};
+pub(crate) mod glyph;
+pub(crate) mod material;
 mod storage;
 mod tasks;
 
@@ -33,7 +36,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-const HIDE_TOOLS: usize = 301;
 const REFRESH_GLASS: usize = 302;
 const NEW: usize = 101;
 const OPEN: usize = 102;
@@ -42,7 +44,6 @@ const SAVE_AS: usize = 104;
 const PIN: usize = 105;
 const OPACITY: usize = 106;
 const MORE: usize = 108;
-const MINIMIZE: usize = 109;
 const CLOSE: usize = 110;
 const BIGGER: usize = 111;
 const SMALLER: usize = 112;
@@ -62,11 +63,16 @@ const VOICE: usize = 124;
 const SPEAK: usize = 125;
 const LANGUAGES: usize = 126;
 const RESTORE_NOTES: usize = 135;
+const FIT_CONTENT: usize = 136;
+const HIDE_TRAY: usize = 137;
+const SETTINGS: usize = 138;
+const SHOW_CONTROLS: usize = 139;
+const FINDER_HINT: usize = 140;
 const FADE: usize = 307;
 const CARET: usize = 308;
 const WATCH: usize = 309;
-/// The slider's far end: the glass is never quite gone, so the sheet can still be found.
-const CLEAREST: u8 = 10;
+const REMEMBER_GLASS: usize = 310;
+
 const AUTOSAVE: usize = 304;
 const CHECKPOINT: usize = 306;
 /// Undo for the last note has run out.
@@ -102,6 +108,8 @@ fn error(owner: Option<HWND>, reason: &str) {
 
 struct Note {
     hwnd: HWND,
+    frame: sizing::Frame,
+    rails: crate::one_app::Rails,
     edit: HWND,
     find: HWND,
     finding: Cell<bool>,
@@ -124,14 +132,9 @@ struct Note {
     caret: Cell<Option<RECT>>,
     caret_on: Cell<bool>,
     blinks: Cell<u32>,
-    /// Whether the controls are wanted, and how much of them shows now (0 to 1).
-    revealed: Cell<bool>,
-    tools: Cell<f32>,
-    ticked: Cell<Option<std::time::Instant>>,
     notice: RefCell<Option<chrome::Notice>>,
     said_saved: Cell<Option<std::time::Instant>>,
     heading: RefCell<String>,
-    hover_tab: Cell<HWND>,
     zoom: Cell<i32>,
     dirty: Cell<bool>,
     auto_blocked: Cell<bool>,
@@ -143,18 +146,14 @@ struct Note {
     checkpoint: Cell<bool>,
     /// An empty note that only holds Undo for the one closed in its place, and goes with it.
     passing: Cell<bool>,
-    tab_delta: Cell<i32>,
     modal: Cell<bool>,
     hover: Cell<usize>,
     pressed: Cell<usize>,
     scroll: scroll::Scroll,
-    key_focus: Cell<usize>,
     draft_saved: Cell<bool>,
     recovery: RefCell<Option<(PathBuf, Document)>>,
     group: Cell<usize>,
     selected: Cell<bool>,
-    drag: Cell<Option<tabs::Drag>>,
-    moving: Cell<bool>,
     kept: Cell<bool>,
     index_failed: Cell<bool>,
     untitled: usize,
@@ -191,6 +190,29 @@ pub fn report(reason: &str) {
 }
 pub fn run(path: Option<PathBuf>) {
     run_files(path.into_iter().collect(), false);
+}
+
+/// The plus sign always creates a fresh editor, even with a saved notebook.
+pub(crate) fn requested_blank() -> Result<(), String> {
+    // A background group must not surface its previous tab, even for a frame.
+    let current = tray::current().filter(|n| unsafe {
+        IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool()
+    });
+    create(None, current.as_deref(), false).map(drop)
+}
+
+/// The native finder needs an owner. Reuse the current group when possible,
+/// otherwise give the finder one empty editor without restoring a session.
+pub(crate) fn requested_finder() -> Result<(), String> {
+    let note = match tray::current() {
+        Some(note) => {
+            note.activate_tab();
+            note
+        }
+        None => create(None, None, false)?,
+    };
+    note.command(FINDER);
+    Ok(())
 }
 
 pub fn run_files(mut paths: Vec<PathBuf>, startup: bool) {
@@ -239,7 +261,11 @@ fn run_loop(
         if startup {
             notebook::startup(&mut paths);
         } else if paths.is_empty() {
-            notebook::open()?;
+            match crate::ipc::note_start() {
+                crate::ipc::Request::Blank => requested_blank()?,
+                crate::ipc::Request::Finder => requested_finder()?,
+                _ => notebook::open()?,
+            }
         }
         for path in paths {
             match create(Some(path), active.as_deref(), startup) {
@@ -263,7 +289,12 @@ fn run_loop(
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if let Some(rx) = &requests {
                 while let Ok(p) = rx.try_recv() {
-                    let result = if p.is_none() { notebook::open() } else { create(p, None, false).map(drop) };
+                    let result = match p {
+                        crate::ipc::Request::Blank => requested_blank(),
+                        crate::ipc::Request::Finder => requested_finder(),
+                        crate::ipc::Request::Activate => notebook::open(),
+                        crate::ipc::Request::File(path) => create(Some(path), None, false).map(drop),
+                    };
                     if let Err(e) = result {
                         error(None, &e);
                     }
@@ -348,6 +379,7 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
         if let Some(empty) = untouched {
             empty.passing.set(true);
         }
+        note.size_before_show(Some(parent));
         note.join(parent);
         if untouched.is_some() {
             unsafe {
@@ -356,7 +388,11 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
             note.repaint();
         }
     } else {
-        note.restore_state();
+        if note.restore_state() {
+            note.frame.manual.set(true);
+        } else {
+            note.size_before_show(None);
+        }
         note.show_note(!startup);
     }
     Ok(note)
@@ -368,14 +404,14 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         None => Document::blank(),
     };
     let prefs = crate::settings::Settings::load();
-    let appearance = Appearance::new(prefs.theme);
+    let appearance = Appearance::new(&prefs);
     // Also catch changes made before the listener started or by an older build.
     appearance.apply_all();
     let failed = |e: windows::core::Error| format!("Couldn’t create the text editor.\n\n{e}");
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
         let hwnd = CreateWindowExW(
-            if tray::active() { WS_EX_TOOLWINDOW } else { WS_EX_APPWINDOW },
+            WS_EX_APPWINDOW,
             CLASS,
             w!("Skyleaf Notes"),
             WS_OVERLAPPEDWINDOW,
@@ -431,6 +467,8 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         let path_is_none = path.is_none();
         let draft = path.as_deref().is_some_and(autosave::is_draft);
         let note = Note {
+            frame: sizing::Frame::default(),
+            rails: crate::one_app::Rails::new(hwnd.0 as isize),
             find,
             finding: Cell::new(false),
             missing: Cell::new(false),
@@ -450,13 +488,9 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             caret: Cell::new(None),
             caret_on: Cell::new(false),
             blinks: Cell::new(0),
-            revealed: Cell::new(false),
-            tools: Cell::new(0.),
-            ticked: Cell::new(None),
             notice: RefCell::new(None),
             said_saved: Cell::new(None),
             heading: RefCell::default(),
-            hover_tab: Cell::default(),
             zoom: Cell::new(100),
             dirty: Cell::new(false),
             auto_blocked: Cell::new(false),
@@ -464,18 +498,14 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             exposed: Cell::new(false),
             checkpoint: Cell::new(false),
             passing: Cell::new(false),
-            tab_delta: Cell::new(0),
             modal: Cell::new(false),
             hover: Cell::new(0),
             pressed: Cell::new(0),
             scroll: Default::default(),
-            key_focus: Cell::new(0),
             draft_saved: Cell::new(draft),
             recovery: RefCell::new(None),
             group: Cell::new(tabs::new_id()),
             selected: Cell::new(true),
-            drag: Cell::new(None),
-            moving: Cell::new(false),
             kept: Cell::new(false),
             index_failed: Cell::new(false),
             untitled: if path_is_none || draft { tabs::next_title(title) } else { 0 },
@@ -503,6 +533,57 @@ impl Drop for Pending {
 }
 
 impl Note {
+    fn update_rails(&self) {
+        if !self.selected.get() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            return;
+        }
+        let appearance = self.appearance.get();
+        self.rails.glass_floor((self.least.get() * 100.).ceil() as u8);
+        let tabs = self.members();
+        if let Some(i) = tabs.iter().position(|t| t.hwnd == self.hwnd) {
+            let names = tabs.iter().map(|t| {
+                if t.dirty.get() { format!("• {}", t.name()) } else { t.name() }
+            }).collect();
+            self.rails.tabs(names, i);
+        }
+        self.rails.update(&self.name(), appearance.kind, self.pinned.get(), self.alpha.get(), true, appearance.ui_size);
+    }
+
+    fn rail_commands(&self) {
+        use crate::one_app::Command;
+        while let Some(command) = self.rails.take() {
+            // A tab change may hide or destroy the owner before the next posted command.
+            if !self.selected.get() || self.modal.get() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                continue;
+            }
+            match command {
+                Command::New => self.command(NEW),
+                Command::Pin => self.command(PIN),
+                Command::More => self.command(MORE),
+                Command::Glass(value) => {
+                    self.change_glass(value.clamp(crate::one_app::MIN_GLASS, 100));
+                    // Coalesce pointer moves and key repeats. Only remember placement
+                    // once the drag ends, as the in-sheet slider did on release.
+                    unsafe { SetTimer(Some(self.hwnd), REMEMBER_GLASS, 120, None); }
+                }
+                Command::Tab(i) => {
+                    if let Some(tab) = self.members().get(i) {
+                        tab.activate_tab();
+                    }
+                }
+                Command::CloseTab(i) => {
+                    if let Some(tab) = self.members().get(i) {
+                        tab.close_from(self);
+                    }
+                }
+                Command::MoveTab { from, owner, to, x, y } => self.move_tab(from, owner, to, POINT { x, y }),
+                Command::Fit | Command::ZoomOut | Command::Actual | Command::ZoomIn | Command::Page
+                | Command::PhotoPrev | Command::PhotoNext => {}
+
+            }
+        }
+    }
+
     fn show_note(&self, focus: bool) {
         let hidden = self.path.borrow().as_ref().is_some_and(|p| {
             HIDDEN.with_borrow(|all| all.iter().any(|h| crate::forms::same_path(h, p)))
@@ -520,17 +601,20 @@ impl Note {
             self.set_pin(self.pinned.get());
             if focus {
                 let _ = SetFocus(Some(self.edit));
-                self.reveal();
             }
         }
+        self.update_rails();
     }
 
     fn key_message(&self, msg: &MSG) -> bool {
         if self.modal.get() {
             return false;
         }
-        if msg.hwnd == self.edit && matches!(msg.message, WM_CHAR | WM_PASTE | WM_CUT) {
-            self.hide_tools();
+        if matches!(msg.message, WM_CHAR | WM_PASTE | WM_CUT) {
+            self.rails.hide();
+        }
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_IME_STARTCOMPOSITION) {
+            self.rails.hide();
         }
         if msg.message != WM_KEYDOWN && !(msg.message == WM_SYSKEYDOWN && msg.wParam.0 == 0x79) {
             return false;
@@ -541,43 +625,30 @@ impl Note {
         }
         let (key, ctrl, shift) = (msg.wParam.0, down(VK_CONTROL), down(VK_SHIFT));
         let repeated = msg.lParam.0 & (1 << 30) != 0;
-        let focus = self.key_focus.get();
-        if key == 0x75 || focus != 0 && !ctrl {
-            if focus != 0 && matches!(key, 0x1b | 0x75) {
-                self.key_focus.set(0);
-                self.repaint();
-                unsafe {
-                    let _ = SetFocus(Some(self.edit));
+        if !ctrl {
+            if key == 0x75 {
+                if !repeated {
+                    self.update_rails();
+                    self.rails.key("f6", shift);
+                    self.follow_caret();
                 }
-            } else if key == 0x75 || key == 9 || matches!(key, 0x25 | 0x27) && focus != OPACITY {
-                self.reveal();
-                let ids = self.toolbar_order();
-                if !ids.is_empty() {
-                    let i = ids.iter().position(|&x| x == focus);
-                    let prev = shift || key == 0x25;
-                    let next = i.map_or(if prev { ids.len() - 1 } else { 0 }, |i| {
-                        if prev { (i + ids.len() - 1) % ids.len() } else { (i + 1) % ids.len() }
-                    });
-                    self.key_focus.set(ids[next]);
-                    self.repaint();
-                }
-            } else if focus == OPACITY && matches!(key, 0x25 | 0x27 | 0x24 | 0x23) {
-                self.change_glass(match key {
-                    0x25 => self.alpha.get().saturating_sub(5).max(CLEAREST),
-                    0x27 => (self.alpha.get() + 5).min(100),
-                    0x24 => CLEAREST,
-                    _ => 100,
-                });
-                self.remember();
-            } else if matches!(key, 13 | 32) && !repeated {
-                self.key_focus.set(0);
-                self.command(focus);
-            } else if !matches!(key, 0x10..=0x12) {
-                self.key_focus.set(0);
-                self.repaint();
-                return false;
+                return true;
             }
-            return true;
+            let name = match key {
+                9 => "tab",
+                13 => "enter",
+                32 => "space",
+                0x25 => "left",
+                0x27 => "right",
+                0x24 => "home",
+                0x23 => "end",
+                0x1b => "escape",
+                _ => "",
+            };
+            if !name.is_empty() && self.rails.key(name, shift) {
+                self.follow_caret();
+                return true;
+            }
         }
         if ctrl && key == 9 {
             self.next_tab(shift);
@@ -587,7 +658,7 @@ impl Note {
             if self.finding.get() {
                 DISMISS
             } else {
-                self.hide_tools();
+                self.rails.hide();
                 return true;
             }
         } else if msg.hwnd == self.find && key == 13 {
@@ -622,6 +693,7 @@ fn heading(text: &str) -> Option<String> {
 fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
     match (ctrl, shift, key) {
         (true, false, 0x46) => FIND,
+        (true, true, 0x46) => FIT_CONTENT,
         (true, false, 0x0d) => TASK,
         (false, false, 0x72) => NEXT,
         (false, true, 0x72) => PREV,
@@ -631,9 +703,12 @@ fn shortcut(key: usize, ctrl: bool, shift: bool) -> usize {
         (true, false, 0x53) => SAVE,
         (true, true, 0x53) | (false, false, 0x7b) => SAVE_AS,
         (true, true, 0x54) => PIN,
-        (true, false, 0x50) => FINDER,
+        (true, true, 0x50) => FINDER,
+        (true, false, 0x50) => FINDER_HINT,
+        (true, false, 0xbc) => SETTINGS,
         (true, true, 0x4f) => OPACITY,
         (true, false, 0x57) => CLOSE_TAB,
+        (true, false, 0x73) => CLOSE_TAB,
         (false, false, 0x79) => MORE,
         (true, _, 0xbb | 0x6b) => BIGGER,
         (true, _, 0xbd | 0x6d) => SMALLER,
@@ -865,8 +940,13 @@ impl Note {
 
     /// More or less glass under the text. The text itself never changes.
     fn change_glass(&self, amount: u8) {
-        if self.alpha.replace(amount) != amount {
-            self.redraw_all();
+        let old = self.alpha.replace(amount);
+        if old != amount {
+            if amount == 100 || old == 100 || self.paper.borrow().is_none() {
+                self.refresh_paper();
+            } else {
+                self.redraw_all();
+            }
             unsafe {
                 SetTimer(Some(self.hwnd), WATCH, material::LOOK, None);
             }
@@ -893,11 +973,21 @@ impl Note {
         self.pinned.get() == on
     }
 
+    fn open_document(&self, path: PathBuf) -> Result<(), String> {
+        if is_text(&path) {
+            return create(Some(path), Some(self), false).map(drop);
+        }
+        // Pass a single absolute argument. Even a file named like a switch is a path.
+        std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg(std::path::absolute(path)?).spawn())
+            .map(drop)
+            .map_err(|e| format!("Couldn’t open a file.\n\n{e}"))
+    }
+
     fn command(&self, id: usize) {
         if self.modal.replace(true) {
             return;
         }
-        self.key_focus.set(0);
         match id {
             NEW => {
                 if let Err(e) = create(None, Some(self), false) {
@@ -905,10 +995,24 @@ impl Note {
                 }
             }
             FINDER => self.open_finder(),
+            FINDER_HINT => self.say(chrome::Said::FinderKey),
+            SHOW_CONTROLS => {
+                self.update_rails();
+                if !self.rails.focused() {
+                    self.rails.key("f6", false);
+                    self.follow_caret();
+                }
+            }
+            SETTINGS => {
+                if let Err(e) = crate::app::launch_settings() {
+                    error(Some(self.hwnd), &e);
+                }
+            }
+            FIT_CONTENT => self.fit_sheet(),
             UNDO => self.reopen_closed(),
             OPEN => {
-                if let Some(path) = crate::dialog::open_text(self.hwnd.0 as isize)
-                    && let Err(e) = create(Some(path), Some(self), false)
+                if let Some(path) = crate::dialog::open_file(self.hwnd.0 as isize)
+                    && let Err(e) = self.open_document(path)
                 {
                     error(Some(self.hwnd), &e);
                 }
@@ -942,18 +1046,24 @@ impl Note {
                 if !self.set_pin(!self.pinned.get()) {
                     error(Some(self.hwnd), "Windows couldn’t change Always on top. Try again.");
                 }
+                // Give Ctrl+Shift+T the same brief feedback as in the viewer.
+                // Restoring a window calls set_pin directly and stays quiet.
+                self.rails.show();
             }
-            OPACITY => self.change_glass(if self.alpha.get() <= 25 { 100 } else { self.alpha.get() - 25 }),
+            OPACITY if self.rails.glass_allowed() => {
+                self.change_glass(crate::one_app::next_glass(self.alpha.get()));
+                self.rails.show();
+            }
             FIND => self.show_find(true),
             TASK => self.toggle_task(),
             NEXT | PREV => self.find_match(id == PREV, false),
             DISMISS => self.show_find(false),
             CLOSE => self.close_tabs(true),
-            MINIMIZE => unsafe {
-                let _ = ShowWindow(self.hwnd, if tray::active() { SW_HIDE } else { SW_MINIMIZE });
-            },
+            HIDE_TRAY if tray::active() => {
+                self.rails.hide();
+                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            }
             MORE => {
-                self.reveal();
                 let mut choice = self.menu();
                 self.modal.set(false);
                 // (the text size stays at hand until the menu is closed)
@@ -974,7 +1084,7 @@ impl Note {
                     SMALLER => self.zoom.get() - 10,
                     _ => 100,
                 }
-                .clamp(60, 300);
+                .clamp(50, 300);
                 if self.send(EM_SETZOOM, zoom as usize, 100) != 0 {
                     self.zoom.set(zoom);
                     self.layout();
@@ -1011,29 +1121,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 
 impl Note {
     fn handle(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-        if self.tab_event(msg, w, l) || self.scroll_event(msg, w, l) {
-            return Some(LRESULT((msg == WM_MOVING) as isize));
+        self.track_placement(msg);
+        if msg == crate::one_app::WAKE {
+            self.rail_commands();
+            return Some(LRESULT(0));
+        }
+        if self.scroll_event(msg, w, l) {
+            return Some(LRESULT(0));
         }
         let hwnd = self.hwnd;
         let point = || POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         unsafe {
             match msg {
-                WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => return self.menu_item_message(msg, w, l),
+                WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => return viewer_tray_message(msg, w, l),
                 WM_TIMER if matches!(w.0, AUTOSAVE | CHECKPOINT) => {
                     if !self.modal.get() {
                         self.flush_note(true);
                     }
                 }
-                WM_SYSCOMMAND if w.0 & 0xfff0 == SC_MINIMIZE as usize && tray::active() => {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                WM_TIMER if w.0 == REMEMBER_GLASS => {
+                    if !self.modal.get() && GetCapture().0.is_null() {
+                        let _ = KillTimer(Some(hwnd), REMEMBER_GLASS);
+                        self.remember();
+                    }
+                }
+                WM_EXITSIZEMOVE => {
+                    self.remember();
+                    return None;
                 }
                 WM_NCHITTEST => {
                     let mut pt = point();
                     let _ = ScreenToClient(hwnd, &mut pt);
-                    let hit = self.hit(pt);
-                    return Some(LRESULT(
-                        if hit == HTCAPTION && self.on_tab_row(pt) { HTCLIENT } else { hit } as isize
-                    ));
+                    return Some(LRESULT(self.hit(pt) as isize));
                 }
                 WM_GETMINMAXINFO => {
                     let min = &mut *(l.0 as *mut MINMAXINFO);
@@ -1064,7 +1183,8 @@ impl Note {
                     appearance::reload();
                 }
                 WM_SIZE if w.0 != SIZE_MINIMIZED as usize => self.layout(),
-                WM_WINDOWPOSCHANGED if self.appearance.get().glass => {
+                WM_SIZE => self.rails.hide(),
+                WM_WINDOWPOSCHANGED if self.appearance.get().glass && self.alpha.get() < 100 => {
                     let pos = &*(l.0 as *const WINDOWPOS);
                     if self.selected.get() && !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool()
                     {
@@ -1082,7 +1202,7 @@ impl Note {
                     tray::focused(self.hwnd);
                     let _ = SetFocus(Some(self.edit));
                 }
-                WM_CONTEXTMENU if w.0 == self.edit.0 as usize => {
+                WM_CONTEXTMENU if w.0 == self.edit.0 as usize || w.0 == hwnd.0 as usize => {
                     let mut pt = point();
                     if l.0 == -1 {
                         let _ = GetCaretPos(&mut pt);
@@ -1098,38 +1218,7 @@ impl Note {
                 WM_TIMER if w.0 == FADE => self.fade(),
                 WM_TIMER if w.0 == CARET => self.blink(),
                 WM_TIMER if w.0 == WATCH => self.watch(),
-                WM_NCMOUSEMOVE => {
-                    if w.0 == HTCAPTION as usize {
-                        self.reveal();
-                    }
-                    return None;
-                }
-                WM_TIMER if w.0 == HIDE_TOOLS => {
-                    if self.pressed.get() == 0
-                        && self.key_focus.get() == 0
-                        && self.drag.get().is_none()
-                        && !self.modal.get()
-                    {
-                        let mut p = POINT::default();
-                        let _ = GetCursorPos(&mut p);
-                        let _ = ScreenToClient(hwnd, &mut p);
-                        if self.button_at(p) == 0 && !self.on_tab_row(p) {
-                            self.hide_tools();
-                        }
-                    }
-                }
                 WM_MOUSEMOVE => {
-                    self.reveal();
-                    let tab = self.hit_tab(point()).map_or(HWND::default(), |(tab, _)| tab);
-                    if self.hover_tab.replace(tab) != tab {
-                        self.repaint();
-                    }
-                    if self.pressed.get() == OPACITY {
-                        if w.0 & 1 != 0 {
-                            self.slide(point().x);
-                        }
-                        return Some(LRESULT(0));
-                    }
                     let id = self.button_at(point());
                     if self.hover.replace(id) != id {
                         self.repaint();
@@ -1144,24 +1233,13 @@ impl Note {
                 }
                 WM_MOUSELEAVE => {
                     self.hover.set(0);
-                    self.hover_tab.set(HWND::default());
                     self.repaint();
                 }
                 WM_LBUTTONDOWN => {
-                    self.key_focus.set(0);
-                    let id = if self.tools_visible() {
-                        self.button_at(point())
-                    } else {
-                        self.reveal();
-                        0
-                    };
+                    let id = self.button_at(point());
                     if id != 0 {
                         self.pressed.set(id);
                         SetCapture(hwnd);
-                        self.reveal();
-                        if id == OPACITY {
-                            self.slide(point().x);
-                        }
                     } else {
                         let _ = SetFocus(Some(self.edit));
                     }
@@ -1171,11 +1249,7 @@ impl Note {
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
-                    if id == OPACITY {
-                        self.slide(point().x);
-                        self.repaint();
-                        self.remember();
-                    } else if id != 0 && id == self.button_at(point()) {
+                    if id != 0 && id == self.button_at(point()) {
                         self.command(id);
                     }
                 }
@@ -1274,6 +1348,7 @@ mod tests {
             assert_eq!(shortcut(*c as usize, true, false), 0);
         }
         assert_eq!(shortcut(0x0d, true, false), TASK);
+        assert_eq!(shortcut(0x46, true, true), FIT_CONTENT);
         assert_eq!(shortcut(0x0d, false, false), 0);
         assert_eq!(shortcut(0x53, true, false), SAVE);
         assert_eq!(shortcut(0x53, true, true), SAVE_AS);
@@ -1281,7 +1356,12 @@ mod tests {
         assert_eq!(shortcut(0x4e, true, false), NEW);
         assert_eq!(shortcut(0x4e, true, true), DETACH);
         assert_eq!(shortcut(0x57, true, false), CLOSE_TAB);
-        assert_eq!(shortcut(0x50, true, false), FINDER);
+        assert_eq!(shortcut(0x50, true, true), FINDER);
+        assert_eq!(shortcut(0x50, true, false), FINDER_HINT);
+        assert_eq!(shortcut(0xbc, true, false), SETTINGS);
+        assert_eq!(shortcut(0x4f, true, true), OPACITY);
+        assert_eq!(shortcut(0x4f, true, false), OPEN);
+        assert_eq!(shortcut(0x73, true, false), CLOSE_TAB);
     }
 
     #[test]

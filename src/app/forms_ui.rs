@@ -263,6 +263,8 @@ impl Reader {
         let doc_id = self.t.doc_id;
         self.t.saving = true;
         self.asking = true;
+        self.release_alpha();
+        cx.notify();
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(dialog::save_pdf(owner, &folder, &name));
@@ -523,7 +525,7 @@ impl Reader {
                     .items_center()
                     .gap(px(8.0))
                     .child(super::logo(20.0))
-                    .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Save your changes?")),
+                    .child(div().when(narrow, |d| d.flex_1().min_w_0()).font_family(DISPLAY_FONT).text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Save your changes?")),
             )
             .child(
                 div()

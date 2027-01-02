@@ -32,8 +32,41 @@ const MAGIC: usize = 0x534B_4C46;
 const QUEUE: usize = 64;
 const MAX_UNITS: usize = 32_767;
 
-/// What the running copy is asked: show this file (or just come to the front).
-pub type Request = Option<PathBuf>;
+/// An empty legacy activation resumes Notes. Blank and Find are distinct
+/// commands, so an older peer can decline them without opening a notebook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Activate,
+    File(PathBuf),
+    Blank,
+    Finder,
+}
+
+const BLANK: usize = 0x534B_4E42;
+const FINDER: usize = 0x534B_4E46;
+pub const NEW_NOTE: &str = "--new-note";
+pub const FIND_NOTE: &str = "--find-note";
+
+pub fn note_start() -> Request {
+    match std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+        Some(NEW_NOTE) => Request::Blank,
+        Some(FIND_NOTE) => Request::Finder,
+        _ => Request::Activate,
+    }
+}
+
+fn route(tag: usize, units: &[u16], notes: bool) -> Option<Request> {
+    match tag {
+        BLANK if notes && units.is_empty() => Some(Request::Blank),
+        FINDER if notes && units.is_empty() => Some(Request::Finder),
+        MAGIC => match request(units, notes)? {
+            None => Some(Request::Activate),
+            Some(p) if !notes || crate::notes::is_text(&p) => Some(Request::File(p)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 static SENDER: OnceLock<flume::Sender<Request>> = OnceLock::new();
 static ACCEPTING: AtomicBool = AtomicBool::new(true);
@@ -169,7 +202,13 @@ fn send(hwnd: HWND, source: HWND, path: Option<&Path>) -> bool {
     let wide: Vec<u16> = path.map(|p| p.as_os_str().encode_wide().collect()).unwrap_or_default();
     if wide.len() > MAX_UNITS { return false; }
     let data = COPYDATASTRUCT {
-        dwData: MAGIC,
+        dwData: if path.is_none() && NOTES.load(Ordering::Relaxed) {
+            match note_start() {
+                Request::Blank => BLANK,
+                Request::Finder => FINDER,
+                _ => MAGIC,
+            }
+        } else { MAGIC },
         cbData: (wide.len() * 2) as u32,
         lpData: if wide.is_empty() { std::ptr::null_mut() } else { wide.as_ptr() as *mut _ },
     };
@@ -289,7 +328,7 @@ fn message_window(class: PCWSTR) -> Option<HWND> {
 /// Do not probe the filesystem on the receiving UI thread. A UNC path may
 /// need network I/O. The document worker will handle a missing file, but notes load on their
 /// one UI thread, so a shared file gets a note process of its own.
-fn request(units: &[u16], notes: bool) -> Option<Request> {
+fn request(units: &[u16], notes: bool) -> Option<Option<PathBuf>> {
     if units.is_empty() { return Some(None); }
     if units.len() > MAX_UNITS || units.contains(&0) { return None; }
     let path = PathBuf::from(OsString::from_wide(units));
@@ -305,7 +344,7 @@ fn request(units: &[u16], notes: bool) -> Option<Request> {
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_COPYDATA && lparam.0 != 0 {
         let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-        if data.dwData != MAGIC || !data.cbData.is_multiple_of(2) || data.cbData as usize > MAX_UNITS * 2
+        if !matches!(data.dwData, MAGIC | BLANK | FINDER) || !data.cbData.is_multiple_of(2) || data.cbData as usize > MAX_UNITS * 2
             || peer_pid(HWND(wparam.0 as *mut _)).is_none() {
             return LRESULT(0);
         }
@@ -318,8 +357,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             unsafe { std::slice::from_raw_parts(ptr, data.cbData as usize / 2) }
         };
         let notes = NOTES.load(Ordering::Relaxed);
-        let Some(path) = request(units, notes) else { return LRESULT(0) };
-        if notes && path.as_ref().is_some_and(|p| !crate::notes::is_text(p)) { return LRESULT(0); }
+        let Some(path) = route(data.dwData, units, notes) else { return LRESULT(0) };
         let taken = ACCEPTING.load(Ordering::SeqCst) && SENDER.get().is_some_and(|tx| tx.try_send(path).is_ok());
         if notes && taken {
             use windows::Win32::UI::WindowsAndMessaging::{PostMessageW,WM_NULL};
@@ -344,6 +382,18 @@ mod tests {
         assert!(!same(r"C:\Apps\Skyleaf\update-7\previous\skyleaf.exe"));
         assert!(!same(r"C:\Apps\Skyleaf\.skyleaf-maintenance\update-7\previous\other.exe"));
         assert!(!same("skyleaf.exe"));
+    }
+
+    #[test]
+    fn blank_and_find_never_resume_a_session() {
+        assert_eq!(route(MAGIC, &[], true), Some(Request::Activate));
+        assert_eq!(route(BLANK, &[], true), Some(Request::Blank));
+        assert_eq!(route(FINDER, &[], true), Some(Request::Finder));
+        for tag in [BLANK, FINDER] {
+            assert_eq!(route(tag, &[], false), None);
+            assert_eq!(route(tag, &[1], true), None);
+        }
+        assert_eq!(route(MAGIC, &r"C:\work\page.pdf".encode_utf16().collect::<Vec<_>>(), true), None);
     }
 
     #[test]

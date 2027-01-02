@@ -11,9 +11,9 @@ Free and open source. Extract the ZIP and run the app.</p>
 
 <p align="center"><b><a href="https://github.com/zoranmod/skyleaf/releases/latest">Download for Windows x64</a></b> &nbsp;·&nbsp; <a href="#notes">Notes</a> &nbsp;·&nbsp; <a href="#pdfs">PDFs</a> &nbsp;·&nbsp; <a href="#photos">Photos</a> &nbsp;·&nbsp; <a href="docs/manual.md">Manual</a></p>
 
-![A page of the Six Ridges trail guide and a picture of a green valley in two clean windows](docs/images/clean-view.png)
+![A PDF page, a photo with its controls showing, and a note: three windows of one design](docs/images/clean-view.png)
 
-**Clean view** wraps each window around the page or photo. Press **Ctrl+Shift+F** to switch views. Move the pointer to the edge to bring the controls back. Press **Ctrl+Shift+T** to keep a reference above your other windows.
+Your page, photo or note fills the window. Pause at the top or bottom edge to show the controls outside it. If space is tight, press **F6**. **Ctrl+Shift+F** fits the window to its content. Pin it above your work with **Ctrl+Shift+T** and adjust the glass independently.
 
 ## Getting started
 
@@ -21,7 +21,7 @@ Free and open source. Extract the ZIP and run the app.</p>
 2. Extract the **whole folder** to a writable location, such as `%LOCALAPPDATA%\Programs\Skyleaf`. Keep the files together.
 3. Run `skyleaf.exe`. Drop a file onto the window, press **Ctrl+O** to open one, or **Ctrl+N** to start a note.
 
-**Already using Skyleaf?** Save your work, close other Skyleaf windows and choose **⋯ → Check for updates → Install and restart** in the reader.
+**Already using Skyleaf?** Save your work, close other Skyleaf windows and choose **Settings → About → Check for updates → Install and restart**.
 
 Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates require Windows 10 1803 or later. The binaries are unsigned. A SHA-256 file accompanies each ZIP so you can check the download.
 
@@ -34,11 +34,11 @@ Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates
 <table>
 <tr>
 <td width="50%"><img src="docs/images/skyleaf-notes.png" alt="A note with two tabs, a checklist and the three controls at its foot"><br><b>Three controls.</b> A new note, the pin and the glass. They appear when you reach for them. <b>Ctrl+Enter</b> makes a task, a click checks it.</td>
-<td width="50%"><img src="docs/images/notes-find.png" alt="The Find a note window listing notes by their first line"><br><b>Find any note.</b> Press <b>Ctrl+P</b> and type a word from it. Each note is called by its first line, no file names needed.</td>
+<td width="50%"><img src="docs/images/notes-find.png" alt="The Find a note window listing notes by their first line"><br><b>Find any note.</b> Press <b>Ctrl+Shift+P</b> and type a word from it. Each note is called by its first line, no file names needed.</td>
 </tr>
 </table>
 
-- **Everything saves as you type.** Close the window and your tabs return next time. Close a tab by mistake and **Undo** brings it back.
+- **Everything saves as you type.** Choose **Notes** on the start screen to resume your notebook. **Ctrl+N** starts a fresh note. Close a tab by mistake and **Undo** brings it back.
 - **Existing text files autosave in place.** Skyleaf opens `.txt`, `.md` and `.log` as plain text. Press **F12** before editing if you want to work on a copy.
 - **Notes at sign-in.** Turn on **Settings → General → Bring notes back at sign-in**, or choose **⋯ → Open at sign-in** in single notes.
 - **Light as a note should be.** A note opens in about 50 ms and takes next to no processor time while it rests.
@@ -53,7 +53,7 @@ Search with **Ctrl+F**, jump to a page with **Ctrl+G** or use the thumbnails. Sk
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/side-by-side.png" alt="Two editions of the trail guide in a split window"><br><b>Compare editions.</b> Open two tabs and press <b>Ctrl+Shift+S</b> to see them side by side. Link their scrolling with <b>Ctrl+Shift+L</b>.</td>
+<td width="50%"><img src="docs/images/side-by-side.png" alt="Two editions of the trail guide in a split window"><br><b>Compare editions.</b> Open two tabs and press <b>Ctrl+\</b> to see them side by side. Link their scrolling with <b>Ctrl+Shift+L</b>.</td>
 <td width="50%"><img src="docs/images/add-text.png" alt="Adding a reminder to the page with the text tool"><br><b>Fill forms or add text.</b> Press <b>Ctrl+T</b> and click anywhere, even on a scan. Your text prints with the page. Double-click it to edit it later.</td>
 </tr>
 </table>
@@ -64,7 +64,7 @@ Use **Ctrl+S** to save a PDF or **F12** for a copy. Added text leaves the origin
 
 Open a picture and browse its folder with **←** and **→**. Turn the wheel to zoom around the pointer. Double-click to switch between fit and actual pixels.
 
-![A lake at dusk with a strip of photos from the same folder in Light theme](docs/images/photo-light.png)
+![A lake at dusk in Light theme, its controls outside the photo and a strip of the folder beside it](docs/images/photo-light.png)
 
 - **Formats** include JPEG, PNG, WebP, GIF (first frame), BMP, TIFF and ICO. HEIC, HEIF and AVIF need a compatible Windows codec.
 - **Ctrl+R** turns the view. **Save rotation** changes the file. For JPEG it updates the orientation without recompressing the photo. For supported PNGs it rotates the pixels. **F12** exports a PNG copy.
@@ -79,12 +79,12 @@ Open a picture and browse its folder with **←** and **→**. Turn the wheel to
 
 ## Settings
 
-Press **Ctrl+,** to open Settings. Choose whether photos and PDFs open in tabs or windows, which use clean view and when their thumbnail panels appear. **General → Default apps → Set defaults…** opens the Windows file association settings.
+Press **Ctrl+,** to open Settings. Choose whether photos and PDFs open in tabs or windows, whether the window fits the content and when thumbnails appear. **General → Default apps → Set defaults…** opens the Windows file association settings.
 
 <table>
 <tr>
 <td width="50%"><img src="docs/images/settings-general.png" alt="General settings for photos, PDFs, default apps and startup reminders"><br><b>General</b> lets you manage startup reminders and choose how each file type opens.</td>
-<td width="50%"><img src="docs/images/settings.png" alt="Appearance settings in Dark theme with the pinned opacity slider at 85%"><br><b>Appearance</b> controls the shared theme, toolbar size and how far a pinned viewer fades.</td>
+<td width="50%"><img src="docs/images/settings.png" alt="Appearance settings in Dark theme"><br><b>Appearance</b> controls the shared theme, control size and Night pages. Adjust the glass in each window.</td>
 </tr>
 </table>
 
@@ -94,9 +94,11 @@ Back up `%APPDATA%\Skyleaf` before moving to a new PC or removing your profile. 
 
 | Action | Keys |
 |---|---|
-| Open a file · print · menu · settings | **Ctrl+O** · **Ctrl+P** · **F10** · **Ctrl+,** |
-| New note · find a note · make or check a task | **Ctrl+N** · **Ctrl+P** · **Ctrl+Enter** |
-| Clean view · always on top · thumbnails | **Ctrl+Shift+F** · **Ctrl+Shift+T** · **F9** |
+| Show controls · dismiss · menu · settings | **F6** · **Esc** · **F10** · **Ctrl+,** |
+| Open a file · save a copy · print a PDF or photo | **Ctrl+O** · **Ctrl+Shift+S** or **F12** · **Ctrl+P** |
+| New note · find a note · make or check a task | **Ctrl+N** · **Ctrl+Shift+P** · **Ctrl+Enter** |
+| Fit window to content · pin on top · glass | **Ctrl+Shift+F** · **Ctrl+Shift+T** · **Ctrl+Shift+O** |
+| Thumbnails · side by side · move tab to new window | **F9** · **Ctrl+\\** · **Ctrl+Shift+N** |
 | Find · go to page · add text to a PDF | **Ctrl+F** · **Ctrl+G** · **Ctrl+T** |
 | Fit · actual size · rotate | **Ctrl+9** · **Ctrl+0** · **Ctrl+R** |
 

@@ -30,6 +30,15 @@ impl Note {
     }
 
     pub(super) fn refresh_paper(&self) {
+        // A solid editor never needs a full-window background bitmap. Delay
+        // sampling until the first transparency request, also on a tab change.
+        if self.alpha.get() == 100 {
+            self.paper.take();
+            self.least.set(0.);
+            self.rails.glass_floor(0);
+            self.redraw_all();
+            return;
+        }
         let look = self.appearance.get();
         let r = self.bounds();
         let (w, h) = (r.right, r.bottom);
@@ -40,8 +49,8 @@ impl Note {
         } else {
             None
         };
-        // (without a picture of what is behind, as on older Windows, a safe middle)
-        self.least.set(sheet.as_ref().map_or(0.75, |s| s.least));
+        // Never rely on unseen desktop colours to make text legible.
+        let floor = sheet.as_ref().map_or(1., |s| s.least);
         self.around.set(None);
         unsafe {
             SetTimer(Some(self.hwnd), WATCH, LOOK, None);
@@ -51,6 +60,8 @@ impl Note {
             finish(&mut paper, look.kind);
             Some(paper)
         }));
+        self.least.set(if self.paper.borrow().is_some() { floor } else { 1. });
+        self.rails.glass_floor((self.least.get() * 100.).ceil() as u8);
         self.redraw_all();
     }
 }
@@ -88,7 +99,7 @@ impl Drop for Behind {
     }
 }
 
-pub(super) fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
+pub(crate) fn materialize(b: &crate::glass::Backdrop, w: i32, h: i32) -> Option<Dib> {
     let size = b.image.size(0);
     stretch(b.image.as_bytes(0)?, (size.width.0, size.height.0), (w, h))
 }
@@ -152,7 +163,7 @@ fn thumb_pixel(x: f32, y: f32, radius: f32, stroke: f32, edge: u32) -> u32 {
     ((outer * 255.).round() as u32) << 24 | component(24) << 16 | component(16) << 8 | component(8)
 }
 
-pub(super) fn thumb(dc: HDC, x: i32, y: i32, radius: i32, stroke: i32, edge: u32) {
+pub(crate) fn thumb(dc: HDC, x: i32, y: i32, radius: i32, stroke: i32, edge: u32) {
     let d = radius * 2;
     let Some(mut layer) = Dib::new(d, d) else {
         return;

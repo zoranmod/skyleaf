@@ -1,21 +1,36 @@
-//! What surrounds the text: a title row and three controls, there only while they are wanted.
+//! The reading sheet, explicit Find and temporary messages in the lower margin.
+#[path = "error_ui.rs"]
+mod error_ui;
 #[path = "menu.rs"]
-mod menu;
+pub(crate) mod menu;
 
 use super::*;
 use crate::dib::Dib;
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 
-/// The controls come in and go out softly, unless Windows is set to show no animations.
 const IN: f32 = 0.12;
-const OUT: f32 = 0.2;
 const TICK: u32 = 15;
-/// They stay this long once the pointer is still, as in the reader.
-const STAY: u32 = 1200;
+// Saved and Undo use the reading margin. A failed write needs space for actions.
+pub(super) const READING_MARGIN: i32 = 24;
+const FIND_HEIGHT: i32 = 48;
+
+// Only explicit Find has a child window inside the sheet. Neither popup
+// visibility nor a transient Saved/Undo message changes the editor bounds.
+fn sheet_editor(r: RECT, finding: bool, px: impl Fn(i32) -> i32) -> RECT {
+    let margin = px(READING_MARGIN);
+    let foot = if finding { px(FIND_HEIGHT) } else { margin };
+    RECT {
+        left: margin,
+        top: margin,
+        right: r.right - margin,
+        bottom: r.bottom - foot,
+    }
+}
 
 pub(super) fn rgb(c: u32) -> COLORREF {
     COLORREF(c.swap_bytes() & 0x00ff_ffff)
@@ -33,7 +48,10 @@ pub(super) fn frame(hwnd: HWND, kind: Kind) {
 pub(super) fn place(hwnd: HWND, kind: Kind) {
     frame(hwnd, kind);
     unsafe {
-        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut m = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
             return;
         }
@@ -48,7 +66,10 @@ pub(super) fn place(hwnd: HWND, kind: Kind) {
         let fg = GetForegroundWindow();
         let mut class = [0; 32];
         let n = GetClassNameW(fg, &mut class);
-        if class[..n.max(0) as usize].iter().copied().eq("SkyleafNote".encode_utf16())
+        if class[..n.max(0) as usize]
+            .iter()
+            .copied()
+            .eq("SkyleafNote".encode_utf16())
             && GetWindowRect(fg, &mut last).is_ok()
             && !IsIconic(fg).as_bool()
         {
@@ -69,6 +90,7 @@ pub(super) fn place(hwnd: HWND, kind: Kind) {
 /// A short line at the foot of a note: what just happened, and a way back where there is one.
 pub(super) enum Said {
     Saved,
+    FinderKey,
     Closed(tabs::Closed),
 }
 
@@ -81,20 +103,24 @@ impl Notice {
     fn hold(&self) -> f32 {
         match self.said {
             Said::Saved => 1.1,
+            Said::FinderKey => 2.5,
             Said::Closed(_) => 5.,
         }
     }
     fn strength(&self) -> f32 {
         let t = self.since.elapsed().as_secs_f32();
         let end = IN + self.hold();
-        if t < IN { t / IN } else { 1. - ((t - end) / 0.24).clamp(0., 1.) }
+        if t < IN {
+            t / IN
+        } else {
+            1. - ((t - end) / 0.24).clamp(0., 1.)
+        }
     }
 }
 
 struct Button {
     id: usize,
     rect: RECT,
-    hint: &'static str,
 }
 
 impl Note {
@@ -110,46 +136,54 @@ impl Note {
         rect
     }
 
-    /// The title row and the foot, without the text between them.
     pub(super) fn repaint(&self) {
+        self.update_rails();
+        self.invalidate_foot();
+    }
+
+    fn invalidate_foot(&self) {
         let mut r = self.bounds();
-        let h = r.bottom;
+        r.top = r.bottom - self.foot();
+        // Resize only on a transition to/from a persistent warning. Changing
+        // the editor height makes the buttons real parent hits, preserves
+        // selection and wrapping, and keeps the caret out from under them.
+        let mut editor = RECT::default();
+        if unsafe { GetClientRect(self.edit, &mut editor) }.is_ok()
+            && editor.bottom != (r.top - self.px(READING_MARGIN)).max(1)
+        {
+            self.layout();
+            return;
+        }
         unsafe {
-            r.bottom = self.top();
-            let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
-            r.top = h - self.foot();
-            r.bottom = h;
             let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
         }
     }
 
     pub(super) fn redraw_all(&self) {
+        self.update_rails();
         self.ground_changed.set(true);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
-    pub(super) fn top(&self) -> i32 {
-        self.px(36)
-    }
-
     pub(super) fn foot(&self) -> i32 {
-        self.px(48)
-    }
-
-    /// The space beside the text; a wide note keeps its lines at a length that is easy to read.
-    fn margin(&self, width: i32) -> i32 {
-        let even = (width / 14).clamp(self.px(20), self.px(36));
-        let column = self.px(760) * self.zoom.get().max(100) / 100;
-        even.max((width - column) / 2)
+        if self.says_failed() {
+            return self.warning(self.bounds()).height;
+        }
+        self.px(if self.finding.get() {
+            FIND_HEIGHT
+        } else {
+            READING_MARGIN
+        })
     }
 
     pub(super) fn layout(&self) {
         let r = self.bounds();
-        let pad = self.margin(r.right);
-        let top = self.top() + self.px(5);
-        let bottom = r.bottom - self.foot();
+        let mut editor = sheet_editor(r, self.finding.get(), |n| self.px(n));
+        if self.says_failed() {
+            editor.bottom = r.bottom - self.warning(r).height;
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.find,
@@ -163,116 +197,63 @@ impl Note {
             let _ = SetWindowPos(
                 self.edit,
                 None,
-                pad,
-                top,
-                (r.right - 2 * pad).max(1),
-                (bottom - top).max(1),
+                editor.left,
+                editor.top,
+                (editor.right - editor.left).max(1),
+                (editor.bottom - editor.top).max(1),
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
             );
         }
         self.redraw_all();
     }
 
-    // The margins are always there, so revealing the controls never moves the text or the caret.
     fn buttons(&self, r: RECT) -> Vec<Button> {
-        let side = self.px(32);
-        let top = (self.top() - side) / 2;
-        let head = |id, hint, i| {
-            let right = r.right - self.px(7) - side * i;
-            Button { id, hint, rect: RECT { left: right - side, right, top, bottom: top + side } }
-        };
-        let mut all =
-            vec![head(CLOSE, "", 0), head(MINIMIZE, "", 1), head(MORE, "", 2)];
+        if self.says_failed() {
+            return Vec::from(self.warning(r).actions());
+        }
         let y = r.bottom - self.foot() / 2;
-        let foot = |id, hint, left: i32, width: i32| Button {
+        let side = self.px(32).min(self.foot());
+        let foot = |id, left, width: i32| Button {
             id,
-            hint,
-            rect: RECT { left, top: y - side / 2, right: left + width, bottom: y + side / 2 },
+            rect: RECT {
+                left,
+                top: y - side / 2,
+                right: left + width,
+                bottom: y + side / 2,
+            },
         };
         if self.finding.get() {
             let x = |i: i32| r.right - self.px(104 - i * 32);
-            all.extend([(PREV, 0), (NEXT, 1), (DISMISS, 2)].map(|(id, i)| foot(id, "", x(i), self.px(30))));
-        } else if let Some(said) = self.notice.borrow().as_ref() {
-            if matches!(said.said, Said::Closed(_)) {
-                all.push(foot(UNDO, "", r.right / 2 + self.px(66), self.px(56)));
-            }
+            Vec::from([(PREV, 0), (NEXT, 1), (DISMISS, 2)].map(|(id, i)| foot(id, x(i), self.px(32))))
+        } else if self
+            .notice
+            .borrow()
+            .as_ref()
+            .is_some_and(|n| matches!(n.said, Said::Closed(_)))
+        {
+            vec![foot(UNDO, r.right / 2 + self.px(66), self.px(56))]
         } else {
-            let slider = self.px(136);
-            let left = (r.right - 2 * side - self.px(8) - slider) / 2;
-            all.extend([
-                foot(NEW, "New note  ·  Ctrl+N", left, side),
-                foot(PIN, if self.pinned.get() { "Unpin" } else { "Keep on top" }, left + side, side),
-                foot(OPACITY, "Glass", left + 2 * side + self.px(8), slider),
-            ]);
+            Vec::new()
         }
-        all
     }
 
     pub(super) fn menu_anchor(&self) -> Option<POINT> {
-        let r = self.buttons(self.bounds()).into_iter().find(|b| b.id == MORE)?.rect;
-        let mut pt = POINT { x: r.right, y: r.bottom + self.px(4) };
-        unsafe { ClientToScreen(self.hwnd, &mut pt) }.as_bool().then_some(pt)
+        self.rails.menu_anchor().or_else(|| {
+            let mut pt = POINT {
+                x: self.bounds().right - self.px(8),
+                y: self.px(4),
+            };
+            unsafe { ClientToScreen(self.hwnd, &mut pt) }.as_bool().then_some(pt)
+        })
     }
 
-    fn track(&self, rect: RECT) -> (i32, i32) {
-        (rect.left + self.px(10), rect.right - self.px(10))
-    }
-
-    pub(super) fn slide(&self, x: i32) {
-        let Some(b) = self.buttons(self.bounds()).into_iter().find(|b| b.id == OPACITY) else { return };
-        let (a, b) = self.track(b.rect);
-        if b <= a {
-            return;
-        }
-        let part = ((x - a) as f32 / (b - a) as f32).clamp(0., 1.);
-        self.change_glass(CLEAREST + (part * f32::from(100 - CLEAREST) / 5.).round() as u8 * 5);
-    }
-
-    /// Shows the controls, until the pointer has been still for a moment.
-    pub(super) fn reveal(&self) {
-        unsafe {
-            SetTimer(Some(self.hwnd), HIDE_TOOLS, STAY, None);
-        }
-        if !self.revealed.replace(true) {
-            self.animate();
-        }
-    }
-
-    pub(super) fn hide_tools(&self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), HIDE_TOOLS);
-        }
-        self.key_focus.set(0);
-        if self.revealed.replace(false) {
-            self.hover.set(0);
-            self.animate();
-        }
-    }
-
-    pub(super) fn animate(&self) {
-        self.ticked.set(Some(Instant::now()));
-        unsafe {
-            SetTimer(Some(self.hwnd), FADE, TICK, None);
-        }
-    }
-
-    /// One step of the controls' and the notice's fades.
     pub(super) fn fade(&self) {
-        let now = Instant::now();
-        let dt = self.ticked.replace(Some(now)).map_or(0., |t| (now - t).as_secs_f32());
-        let goal = f32::from(u8::from(self.tools_visible()));
-        let old = self.tools.get();
-        let new = if !animated() {
-            goal
-        } else if goal > old {
-            (old + dt / IN).min(1.)
-        } else {
-            (old - dt / OUT).max(0.)
-        };
-        self.tools.set(new);
         let (done, rest) = self.notice.borrow().as_ref().map_or((false, None), |n| {
             let t = n.since.elapsed().as_secs_f32();
-            (t > IN + n.hold() + 0.24, (t > IN && t < IN + n.hold()).then(|| IN + n.hold() - t))
+            (
+                t > IN + n.hold() + 0.24,
+                (t > IN && t < IN + n.hold()).then(|| IN + n.hold() - t),
+            )
         });
         if done {
             self.notice.take();
@@ -283,9 +264,9 @@ impl Note {
                 };
             }
         }
-        self.repaint();
+        self.invalidate_foot();
         unsafe {
-            if new != goal || (self.notice.borrow().is_some() && rest.is_none()) {
+            if self.notice.borrow().is_some() && rest.is_none() {
                 SetTimer(Some(self.hwnd), FADE, TICK, None);
             } else if let Some(rest) = rest {
                 SetTimer(Some(self.hwnd), FADE, (rest * 1000.) as u32 + 1, None);
@@ -297,13 +278,18 @@ impl Note {
 
     pub(super) fn say(&self, said: Said) {
         // (a way back is worth more than a word that all is well)
-        if matches!(said, Said::Saved)
-            && self.notice.borrow().as_ref().is_some_and(|n| matches!(n.said, Said::Closed(_)))
-        {
+        if self.notice.borrow().as_ref().is_some_and(|n| match n.said {
+            Said::Closed(_) => !matches!(said, Said::Closed(_)),
+            Said::FinderKey => matches!(said, Said::Saved),
+            Said::Saved => false,
+        }) {
             return;
         }
-        self.notice.replace(Some(Notice { said, since: Instant::now() }));
-        self.animate();
+        self.notice.replace(Some(Notice {
+            said,
+            since: Instant::now(),
+        }));
+        self.fade();
     }
 
     pub(super) fn notice_strength(&self) -> f32 {
@@ -312,20 +298,14 @@ impl Note {
 
     /// The foot says that the text is not saved, whenever nothing else is there.
     pub(super) fn says_failed(&self) -> bool {
-        self.failed.get() && self.tools.get() <= 0. && !self.finding.get() && self.notice.borrow().is_none()
-    }
-
-    pub(super) fn tools_visible(&self) -> bool {
-        self.revealed.get() || self.finding.get()
-    }
-
-    pub(super) fn toolbar_order(&self) -> Vec<usize> {
-        let items = self.buttons(self.bounds());
-        items[..3].iter().rev().chain(items[3..].iter()).map(|b| b.id).collect()
+        self.failed.get() && !self.finding.get() && self.notice.borrow().is_none()
     }
 
     pub(super) fn button_at(&self, p: POINT) -> usize {
-        self.buttons(self.bounds()).into_iter().find(|b| inside(b.rect, p)).map_or(0, |b| b.id)
+        self.buttons(self.bounds())
+            .into_iter()
+            .find(|b| inside(b.rect, p))
+            .map_or(0, |b| b.id)
     }
 
     pub(super) fn hit(&self, pt: POINT) -> u32 {
@@ -359,21 +339,19 @@ impl Note {
                 return HTRIGHT;
             }
         }
-        if pt.y < self.top() && self.button_at(pt) == 0 { HTCAPTION } else { HTCLIENT }
-    }
-
-    /// Both the tab painter and the hit test use the same title region.
-    pub(super) fn tab_span(&self) -> (i32, i32) {
-        let r = self.bounds();
-        let left = (r.right / 14).clamp(self.px(20), self.px(36));
-        (left, r.right - self.px(7 + 3 * 32 + 6))
+        HTCLIENT
     }
 
     /// The controls and notices, on whatever ground `dc` has (see canvas.rs).
     pub(super) fn draw(&self, dc: HDC) {
         let p = self.palette();
         let r = self.bounds();
-        let at = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let at = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
         unsafe {
             let _ = SetBkMode(dc, TRANSPARENT);
         }
@@ -384,27 +362,33 @@ impl Note {
         let buttons = self.buttons(r);
         if let Some(n) = notice.as_ref().filter(|_| !self.finding.get()) {
             let (words, right) = match &n.said {
+                Said::FinderKey => ("Find a note  ·  Ctrl+Shift+P".to_owned(), r.right - self.px(16)),
                 Said::Saved => ("Saved".to_owned(), r.right - self.px(16)),
                 Said::Closed(c) => (format!("Closed “{}”", c.name), r.right / 2 + self.px(62)),
             };
-            let align = if matches!(n.said, Said::Saved) { DT_CENTER } else { DT_RIGHT };
-            label(dc, at(self.px(16), foot, right, r.bottom), &words, small.0, p.text, align);
+            let align = if matches!(n.said, Said::Closed(_)) {
+                DT_RIGHT
+            } else {
+                DT_CENTER
+            };
+            label(
+                dc,
+                at(self.px(16), foot, right, r.bottom),
+                &words,
+                small.0,
+                p.text,
+                align,
+            );
         }
         if self.says_failed() {
-            let safe = self.recovery.borrow().is_some() && !self.exposed.get();
-            let words = if safe { "Kept as a separate note" } else { "Not saved yet" };
-            let text = Font::new(self.px(13), 600);
-            label(dc, at(self.px(16), foot, r.right - self.px(16), r.bottom), words, text.0, p.err_text, DT_CENTER);
+            self.draw_warning(dc, r);
+            return;
         }
-        if self.tools.get() <= 0. && notice.is_none() {
+        if buttons.is_empty() {
             return;
         }
         let hot = self.hover.get();
         let title = Font::new(self.px(13), 600);
-        let (left, end) = self.tab_span();
-        if !self.draw_tabs(dc, left, end) {
-            label(dc, at(left, 0, end, self.top()), &self.name(), title.0, p.text, DT_LEFT);
-        }
         if self.finding.get() {
             let missing = self.missing.get();
             label(
@@ -412,96 +396,57 @@ impl Note {
                 at(self.px(10), foot, self.px(56), r.bottom),
                 if missing { "No hits" } else { "Find" },
                 small.0,
-                if missing { p.err_text } else { p.accent_fg },
+                if missing { p.muted } else { p.lit_ink },
                 DT_CENTER,
             );
-            fill(dc, at(self.px(58), r.bottom - self.px(11), r.right - self.px(114), r.bottom - self.px(10)), p.accent);
+            fill(
+                dc,
+                at(
+                    self.px(58),
+                    r.bottom - self.px(11),
+                    r.right - self.px(114),
+                    r.bottom - self.px(10),
+                ),
+                p.lit,
+            );
         }
         for b in &buttons {
-            let focused = self.key_focus.get() == b.id;
-            let lit = b.id == hot || focused;
-            let on = b.id == PIN && self.pinned.get();
-            if b.id == hot && b.id != OPACITY {
-                let pad = self.px(2);
-                let color = if b.id == CLOSE { p.danger } else { p.text };
-                veil(dc, canvas::grow(b.rect, -pad), self.px(6), color, if b.id == CLOSE { 0.22 } else { 0.1 });
-            }
-            let ink = if lit && b.id == CLOSE {
-                p.err_text
-            } else if on || (lit && b.id != OPACITY) {
-                p.accent_fg
+            let ink = if b.id == hot {
+                let tile = canvas::grow(b.rect, -self.px(2));
+                highlight(dc, tile, self.px(6), b.id == DISMISS, self.appearance.get())
+            } else if b.id == UNDO {
+                p.lit_ink
             } else {
                 p.text
             };
-            match b.id {
-                OPACITY => self.draw_slider(dc, b.rect),
-                UNDO => label(dc, b.rect, "Undo", title.0, p.accent_fg, DT_CENTER),
-                id => {
-                    let dark = self.appearance.get().kind != Kind::Light;
-                    glyph::draw(dc, b.rect, id, ink, self.px(18), dark, self.pinned.get());
-                }
-            }
-            if focused {
-                ring(dc, b.rect, self.px(8), self.px(2), p.focus_ring);
-            }
-        }
-        let target = if self.key_focus.get() != 0 { self.key_focus.get() } else { hot };
-        if let Some(b) = buttons.iter().find(|b| b.id == target && !b.hint.is_empty())
-            && let Some(last) = buttons.iter().map(|b| b.rect).filter(|r| r.top > foot).max_by_key(|r| r.right)
-            && target != OPACITY
-        {
-            label(dc, at(last.right + self.px(8), foot, r.right - self.px(10), r.bottom), b.hint, small.0, p.muted, DT_LEFT);
-        }
-    }
-
-    fn draw_slider(&self, dc: HDC, rect: RECT) {
-        let p = self.palette();
-        let (x, end) = self.track(rect);
-        let center = (rect.top + rect.bottom) / 2;
-        let value = self.alpha.get();
-        let knob = x + (end - x) * i32::from(value - CLEAREST) / i32::from(100 - CLEAREST);
-        let h = self.px(3).max(2);
-        let bar = |left, right| RECT { left, top: center - h / 2, right, bottom: center - h / 2 + h };
-        veil(dc, bar(x, end), h / 2, p.text, 0.28);
-        if knob > x {
-            veil(dc, bar(x, knob), h / 2, p.accent, 1.);
-        }
-        // Where the background asks for more glass than the slider, a mark shows where that begins.
-        let least = (self.least.get() * 100.).round() as i32;
-        if self.appearance.get().glass && least > i32::from(CLEAREST) {
-            let at = x + (end - x) * (least - i32::from(CLEAREST)) / i32::from(100 - CLEAREST);
-            let half = self.px(5);
-            let w = self.px(2).max(2);
-            veil(dc, RECT { left: at - w / 2, right: at - w / 2 + w, top: center - half, bottom: center + half }, 1, p.muted, 1.);
-        }
-        material::thumb(dc, knob, center, self.px(7), self.px(1), p.border_strong);
-        if self.pressed.get() == OPACITY || self.key_focus.get() == OPACITY {
-            let r = self.bounds();
-            let font = Font::numbers(self.px(12));
-            let side = RECT { left: rect.right + self.px(8), right: r.right - self.px(10), ..rect };
-            if side.right - side.left >= self.px(40) {
-                label(dc, side, &format!("{value}%"), font.0, p.text, DT_LEFT);
+            if b.id == UNDO {
+                label(dc, b.rect, "Undo", title.0, ink, DT_CENTER);
             } else {
-                // (a narrow note has room only above the thumb)
-                let wide = self.px(24);
-                let over = RECT { left: knob - wide, right: knob + wide, top: r.bottom - self.foot(), bottom: center - self.px(7) };
-                label(dc, over, &format!("{value}%"), font.0, p.text, DT_CENTER);
+                glyph::draw(
+                    dc,
+                    b.rect,
+                    b.id,
+                    ink,
+                    self.px(18),
+                    self.appearance.get().kind != Kind::Light,
+                    false,
+                );
             }
         }
     }
 }
 
-fn animated() -> bool {
-    let mut on = windows::core::BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut on as *mut windows::core::BOOL).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-    on.as_bool()
+pub(super) fn highlight(dc: HDC, rect: RECT, radius: i32, danger: bool, appearance: Appearance) -> u32 {
+    let p = appearance.palette();
+    let (tint, edge, ink) = if danger {
+        (p.danger, p.danger_edge, p.danger_ink)
+    } else {
+        (p.lit, p.lit_edge, p.lit_ink)
+    };
+    let density = if appearance.kind == Kind::Light { 0.7 } else { 1. };
+    veil(dc, rect, radius, tint, 52. * density / 255.);
+    outline(dc, rect, radius, 1, edge, 110. / 255.);
+    ink
 }
 
 pub(super) fn inside(r: RECT, p: POINT) -> bool {
@@ -516,7 +461,10 @@ fn number_face() -> &'static str {
             unsafe { *(l.0 as *mut bool) = true };
             0
         }
-        let mut font = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        let mut font = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
         for (to, c) in font.lfFaceName.iter_mut().zip(crate::theme::NUM_FONT.encode_utf16()) {
             *to = c;
         }
@@ -530,16 +478,24 @@ fn number_face() -> &'static str {
     })
 }
 
-pub(super) struct Font(pub(super) HFONT);
+pub(crate) struct Font(pub(crate) HFONT);
 
 impl Font {
     /// The text face: regular (400) or semibold (600).
-    pub(super) fn new(height: i32, weight: i32) -> Self {
+    pub(crate) fn new(height: i32, weight: i32) -> Self {
         crate::typeface::lend_to_gdi();
-        Self::face(if weight < 600 { crate::typeface::TEXT } else { crate::typeface::TEXT_SEMIBOLD }, height, weight)
+        Self::face(
+            if weight < 600 {
+                crate::typeface::TEXT
+            } else {
+                crate::typeface::TEXT_SEMIBOLD
+            },
+            height,
+            weight,
+        )
     }
 
-    pub(super) fn numbers(height: i32) -> Self {
+    pub(crate) fn numbers(height: i32) -> Self {
         Self::face(number_face(), height, 400)
     }
 
@@ -574,17 +530,26 @@ impl Drop for Font {
     }
 }
 
-pub(super) fn label(dc: HDC, mut rect: RECT, s: &str, font: HFONT, color: u32, align: DRAW_TEXT_FORMAT) {
+pub(crate) fn label(dc: HDC, mut rect: RECT, s: &str, font: HFONT, color: u32, align: DRAW_TEXT_FORMAT) {
+    // An empty Vec has a dangling sentinel, not a string for DrawTextW.
+    if s.is_empty() {
+        return;
+    }
     unsafe {
         let old = SelectObject(dc, font.into());
         SetTextColor(dc, rgb(color));
         let mut chars = s.encode_utf16().collect::<Vec<_>>();
-        DrawTextW(dc, &mut chars, &mut rect, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(
+            dc,
+            &mut chars,
+            &mut rect,
+            align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
         SelectObject(dc, old);
     }
 }
 
-pub(super) fn fill(dc: HDC, rect: RECT, color: u32) {
+pub(crate) fn fill(dc: HDC, rect: RECT, color: u32) {
     unsafe {
         let brush = CreateSolidBrush(rgb(color));
         FillRect(dc, &rect, brush);
@@ -608,21 +573,29 @@ fn shape(dc: HDC, rect: RECT, color: u32, alpha: impl Fn(f32, f32, f32, f32) -> 
         let part = |shift: u32| ((color >> shift & 255) * a + 127) / 255;
         *pixel = a << 24 | part(24) << 16 | part(16) << 8 | part(8);
     }
-    let blend =
-        BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
     unsafe {
         let _ = GdiAlphaBlend(dc, rect.left, rect.top, w, h, layer.dc, 0, 0, w, h, blend);
     }
 }
 
 /// A rounded tile of `color`, `strength` solid.
-pub(super) fn veil(dc: HDC, rect: RECT, radius: i32, color: u32, strength: f32) {
+pub(crate) fn veil(dc: HDC, rect: RECT, radius: i32, color: u32, strength: f32) {
     let r = radius as f32;
     shape(dc, rect, color, |x, y, w, h| covered(x, y, w, h, r.max(0.5)) * strength);
 }
 
 /// A rounded outline of `width` inside the edge.
-pub(super) fn ring(dc: HDC, rect: RECT, radius: i32, width: i32, color: u32) {
+pub(crate) fn ring(dc: HDC, rect: RECT, radius: i32, width: i32, color: u32) {
+    outline(dc, rect, radius, width, color, 1.);
+}
+
+fn outline(dc: HDC, rect: RECT, radius: i32, width: i32, color: u32, strength: f32) {
     let (r, n) = (radius as f32, width as f32);
     shape(dc, rect, color, |x, y, w, h| {
         let inner = if x < n || y < n || x > w - n || y > h - n {
@@ -630,13 +603,58 @@ pub(super) fn ring(dc: HDC, rect: RECT, radius: i32, width: i32, color: u32) {
         } else {
             covered(x - n, y - n, w - 2. * n, h - 2. * n, (r - n).max(0.5))
         };
-        covered(x, y, w, h, r) - inner
+        (covered(x, y, w, h, r) - inner) * strength
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_footer_has_no_page_label() {
+        let surface = Dib::new(64, 24).unwrap();
+        let font = Font::numbers(12);
+        label(
+            surface.dc,
+            RECT {
+                right: 64,
+                bottom: 24,
+                ..Default::default()
+            },
+            "",
+            font.0,
+            0,
+            DT_LEFT,
+        );
+    }
+
+    #[test]
+    fn sheet_keeps_even_reading_margins_and_find_only_changes_height() {
+        for dpi in [96, 120, 144, 168] {
+            let px = |dip: i32| (dip * dpi + 48) / 96;
+            for (w, h) in [(260, 150), (536, 382), (1488, 900)] {
+                let r = RECT {
+                    right: px(w),
+                    bottom: px(h),
+                    ..RECT::default()
+                };
+                let body = sheet_editor(r, false, px);
+                assert_eq!(
+                    [body.left, body.top, r.right - body.right, r.bottom - body.bottom],
+                    [px(24); 4]
+                );
+                let with_find = sheet_editor(r, true, px);
+                assert_eq!(
+                    with_find,
+                    RECT {
+                        bottom: r.bottom - px(48),
+                        ..body
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn tiles_are_full_inside_and_round_at_the_corners() {
