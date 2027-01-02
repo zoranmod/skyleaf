@@ -69,13 +69,16 @@ impl Appearance {
             if self == old {
                 continue;
             }
+            if self.ui_size != old.ui_size {
+                note.layout();
+            }
             if self.kind == old.kind && self.glass == old.glass {
                 note.repaint();
                 continue;
             }
             note.paper.take();
             if self.kind != old.kind {
-                chrome::frame(note.hwnd, self.kind);
+                chrome::frame(note.hwnd.get(), self.kind);
                 note.recolour(note.edit);
                 note.recolour(note.find);
             }
@@ -119,7 +122,7 @@ impl Note {
     pub(super) fn schedule_paper(&self) {
         if self.selected.get() && self.alpha.get() < 100 && self.appearance.get().glass && self.paper.borrow().is_none() {
             unsafe {
-                SetTimer(Some(self.hwnd), REFRESH_GLASS, 80, None);
+                SetTimer(Some(self.hwnd.get()), REFRESH_GLASS, 80, None);
             }
         }
     }

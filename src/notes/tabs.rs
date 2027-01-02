@@ -20,6 +20,7 @@ pub(super) struct Closed {
     pub(super) name: String,
     file: PathBuf,
     reminder: Option<reminders::Item>,
+    index: Option<usize>,
 }
 
 pub(super) fn rect(h: HWND) -> RECT {
@@ -67,9 +68,9 @@ impl Note {
     pub(super) fn has_tabs(&self) -> bool {
         self.members().len() > 1
     }
-    fn arrange_tab(&self, to: usize) {
+    pub(super) fn arrange_tab(&self, to: usize) {
         let group = self.group.get();
-        let Some(from) = self.members().iter().position(|tab| tab.hwnd == self.hwnd) else {
+        let Some(from) = self.members().iter().position(|tab| tab.hwnd.get() == self.hwnd.get()) else {
             return;
         };
         WINDOWS.with_borrow_mut(|list| reorder(list, from, to, |n| n.group.get() == group));
@@ -84,51 +85,20 @@ impl Note {
         let Some(tab) = members.get(from).filter(|tab| !tab.modal.get()) else {
             return;
         };
-        if owner == self.hwnd.0 as isize {
+        if owner == self.hwnd.get().0 as isize {
             tab.arrange_tab(to);
             return;
         }
-        if owner == 0 {
-            tab.detach(Some(POINT {
-                x: pt.x - self.px(24),
-                y: pt.y + self.px(8),
-            }));
-            return;
-        }
-
-        // Only a live selected frame on this UI thread can host a native tab.
-        let hwnd = HWND(owner as *mut _);
-        let Some(target) = lookup(hwnd).filter(|t| {
-            t.hwnd == hwnd
-                && t.group.get() != self.group.get()
-                && t.selected.get()
-                && !t.modal.get()
-                && unsafe { IsWindowVisible(hwnd) }.as_bool()
-        }) else {
-            return;
-        };
-        let remaining = members
-            .iter()
-            .filter(|n| n.hwnd != tab.hwnd)
-            .max_by_key(|n| n.selected.get());
-        if tab.selected.get()
-            && let Some(next) = remaining
-        {
-            next.replace(tab, false);
-        }
-        tab.replace(&target, true);
-        tab.arrange_tab(to);
-        if let Some(next) = remaining {
-            next.remember_tabs();
-            next.update_rails();
+        if owner!=0 || members.len()>1 || self.has_media(){
+            self.send_tab(tab,owner,(pt.x,pt.y));
         }
     }
 
     fn present(&self, focus: bool) {
         unsafe {
             let _ = ShowWindow(
-                self.hwnd,
-                if IsIconic(self.hwnd).as_bool() {
+                self.hwnd.get(),
+                if IsIconic(self.hwnd.get()).as_bool() {
                     SW_RESTORE
                 } else {
                     SW_SHOWNOACTIVATE
@@ -136,7 +106,7 @@ impl Note {
             );
             self.set_pin(self.pinned.get());
             if focus {
-                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetForegroundWindow(self.hwnd.get());
                 let _ = SetFocus(Some(if self.finding.get() { self.find } else { self.edit }));
             }
         }
@@ -145,35 +115,104 @@ impl Note {
     }
 
     fn replace(&self, other: &Note, focus: bool) {
-        if self.hwnd == other.hwnd {
+        if self.hwnd.get() == other.hwnd.get() {
             self.present(focus);
             return;
         }
+        let focus = focus && !mixed_tabs::preparing(other);
         other.flush_note(false);
         self.take_frame(other, focus);
         self.remember_tabs();
     }
 
-    fn take_frame(&self, other: &Note, focus: bool) {
+    /// Each window owns one stable caption, shadow, backdrop and placement.
+    /// Only move RichEdit children between this thread's own top-level hosts.
+    /// Keeping the controls themselves retains IME, selection and native Undo.
+    fn bind_frame(&self, other: &Note) -> bool {
+        let (spare, host) = (self.hwnd.get(), other.hwnd.get());
+        let moves = [(other.body, spare, host), (self.body, host, spare)];
+        for (index, (child, parent, _)) in moves.iter().copied().enumerate() {
+            if unsafe { SetParent(child, Some(parent)) }.is_err() {
+                for &(moved, _, old) in moves[..index].iter().rev() {
+                    let _ = unsafe { SetParent(moved, Some(old)) };
+                }
+                return false;
+            }
+        }
+        self.hwnd.swap(&other.hwnd);
+        self.rails.swap(&other.rails);
+        self.around.swap(&other.around);
+        self.paper.replace(other.paper.take());
+        unsafe {
+            // A dragged standalone window can itself be visible. Park it only
+            // after both child moves have succeeded.
+            if IsWindowVisible(spare).as_bool() {
+                let _ = ShowWindow(spare, SW_HIDE);
+            }
+            for id in [CARET, TAB_BLEND] {
+                let _ = KillTimer(Some(host), id);
+                let _ = KillTimer(Some(spare), id);
+            }
+            let _ = KillTimer(Some(spare), REFRESH_GLASS);
+        }
+        true
+    }
+
+    pub(super) fn take_frame(&self, other: &Note, focus: bool) {
         self.group.set(other.group.get());
         self.selected.set(true);
         other.selected.set(false);
         self.pinned.set(other.pinned.get());
         self.alpha.set(other.alpha.get());
         self.least.set(other.least.get());
-        other.rails.hide();
-        other.canvas.take();
+        self.composing.set(true);
+        other.composing.set(true);
+        self.reset_scroll();
+        other.reset_scroll();
         other.caret.set(None);
+        let _ = self.tab_bounds(other);
+        let bound = self.bind_frame(other);
+        self.composing.set(false);
+        other.composing.set(false);
+        if bound {
+            let host = self.hwnd.get();
+            let was_visible = !crate::mixed::parked(host) && unsafe { IsWindowVisible(host).as_bool() && !IsIconic(host).as_bool() };
+            self.title();
+            other.title();
+            self.layout();
+            if was_visible {
+                self.switch_canvas(other);
+            } else {
+                other.canvas.take();
+                if focus {
+                    self.present(true);
+                }
+            }
+            if focus {
+                unsafe {
+                    if GetForegroundWindow() != host {
+                        let _ = SetForegroundWindow(host);
+                    }
+                    let _ = SetFocus(Some(if self.finding.get() { self.find } else { self.edit }));
+                }
+            }
+            return;
+        }
+
+        // A failed native reparent must not cost the user their document.
+        // Fall back to the original two-window presentation after rollback.
+        other.rails().hide();
+        other.canvas.take();
         unsafe {
-            if IsIconic(other.hwnd).as_bool() {
-                let _ = ShowWindow(other.hwnd, SW_RESTORE);
+            if IsIconic(other.hwnd.get()).as_bool() {
+                let _ = ShowWindow(other.hwnd.get(), SW_RESTORE);
             }
             let r = self.tab_bounds(other);
-            if IsZoomed(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            if IsZoomed(self.hwnd.get()).as_bool() {
+                let _ = ShowWindow(self.hwnd.get(), SW_RESTORE);
             }
             let _ = SetWindowPos(
-                self.hwnd,
+                self.hwnd.get(),
                 None,
                 r.left,
                 r.top,
@@ -181,22 +220,22 @@ impl Note {
                 r.bottom - r.top,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
-            if IsZoomed(other.hwnd).as_bool() {
+            if IsZoomed(other.hwnd.get()).as_bool() {
                 let mut placement = WINDOWPLACEMENT {
                     length: size_of::<WINDOWPLACEMENT>() as u32,
                     ..Default::default()
                 };
-                if GetWindowPlacement(other.hwnd, &mut placement).is_ok() {
-                    let _ = SetWindowPlacement(self.hwnd, &placement);
+                if GetWindowPlacement(other.hwnd.get(), &mut placement).is_ok() {
+                    let _ = SetWindowPlacement(self.hwnd.get(), &placement);
                 }
             }
             self.layout();
-            let _ = KillTimer(Some(self.hwnd), REFRESH_GLASS);
-            let pending = KillTimer(Some(other.hwnd), REFRESH_GLASS).is_ok();
+            let _ = KillTimer(Some(self.hwnd.get()), REFRESH_GLASS);
+            let pending = KillTimer(Some(other.hwnd.get()), REFRESH_GLASS).is_ok();
             let paper = other.paper.take();
             let reusable = !pending && self.appearance.get() == other.appearance.get();
             self.paper.replace(paper.filter(|_| reusable));
-            let _ = ShowWindow(other.hwnd, SW_HIDE);
+            let _ = ShowWindow(other.hwnd.get(), SW_HIDE);
         }
         self.present(focus);
     }
@@ -211,10 +250,11 @@ impl Note {
         self.replace(parent, true);
     }
     pub(super) fn activate_tab(&self) {
+        if mixed_tabs::resume(self) { return; }
         if let Some(active) = self
             .members()
             .into_iter()
-            .find(|n| n.selected.get() && n.hwnd != self.hwnd)
+            .find(|n| n.selected.get() && n.hwnd.get() != self.hwnd.get())
         {
             if active.modal.get() {
                 return;
@@ -227,7 +267,7 @@ impl Note {
     pub(super) fn next_tab(&self, back: bool) {
         let tabs = self.members();
         let count = tabs.len();
-        if let Some(i) = tabs.iter().position(|n| n.hwnd == self.hwnd)
+        if let Some(i) = tabs.iter().position(|n| n.hwnd.get() == self.hwnd.get())
             && count > 1
         {
             tabs[if back { (i + count - 1) % count } else { (i + 1) % count }].replace(self, true);
@@ -238,12 +278,12 @@ impl Note {
         let Some(next) = self
             .members()
             .into_iter()
-            .filter(|n| n.hwnd != self.hwnd)
+            .filter(|n| n.hwnd.get() != self.hwnd.get())
             .max_by_key(|n| n.selected.get())
         else {
             return;
         };
-        let r = rect(if self.selected.get() { self.hwnd } else { next.hwnd });
+        let r = rect(if self.selected.get() { self.hwnd.get() } else { next.hwnd.get() });
         if self.selected.get() {
             next.replace(self, false);
         } else {
@@ -272,11 +312,11 @@ impl Note {
             }
         }
         unsafe {
-            if IsZoomed(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            if IsZoomed(self.hwnd.get()).as_bool() {
+                let _ = ShowWindow(self.hwnd.get(), SW_RESTORE);
             }
             let _ = SetWindowPos(
-                self.hwnd,
+                self.hwnd.get(),
                 None,
                 target.x,
                 target.y,
@@ -294,7 +334,7 @@ impl Note {
 
     /// Closes a tab that may not be the one shown.
     pub(super) fn close_from(&self, shown: &Note) {
-        if self.hwnd == shown.hwnd {
+        if self.hwnd.get() == shown.hwnd.get() {
             return self.command(CLOSE_TAB);
         }
         self.flush_note(false);
@@ -304,7 +344,7 @@ impl Note {
         match self.forget_tab() {
             Ok(closed) => {
                 unsafe {
-                    let _ = DestroyWindow(self.hwnd);
+                    let _ = DestroyWindow(self.hwnd.get());
                 }
                 shown.remember_tabs();
                 shown.update_rails();
@@ -312,7 +352,7 @@ impl Note {
                     shown.say(chrome::Said::Closed(closed));
                 }
             }
-            Err(e) => error(Some(shown.hwnd), &e),
+            Err(e) => error(Some(shown.hwnd.get()), &e),
         }
     }
 
@@ -321,7 +361,7 @@ impl Note {
         self.remember();
         if window {
             for n in &tabs {
-                if n.hwnd != self.hwnd && n.modal.get() {
+                if n.hwnd.get() != self.hwnd.get() && n.modal.get() {
                     return;
                 }
                 if n.dirty.get() {
@@ -340,16 +380,16 @@ impl Note {
             }
             for n in tabs {
                 unsafe {
-                    let _ = DestroyWindow(n.hwnd);
+                    let _ = DestroyWindow(n.hwnd.get());
                 }
             }
         } else if self.confirm_close() {
             let closed = match self.forget_tab() {
                 Ok(closed) => closed,
-                Err(e) => return error(Some(self.hwnd), &e),
+                Err(e) => return error(Some(self.hwnd.get()), &e),
             };
             if self.selected.get()
-                && let Some(next) = tabs.iter().find(|n| n.hwnd != self.hwnd)
+                && let Some(next) = tabs.iter().find(|n| n.hwnd.get() != self.hwnd.get())
             {
                 next.take_frame(self, true);
                 if let Some(closed) = closed {
@@ -364,10 +404,10 @@ impl Note {
                 empty.say(chrome::Said::Closed(closed));
             }
             unsafe {
-                let _ = DestroyWindow(self.hwnd);
+                let _ = DestroyWindow(self.hwnd.get());
             }
             for n in tabs {
-                if n.hwnd != self.hwnd {
+                if n.hwnd.get() != self.hwnd.get() {
                     n.remember_tabs();
                     n.repaint();
                 }
@@ -376,18 +416,27 @@ impl Note {
     }
 
     /// The empty note that held Undo goes, with its window only if nothing else is in it.
+    pub(super) fn disposable(&self) -> bool {
+        self.passing.get() && !self.dirty.get() && self.text().is_ok_and(|s| s.is_empty())
+    }
+
     pub(super) fn expire(&self) {
-        if !self.passing.get() || self.dirty.get() || self.modal.get() {
+        if !self.disposable() || self.modal.get() || self.park_empty() {
             return;
         }
-        let others: Vec<_> = self.members().into_iter().filter(|n| n.hwnd != self.hwnd).collect();
+        let others: Vec<_> = self.members().into_iter().filter(|n| n.hwnd.get() != self.hwnd.get()).collect();
         if self.selected.get()
             && let Some(next) = others.first()
         {
-            next.take_frame(self, true);
+            let focus = unsafe { GetForegroundWindow() == self.hwnd.get() && !IsIconic(self.hwnd.get()).as_bool() };
+            next.take_frame(self, focus);
+        }
+        if !self.disposable() {
+            self.passing.set(false);
+            return;
         }
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(self.hwnd.get());
         }
         for n in others {
             n.remember_tabs();
@@ -404,6 +453,7 @@ impl Note {
         notebook::remove(&file).map_err(|_| "Couldn't update the list of open notes. Your note is still saved.")?;
         Ok(Some(Closed {
             name: self.name(),
+            index: self.mixed_index(),
             file,
             reminder,
         }))
@@ -417,8 +467,9 @@ impl Note {
         else {
             return;
         };
-        if let Err(e) = create(Some(closed.file.clone()), Some(self), false) {
-            return error(Some(self.hwnd), &e);
+        match create(Some(closed.file.clone()), Some(self), false) {
+            Ok(n) => n.restore_slot(closed.index),
+            Err(e) => return error(Some(self.hwnd.get()), &e),
         }
         if let Some(item) = closed.reminder {
             let _ = reminders::change(&closed.file, Some(item), true);

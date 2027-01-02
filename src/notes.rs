@@ -9,6 +9,9 @@ mod scroll;
 mod sizing;
 mod tabs;
 mod tray;
+mod mixed_tabs;
+mod moves;
+pub use mixed_tabs::{mixed_start, paired_notes};
 pub(crate) mod viewer_tray;
 mod voice;
 use reminders::notebook;
@@ -72,11 +75,13 @@ const FADE: usize = 307;
 const CARET: usize = 308;
 const WATCH: usize = 309;
 const REMEMBER_GLASS: usize = 310;
+const TAB_BLEND: usize = 311;
 
 const AUTOSAVE: usize = 304;
 const CHECKPOINT: usize = 306;
 /// Undo for the last note has run out.
 const EXPIRE: u32 = WM_APP + 10;
+const BODY: PCWSTR = w!("SkyleafNoteBody");
 const EDIT: usize = 200;
 const QUERY: usize = 201;
 const CLASS: PCWSTR = w!("SkyleafNote");
@@ -87,19 +92,6 @@ pub fn is_text(path: &Path) -> bool {
         .is_some_and(|ext| ["txt", "log", "md"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
 }
 
-pub fn launch(path: Option<&Path>) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--note");
-    if let Some(path) = path {
-        if !is_text(path) {
-            return Err("Choose a .txt, .md or .log file.".into());
-        }
-        cmd.arg(path);
-    }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Couldn’t open a note.\n\n{e}"))
-}
-
 fn error(owner: Option<HWND>, reason: &str) {
     unsafe {
         MessageBoxW(owner, &HSTRING::from(reason), w!("Skyleaf Notes"), MB_ICONERROR | MB_OK);
@@ -107,9 +99,12 @@ fn error(owner: Option<HWND>, reason: &str) {
 }
 
 struct Note {
-    hwnd: HWND,
+    // A document keeps its editor, undo history and save timers for life.
+    // Only the binding to a physical window moves on a tab change.
+    hwnd: Cell<HWND>,
     frame: sizing::Frame,
-    rails: crate::one_app::Rails,
+    rails: RefCell<Rc<crate::one_app::Rails>>,
+    body: HWND,
     edit: HWND,
     find: HWND,
     finding: Cell<bool>,
@@ -147,15 +142,19 @@ struct Note {
     /// An empty note that only holds Undo for the one closed in its place, and goes with it.
     passing: Cell<bool>,
     modal: Cell<bool>,
+    outgoing: RefCell<Option<moves::Sending>>,
     hover: Cell<usize>,
     pressed: Cell<usize>,
     scroll: scroll::Scroll,
     draft_saved: Cell<bool>,
     recovery: RefCell<Option<(PathBuf, Document)>>,
     group: Cell<usize>,
+    carrier: Cell<bool>,
     selected: Cell<bool>,
     kept: Cell<bool>,
     index_failed: Cell<bool>,
+    token: usize,
+    revision: Cell<u64>,
     untitled: usize,
 }
 
@@ -182,11 +181,16 @@ fn all() -> Vec<Rc<Note>> {
 }
 
 fn lookup(hwnd: HWND) -> Option<Rc<Note>> {
-    WINDOWS.with(|list| list.borrow().iter().find(|n| n.hwnd == hwnd || n.edit == hwnd || n.find == hwnd).cloned())
+    WINDOWS.with(|list| list.borrow().iter().find(|n| n.hwnd.get() == hwnd || n.edit == hwnd || n.find == hwnd).cloned())
 }
 
 pub fn report(reason: &str) {
     error(None, reason);
+}
+pub fn tearout(){
+    let _com=crate::dialog::ComScope::new();
+    if let Err(e)=run_loop(vec![],false,None){error(None,&e);}
+    tray::shutdown();
 }
 pub fn run(path: Option<PathBuf>) {
     run_files(path.into_iter().collect(), false);
@@ -196,7 +200,7 @@ pub fn run(path: Option<PathBuf>) {
 pub(crate) fn requested_blank() -> Result<(), String> {
     // A background group must not surface its previous tab, even for a frame.
     let current = tray::current().filter(|n| unsafe {
-        IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool()
+        !mixed_tabs::parked(n) && IsWindowVisible(n.hwnd.get()).as_bool() && !IsIconic(n.hwnd.get()).as_bool()
     });
     create(None, current.as_deref(), false).map(drop)
 }
@@ -241,6 +245,7 @@ fn run_loop(
         let instance = HINSTANCE(GetModuleHandleW(None).map_err(failed)?.0);
         let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))).map_err(failed)?;
         let class = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
             hIcon: icon,
@@ -251,6 +256,11 @@ fn run_loop(
         if RegisterClassW(&class) == 0 {
             return Err("Couldn’t create a note window.".into());
         }
+        let child = WNDCLASSW { lpfnWndProc: Some(body_proc), hInstance: instance,
+            lpszClassName: BODY, ..Default::default() };
+        if RegisterClassW(&child) == 0 {
+            return Err("Couldn’t create an editor surface.".into());
+        }
         let news = crate::ipc::listen_news();
         // (the small frame drawn for it, not the large one scaled down)
         let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
@@ -260,6 +270,10 @@ fn run_loop(
         let mut active: Option<Rc<Note>> = None;
         if startup {
             notebook::startup(&mut paths);
+        } else if mixed_tabs::child() {
+            mixed_tabs::prepare_child()?;
+        } else if std::env::args_os().nth(1).is_some_and(|a|a=="--tearout-text"){
+            requested_blank()?;
         } else if paths.is_empty() {
             match crate::ipc::note_start() {
                 crate::ipc::Request::Blank => requested_blank()?,
@@ -282,18 +296,23 @@ fn run_loop(
             }
         }
         HIDDEN.take();
+        mixed_tabs::start();
         if all().is_empty() {
             return Ok(());
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            mixed_tabs::pump(&msg);
             if let Some(rx) = &requests {
                 while let Ok(p) = rx.try_recv() {
                     let result = match p {
                         crate::ipc::Request::Blank => requested_blank(),
                         crate::ipc::Request::Finder => requested_finder(),
                         crate::ipc::Request::Activate => notebook::open(),
-                        crate::ipc::Request::File(path) => create(Some(path), None, false).map(drop),
+                        crate::ipc::Request::File(path) => {
+                            let target=tray::current().filter(|n| !mixed_tabs::parked(n) && !crate::settings::Settings::load().new_windows);
+                            create(Some(path), target.as_deref(), false).map(drop)
+                        },
                     };
                     if let Err(e) = result {
                         error(None, &e);
@@ -309,6 +328,23 @@ fn run_loop(
             DispatchMessageW(&msg);
             while let Some(Ok(what)) = news.as_ref().map(flume::Receiver::try_recv) {
                 match what {
+                    crate::ipc::News::Open(handle, files) => {
+                        let h = HWND(handle as *mut _);
+                        if let Some(n) = lookup(h).filter(|n| {
+                            n.hwnd.get() == h && n.selected.get() && mixed_tabs::accepting(n)
+                        }) {
+                            crate::mixed::activate(handle);
+                            n.open_selection(files);
+                        } else if let Err(e) = crate::ipc::sheets::open_separately(files) {
+                            error(None, &e.to_string());
+                        }
+                    }
+                    crate::ipc::News::Move(handle,t) => {
+                        let h=HWND(handle as _);
+                        if let Some(n)=lookup(h).filter(|n|n.hwnd.get()==h && n.selected.get() && mixed_tabs::accepting(n)) {
+                            n.receive_tab(t);
+                        } else {t.refuse();}
+                    }
                     crate::ipc::News::Theme => appearance::reload(),
                     crate::ipc::News::Update => go_on_updated(),
                 }
@@ -333,6 +369,7 @@ fn go_on_updated() {
     for n in &notes {
         n.flush_note(false);
         n.remember();
+        n.remember_tabs();
     }
     if notes.iter().any(|n| n.dirty.get()) {
         return;
@@ -340,7 +377,7 @@ fn go_on_updated() {
     UPDATED.set(false);
     // (hidden by the clock, or minimized where there is no sign by the clock)
     let seen = |h: HWND| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-    let hidden = |n: &Note| !n.members().iter().any(|m| seen(m.hwnd));
+    let hidden = |n: &Note| !mixed_tabs::parked(n) && !n.members().iter().any(|m| seen(m.hwnd.get()));
     let files = |hide: bool| -> Vec<PathBuf> {
         notes.iter().filter(|n| hidden(n) == hide).filter_map(|n| n.path.borrow().clone()).collect()
     };
@@ -351,7 +388,7 @@ fn go_on_updated() {
     crate::ipc::accept(false);
     for n in notes {
         unsafe {
-            let _ = DestroyWindow(n.hwnd);
+            let _ = DestroyWindow(n.hwnd.get());
         }
     }
 }
@@ -379,11 +416,10 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
         if let Some(empty) = untouched {
             empty.passing.set(true);
         }
-        note.size_before_show(Some(parent));
         note.join(parent);
-        if untouched.is_some() {
+        if untouched.is_some() && parent.disposable() {
             unsafe {
-                let _ = DestroyWindow(parent.hwnd);
+                let _ = DestroyWindow(parent.hwnd.get());
             }
             note.repaint();
         }
@@ -391,7 +427,7 @@ fn create(path: Option<PathBuf>, parent: Option<&Note>, startup: bool) -> Result
         if note.restore_state() {
             note.frame.manual.set(true);
         } else {
-            note.size_before_show(None);
+            note.size_before_show();
         }
         note.show_note(!startup);
     }
@@ -426,6 +462,12 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         )
         .map_err(failed)?;
         let guard = Pending(hwnd);
+        // RichEdit retains its notification parent. Keep the pair of controls
+        // together for life and move this transparent, paintless child instead.
+        let body = CreateWindowExW(
+            WS_EX_TRANSPARENT, BODY, w!(""), WS_CHILD | WS_VISIBLE,
+            0, 0, 1, 1, Some(hwnd), None, Some(instance), None,
+        ).map_err(failed)?;
         let edit = CreateWindowExW(
             // The ground is the note's (see canvas.rs).
             WS_EX_TRANSPARENT,
@@ -439,7 +481,7 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             0,
             1,
             1,
-            Some(hwnd),
+            Some(body),
             Some(HMENU(EDIT as *mut _)),
             Some(instance),
             None,
@@ -454,7 +496,7 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             0,
             1,
             1,
-            Some(hwnd),
+            Some(body),
             Some(HMENU(QUERY as *mut _)),
             Some(instance),
             None,
@@ -468,11 +510,12 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
         let draft = path.as_deref().is_some_and(autosave::is_draft);
         let note = Note {
             frame: sizing::Frame::default(),
-            rails: crate::one_app::Rails::new(hwnd.0 as isize),
+            rails: RefCell::new(Rc::new(crate::one_app::Rails::new(hwnd.0 as isize))),
             find,
             finding: Cell::new(false),
             missing: Cell::new(false),
-            hwnd,
+            hwnd: Cell::new(hwnd),
+            body,
             edit,
             doc: RefCell::new(doc),
             path: RefCell::new(path),
@@ -499,18 +542,23 @@ fn build_note(path: Option<PathBuf>, title: usize) -> Result<Rc<Note>, String> {
             checkpoint: Cell::new(false),
             passing: Cell::new(false),
             modal: Cell::new(false),
+            outgoing: RefCell::default(),
             hover: Cell::new(0),
             pressed: Cell::new(0),
             scroll: Default::default(),
             draft_saved: Cell::new(draft),
             recovery: RefCell::new(None),
             group: Cell::new(tabs::new_id()),
+            carrier: Cell::new(false),
             selected: Cell::new(true),
             kept: Cell::new(false),
             index_failed: Cell::new(false),
+            token: tabs::new_id(),
+            revision: Cell::new(0),
             untitled: if path_is_none || draft { tabs::next_title(title) } else { 0 },
         };
         let note = Rc::new(note);
+        mixed_tabs::accept_files(hwnd);
         note.init_text()?;
         note.take_heading();
         note.title();
@@ -533,29 +581,37 @@ impl Drop for Pending {
 }
 
 impl Note {
+    fn rails(&self) -> Rc<crate::one_app::Rails> {
+        self.rails.borrow().clone()
+    }
+
     fn update_rails(&self) {
-        if !self.selected.get() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+        if !self.selected.get() || !unsafe { IsWindowVisible(self.hwnd.get()) }.as_bool() {
             return;
         }
         let appearance = self.appearance.get();
-        self.rails.glass_floor((self.least.get() * 100.).ceil() as u8);
+        self.sync_footer();
+        self.rails().glass_floor((self.least.get() * 100.).ceil() as u8);
         let tabs = self.members();
-        if let Some(i) = tabs.iter().position(|t| t.hwnd == self.hwnd) {
+        if let Some((names, i)) = self.mixed_titles() {
+            self.rails().tabs(names, i);
+        } else if let Some(i) = tabs.iter().position(|t| t.hwnd.get() == self.hwnd.get()) {
             let names = tabs.iter().map(|t| {
                 if t.dirty.get() { format!("• {}", t.name()) } else { t.name() }
             }).collect();
-            self.rails.tabs(names, i);
+            self.rails().tabs(names, i);
         }
-        self.rails.update(&self.name(), appearance.kind, self.pinned.get(), self.alpha.get(), true, appearance.ui_size);
+        self.rails().update(&self.name(), appearance.kind, self.pinned.get(), self.alpha.get(), true, appearance.ui_size);
     }
 
     fn rail_commands(&self) {
         use crate::one_app::Command;
-        while let Some(command) = self.rails.take() {
+        while let Some(command) = self.rails().take() {
             // A tab change may hide or destroy the owner before the next posted command.
-            if !self.selected.get() || self.modal.get() || !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            if !self.selected.get() || self.modal.get() || !unsafe { IsWindowVisible(self.hwnd.get()) }.as_bool() {
                 continue;
             }
+            if self.mixed_command(&command) { continue; }
             match command {
                 Command::New => self.command(NEW),
                 Command::Pin => self.command(PIN),
@@ -564,7 +620,7 @@ impl Note {
                     self.change_glass(value.clamp(crate::one_app::MIN_GLASS, 100));
                     // Coalesce pointer moves and key repeats. Only remember placement
                     // once the drag ends, as the in-sheet slider did on release.
-                    unsafe { SetTimer(Some(self.hwnd), REMEMBER_GLASS, 120, None); }
+                    unsafe { SetTimer(Some(self.hwnd.get()), REMEMBER_GLASS, 120, None); }
                 }
                 Command::Tab(i) => {
                     if let Some(tab) = self.members().get(i) {
@@ -577,11 +633,41 @@ impl Note {
                     }
                 }
                 Command::MoveTab { from, owner, to, x, y } => self.move_tab(from, owner, to, POINT { x, y }),
+                Command::Text { x, y } => self.place_caret(POINT { x, y }),
                 Command::Fit | Command::ZoomOut | Command::Actual | Command::ZoomIn | Command::Page
                 | Command::PhotoPrev | Command::PhotoNext => {}
 
             }
         }
+    }
+
+    /// Whether `child` answers the mouse at `p` (on the screen). The top of the sheet always moves
+    /// the window and the commands come first. Windows asks the innermost window before its
+    /// parents, so the editor itself has to say so too.
+    fn takes_mouse(&self, child: HWND, p: POINT) -> bool {
+        let mut r = RECT::default();
+        if !unsafe { IsWindowVisible(child).as_bool() && GetWindowRect(child, &mut r).is_ok() } || !chrome::inside(r, p) {
+            return false;
+        }
+        let mut pt = p;
+        let _ = unsafe { ScreenToClient(self.hwnd.get(), &mut pt) };
+        child == self.find
+            || (pt.y >= self.command_height() && !self.rails().over_button(pt) && self.button_at(pt) == 0)
+    }
+
+    /// A plain click on the top of the sheet is meant for the line that is written there.
+    fn place_caret(&self, mut p: POINT) {
+        unsafe {
+            let _ = ClientToScreen(self.hwnd.get(), &mut p);
+            let _ = ScreenToClient(self.edit, &mut p);
+        }
+        let p = windows::Win32::Foundation::POINTL { x: p.x.max(0), y: p.y.max(0) };
+        let at = self.send(windows::Win32::UI::Controls::EM_CHARFROMPOS, 0, &p as *const _ as isize);
+        if at >= 0 {
+            self.send(EM_SETSEL, at as usize, at);
+        }
+        self.rails().hide();
+        let _ = unsafe { SetFocus(Some(self.edit)) };
     }
 
     fn show_note(&self, focus: bool) {
@@ -591,13 +677,14 @@ impl Note {
         if hidden && !focus {
             // (without the sign by the clock a minimized window is the way back to it)
             if !tray::active() {
-                let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE) };
+                let _ = unsafe { ShowWindow(self.hwnd.get(), SW_SHOWMINNOACTIVE) };
             }
             return;
         }
+        self.layout();
         self.refresh_paper();
         unsafe {
-            let _ = ShowWindow(self.hwnd, if focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            let _ = ShowWindow(self.hwnd.get(), if focus { SW_SHOW } else { SW_SHOWNOACTIVATE });
             self.set_pin(self.pinned.get());
             if focus {
                 let _ = SetFocus(Some(self.edit));
@@ -611,10 +698,10 @@ impl Note {
             return false;
         }
         if matches!(msg.message, WM_CHAR | WM_PASTE | WM_CUT) {
-            self.rails.hide();
+            self.rails().hide();
         }
-        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_IME_STARTCOMPOSITION) {
-            self.rails.hide();
+        if msg.hwnd != self.hwnd.get() && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_IME_STARTCOMPOSITION) {
+            self.rails().hide();
         }
         if msg.message != WM_KEYDOWN && !(msg.message == WM_SYSKEYDOWN && msg.wParam.0 == 0x79) {
             return false;
@@ -629,7 +716,7 @@ impl Note {
             if key == 0x75 {
                 if !repeated {
                     self.update_rails();
-                    self.rails.key("f6", shift);
+                    self.rails().key("f6", shift);
                     self.follow_caret();
                 }
                 return true;
@@ -645,20 +732,20 @@ impl Note {
                 0x1b => "escape",
                 _ => "",
             };
-            if !name.is_empty() && self.rails.key(name, shift) {
+            if !name.is_empty() && self.rails().key(name, shift) {
                 self.follow_caret();
                 return true;
             }
         }
         if ctrl && key == 9 {
-            self.next_tab(shift);
+            if !self.mixed_step(shift) { self.next_tab(shift); }
             return true;
         }
         let cmd = if key == 0x1b {
             if self.finding.get() {
                 DISMISS
             } else {
-                self.rails.hide();
+                self.rails().hide();
                 return true;
             }
         } else if msg.hwnd == self.find && key == 13 {
@@ -732,7 +819,7 @@ impl Note {
             cbSize: size_of::<CHARFORMATW>() as u32,
             dwMask: CFM_FACE | CFM_COLOR | CFM_SIZE,
             crTextColor: chrome::rgb(self.palette().text),
-            yHeight: 240,
+            yHeight: 260, // 13 pt Inter
             ..Default::default()
         };
         let mut face = [0; 32];
@@ -756,15 +843,8 @@ impl Note {
                 return Err("Windows could not display this file exactly. The original is unchanged.".into());
             }
         }
-        // A little breathing room between baselines, including wrapped lines.
-        let spacing = PARAFORMAT2 {
-            Base: PARAFORMAT { cbSize: size_of::<PARAFORMAT2>() as u32, dwMask: PFM_LINESPACING, ..Default::default() },
-            bLineSpacingRule: 5,
-            dyLineSpacing: 25, // 1.25 lines in twentieths
-            ..Default::default()
-        };
-        self.send(EM_SETSEL, 0, -1);
-        self.send(EM_SETPARAFORMAT, 0, &spacing as *const _ as isize);
+        // Plain-text RichEdit rejects paragraph formatting. Use its native
+        // Inter line metrics and retain plain paste and Undo semantics.
         self.send(EM_SETSEL, 0, 0);
         self.send(EM_EMPTYUNDOBUFFER, 0, 0);
         self.send(EM_SETMODIFY, 0, 0);
@@ -825,7 +905,7 @@ impl Note {
         let marker = if self.dirty.get() { "*" } else { "" };
         let name = format!("{marker}{} – Skyleaf Notes", self.name());
         unsafe {
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(name));
+            let _ = SetWindowTextW(self.hwnd.get(), &HSTRING::from(name));
         }
         self.repaint();
     }
@@ -839,7 +919,7 @@ impl Note {
         let text = match self.text() {
             Ok(text) => text,
             Err(e) => {
-                error(Some(self.hwnd), &e);
+                error(Some(self.hwnd.get()), &e);
                 return false;
             }
         };
@@ -860,24 +940,24 @@ impl Note {
                 "Note.txt".into()
             };
             let Some(crate::forms::SaveTarget::Chosen { path: dest, expected }) =
-                crate::dialog::save_text(self.hwnd.0 as isize, folder, &name)
+                crate::dialog::save_text(self.hwnd.get().0 as isize, folder, &name)
             else {
                 return false;
             };
             if !is_text(&dest) {
-                error(Some(self.hwnd), "Save as a .txt, .md or .log file.");
+                error(Some(self.hwnd.get()), "Save as a .txt, .md or .log file.");
                 return false;
             }
             // Exporting a notebook tab does not move its working copy or make
             // the exported file a target for subsequent automatic saves.
             if internal && !self.dirty.get() && self.recovery.borrow().is_none() && !self.auto_blocked.get() {
                 if all().iter().any(|n| n.path.borrow().as_ref().is_some_and(|p| crate::forms::same_path(&dest, p))) {
-                    error(Some(self.hwnd), "Choose a file that isn't open in Notes.");
+                    error(Some(self.hwnd.get()), "Choose a file that isn't open in Notes.");
                     return false;
                 }
                 let result = self.doc.borrow().save_copy(&dest, &text, expected);
                 if let Err(e) = result {
-                    error(Some(self.hwnd), &e);
+                    error(Some(self.hwnd.get()), &e);
                     return false;
                 }
                 return true;
@@ -887,7 +967,7 @@ impl Note {
             result
         };
         if let Err(e) = result {
-            error(Some(self.hwnd), &e);
+            error(Some(self.hwnd.get()), &e);
             return false;
         }
         let previous = self.path.replace(path);
@@ -901,7 +981,7 @@ impl Note {
             if self.draft_saved.get()
                 && let Err(e) = self.move_draft_reminder(&old, new)
             {
-                error(Some(self.hwnd), &e);
+                error(Some(self.hwnd.get()), &e);
             }
         }
         self.auto_blocked.set(false);
@@ -923,7 +1003,7 @@ impl Note {
             let prompt = format!("Save changes to {}?", self.name());
             match unsafe {
                 MessageBoxW(
-                    Some(self.hwnd),
+                    Some(self.hwnd.get()),
                     &HSTRING::from(prompt),
                     w!("Skyleaf Notes"),
                     MB_ICONQUESTION | MB_YESNOCANCEL,
@@ -948,7 +1028,7 @@ impl Note {
                 self.redraw_all();
             }
             unsafe {
-                SetTimer(Some(self.hwnd), WATCH, material::LOOK, None);
+                SetTimer(Some(self.hwnd.get()), WATCH, material::LOOK, None);
             }
         }
     }
@@ -956,9 +1036,9 @@ impl Note {
     /// A frame returning from a hidden tab can accept HWND_TOPMOST without
     /// gaining WS_EX_TOPMOST. Reset that stale order once and check the HWND.
     fn set_pin(&self, on: bool) -> bool {
-        let topmost = || unsafe { GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
+        let topmost = || unsafe { GetWindowLongW(self.hwnd.get(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
         let order = |z| unsafe {
-            SetWindowPos(self.hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok()
+            SetWindowPos(self.hwnd.get(), Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).is_ok()
         };
         if topmost() != on {
             if on {
@@ -977,11 +1057,8 @@ impl Note {
         if is_text(&path) {
             return create(Some(path), Some(self), false).map(drop);
         }
-        // Pass a single absolute argument. Even a file named like a switch is a path.
-        std::env::current_exe()
-            .and_then(|exe| std::process::Command::new(exe).arg(std::path::absolute(path)?).spawn())
-            .map(drop)
-            .map_err(|e| format!("Couldn’t open a file.\n\n{e}"))
+        self.mixed_open(vec![path]);
+        Ok(())
     }
 
     fn command(&self, id: usize) {
@@ -991,42 +1068,48 @@ impl Note {
         match id {
             NEW => {
                 if let Err(e) = create(None, Some(self), false) {
-                    error(Some(self.hwnd), &e);
+                    error(Some(self.hwnd.get()), &e);
                 }
             }
             FINDER => self.open_finder(),
             FINDER_HINT => self.say(chrome::Said::FinderKey),
             SHOW_CONTROLS => {
                 self.update_rails();
-                if !self.rails.focused() {
-                    self.rails.key("f6", false);
+                if !self.rails().focused() {
+                    self.rails().key("f6", false);
                     self.follow_caret();
                 }
             }
             SETTINGS => {
-                if let Err(e) = crate::app::launch_settings() {
-                    error(Some(self.hwnd), &e);
+                if let Err(e) = crate::app::launch_settings(self.pinned.get()) {
+                    error(Some(self.hwnd.get()), &e);
                 }
             }
             FIT_CONTENT => self.fit_sheet(),
             UNDO => self.reopen_closed(),
             OPEN => {
-                if let Some(path) = crate::dialog::open_file(self.hwnd.0 as isize)
+                if let Some(path) = crate::dialog::open_file(self.hwnd.get().0 as isize)
                     && let Err(e) = self.open_document(path)
                 {
-                    error(Some(self.hwnd), &e);
+                    error(Some(self.hwnd.get()), &e);
                 }
             }
             RESTORE_NOTES => {
                 if let Err(e) = notebook::open() {
-                    error(Some(self.hwnd), &e);
+                    error(Some(self.hwnd.get()), &e);
                 }
             }
             VOICE => self.voice_typing(),
+            DETACH if !self.has_tabs() && self.has_media() => {
+                self.modal.set(false);
+                let r=tabs::rect(self.hwnd.get());
+                self.send_tab(self,0,(r.left+self.px(64),r.top+self.px(30)));
+                return;
+            }
             DETACH => self.detach(None),
             REMINDER => {
                 if let Err(e) = self.toggle_reminder() {
-                    error(Some(self.hwnd), &e);
+                    error(Some(self.hwnd.get()), &e);
                 }
             }
             CLOSE_TAB => self.close_tabs(false),
@@ -1034,7 +1117,7 @@ impl Note {
                 // A note in the notebook is saved already: Ctrl+S says so, F12 makes a copy.
                 let ours = id == SAVE && (self.draft_saved.get() || self.path.borrow().is_none());
                 let saved = if ours {
-                    self.save_now().map_err(|e| error(Some(self.hwnd), &e)).is_ok() && !self.dirty.get()
+                    self.save_now().map_err(|e| error(Some(self.hwnd.get()), &e)).is_ok() && !self.dirty.get()
                 } else {
                     self.save(id == SAVE_AS)
                 };
@@ -1044,24 +1127,24 @@ impl Note {
             }
             PIN => {
                 if !self.set_pin(!self.pinned.get()) {
-                    error(Some(self.hwnd), "Windows couldn’t change Always on top. Try again.");
+                    error(Some(self.hwnd.get()), "Windows couldn’t change Always on top. Try again.");
                 }
                 // Give Ctrl+Shift+T the same brief feedback as in the viewer.
                 // Restoring a window calls set_pin directly and stays quiet.
-                self.rails.show();
+                self.rails().show();
             }
-            OPACITY if self.rails.glass_allowed() => {
+            OPACITY if self.rails().glass_allowed() => {
                 self.change_glass(crate::one_app::next_glass(self.alpha.get()));
-                self.rails.show();
+                self.rails().show();
             }
             FIND => self.show_find(true),
             TASK => self.toggle_task(),
             NEXT | PREV => self.find_match(id == PREV, false),
             DISMISS => self.show_find(false),
-            CLOSE => self.close_tabs(true),
+            CLOSE => if !self.mixed_close() { self.close_tabs(true); },
             HIDE_TRAY if tray::active() => {
-                self.rails.hide();
-                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.rails().hide();
+                let _ = unsafe { ShowWindow(self.hwnd.get(), SW_HIDE) };
             }
             MORE => {
                 let mut choice = self.menu();
@@ -1096,10 +1179,29 @@ impl Note {
         if matches!(id, PIN | OPACITY | BIGGER | SMALLER | RESET | REMINDER) {
             self.remember();
         }
-        if unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+        if unsafe { IsWindow(Some(self.hwnd.get())) }.as_bool() {
             self.repaint();
         }
     }
+}
+
+unsafe extern "system" fn body_proc(body: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND if l.0 != 0 => {
+            if let Some(n) = lookup(HWND(l.0 as *mut _)).filter(|n| n.body == body) {
+                return n.handle(msg, w, l).unwrap_or_default();
+            }
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let p = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+            let own = unsafe { GetParent(body) }.ok().and_then(lookup)
+                .is_some_and(|n| n.takes_mouse(n.edit, p) || n.takes_mouse(n.find, p));
+            return LRESULT(if own { HTCLIENT as isize } else { HTTRANSPARENT as isize });
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(body, msg, w, l) }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1115,7 +1217,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         return LRESULT(0);
     }
-    let handled = lookup(hwnd).filter(|n| n.hwnd == hwnd).and_then(|n| n.handle(msg, w, l));
+    let handled = lookup(hwnd).filter(|n| n.hwnd.get() == hwnd).and_then(|n| n.handle(msg, w, l));
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
 }
 
@@ -1129,16 +1231,13 @@ impl Note {
         if self.scroll_event(msg, w, l) {
             return Some(LRESULT(0));
         }
-        let hwnd = self.hwnd;
+        let hwnd = self.hwnd.get();
         let point = || POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         unsafe {
             match msg {
                 WM_MEASUREITEM | WM_DRAWITEM | WM_ENTERIDLE => return viewer_tray_message(msg, w, l),
-                WM_TIMER if matches!(w.0, AUTOSAVE | CHECKPOINT) => {
-                    if !self.modal.get() {
-                        self.flush_note(true);
-                    }
-                }
+                WM_TIMER if w.0 == moves::POLL => self.poll_move(),
+                WM_TIMER if w.0 == TAB_BLEND => self.animate_tab(),
                 WM_TIMER if w.0 == REMEMBER_GLASS => {
                     if !self.modal.get() && GetCapture().0.is_null() {
                         let _ = KillTimer(Some(hwnd), REMEMBER_GLASS);
@@ -1183,7 +1282,7 @@ impl Note {
                     appearance::reload();
                 }
                 WM_SIZE if w.0 != SIZE_MINIMIZED as usize => self.layout(),
-                WM_SIZE => self.rails.hide(),
+                WM_SIZE => self.rails().hide(),
                 WM_WINDOWPOSCHANGED if self.appearance.get().glass && self.alpha.get() < 100 => {
                     let pos = &*(l.0 as *const WINDOWPOS);
                     if self.selected.get() && !pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE) && !IsIconic(hwnd).as_bool()
@@ -1199,7 +1298,7 @@ impl Note {
                     }
                 }
                 WM_SETFOCUS => {
-                    tray::focused(self.hwnd);
+                    tray::focused(self.hwnd.get());
                     let _ = SetFocus(Some(self.edit));
                 }
                 WM_CONTEXTMENU if w.0 == self.edit.0 as usize || w.0 == hwnd.0 as usize => {
@@ -1215,7 +1314,6 @@ impl Note {
                     self.paint();
                 }
                 WM_PRINTCLIENT => self.picture(HDC(w.0 as *mut _)),
-                WM_TIMER if w.0 == FADE => self.fade(),
                 WM_TIMER if w.0 == CARET => self.blink(),
                 WM_TIMER if w.0 == WATCH => self.watch(),
                 WM_MOUSEMOVE => {
@@ -1261,6 +1359,10 @@ impl Note {
                 }
                 WM_COMMAND if l.0 == self.edit.0 as isize => match (w.0 >> 16) as u32 {
                     EN_CHANGE => {
+                        self.carrier.set(false);
+                        self.revision.set(self.revision.get().wrapping_add(1));
+                        self.finish_tab();
+                        self.rails().hide();
                         self.take_heading();
                         self.passing.set(false);
                         let draft = self.draft_saved.get() || self.path.borrow().is_none();
@@ -1271,9 +1373,9 @@ impl Note {
                         // note. A separate timer runs from the first edit after each save, also
                         // while only a separate copy can be written.
                         if !self.checkpoint.replace(true) {
-                            SetTimer(Some(hwnd), CHECKPOINT, 3000, None);
+                            SetTimer(Some(self.edit), CHECKPOINT, 3000, None);
                         }
-                        SetTimer(Some(hwnd), AUTOSAVE, if draft { 420 } else { 900 }, None);
+                        SetTimer(Some(self.edit), AUTOSAVE, if draft { 420 } else { 900 }, None);
                     }
                     EN_KILLFOCUS
                         if !self.modal.get()
@@ -1284,8 +1386,8 @@ impl Note {
                     }
                     EN_MAXTEXT => {
                         self.auto_blocked.set(true);
-                        let _ = KillTimer(Some(hwnd), AUTOSAVE);
-                        let _ = KillTimer(Some(hwnd), CHECKPOINT);
+                        let _ = KillTimer(Some(self.edit), AUTOSAVE);
+                        let _ = KillTimer(Some(self.edit), CHECKPOINT);
                         self.checkpoint.set(false);
                         if !self.modal.replace(true) {
                             error(
@@ -1297,9 +1399,11 @@ impl Note {
                     }
                     _ => {}
                 },
+                WM_DROPFILES => {
+                    self.dropped(windows::Win32::UI::Shell::HDROP(w.0 as *mut _));
+                }
                 WM_COMMAND if l.0 == 0 => self.command(w.0 & 0xffff),
                 WM_CLOSE => self.command(CLOSE),
-                EXPIRE => self.expire(),
                 WM_QUERYENDSESSION => {
                     if !self.modal.get() {
                         self.flush_note(false);
@@ -1310,9 +1414,10 @@ impl Note {
                 WM_DESTROY => {
                     let empty = WINDOWS.with(|ns| {
                         let mut ns = ns.borrow_mut();
-                        ns.retain(|n| n.hwnd != hwnd);
+                        ns.retain(|n| n.hwnd.get() != hwnd);
                         ns.is_empty()
                     });
+                    mixed_tabs::removed(self.group.get());
                     if empty {
                         crate::ipc::accept(false);
                         PostQuitMessage(0);

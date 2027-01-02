@@ -14,13 +14,13 @@ pub(super) struct Frame {
     pub(super) manual: Cell<bool>,
     previous: Cell<Option<RECT>>,
     sizing: Cell<bool>,
-    opening: Cell<Option<RECT>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Metrics {
     work: RECT,
     dpi: i32,
+    vertical: i32,
     advance: i32,
     line: i32,
 }
@@ -71,7 +71,7 @@ impl Metrics {
         (height(self.work) * 85 / 100).max(1)
     }
     fn rows(self) -> usize {
-        ((self.height_limit() - self.margins()) / self.line + 1).max(1) as usize
+        ((self.height_limit() - self.vertical) / self.line + 1).max(1) as usize
     }
     fn sample_limit(self) -> usize {
         // A narrow letter takes about a third of an average advance. Include
@@ -106,7 +106,7 @@ impl Metrics {
                 return (wide, max_h);
             }
         }
-        let h = rows * self.line + pad + px(self.dpi, 4);
+        let h = rows * self.line + self.vertical + px(self.dpi, 4);
         (wide, h.clamp(min_h, max_h))
     }
 }
@@ -190,7 +190,7 @@ impl Note {
     fn target_size(&self, window: HWND) -> Option<(RECT, (i32, i32))> {
         let work = monitor(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) })?;
         let dpi = unsafe { GetDpiForWindow(window) }.max(96) as i32;
-        let size = ((dpi * self.zoom.get() + 300) / 600).max(1); // 12 point text
+        let size = ((dpi * self.zoom.get() * 13 + 3600) / 7200).max(1); // 13 point text
         let font = chrome::Font::new(size, 400);
         let dc = unsafe { GetDC(Some(window)) };
         if dc.0.is_null() {
@@ -214,9 +214,10 @@ impl Note {
         let metrics = Metrics {
             work,
             dpi,
+            vertical: 2 * px(dpi, chrome::READING_MARGIN),
             advance: ((measure(&words) + count / 2) / count).max(1),
-            // Mirrors RichEdit's PARAFORMAT2 25/20 line spacing.
-            line: ((tm.tmHeight.max(size) * 5 + 3) / 4).max(1),
+            // TM_PLAINTEXT lays out at the native Inter line height.
+            line: tm.tmHeight.max(size),
         };
         let limit = metrics.sample_limit();
         let mut text = vec![0u16; limit + 1];
@@ -245,7 +246,7 @@ impl Note {
     fn place_sheet(&self, rect: RECT) {
         unsafe {
             let _ = SetWindowPos(
-                self.hwnd,
+                self.hwnd.get(),
                 None,
                 rect.left,
                 rect.top,
@@ -257,51 +258,39 @@ impl Note {
     }
 
     /// Called once, before ShowWindow. A new tab's frame is installed by take_frame.
-    pub(super) fn size_before_show(&self, parent: Option<&Note>) {
+    pub(super) fn size_before_show(&self) {
         if self.path.borrow().is_none() || self.draft_saved.get() {
             return;
         }
-        if let Some(current) = parent {
-            if current.frame.manual.get() || !free(current.hwnd) {
-                return;
-            }
-            if let Some((work, (w, h))) = self.target_size(current.hwnd) {
-                let r = tabs::rect(current.hwnd);
-                if w > width(r) || h > height(r) {
-                    self.frame
-                        .opening
-                        .set(Some(resized(r, work, (width(r).max(w), height(r).max(h)))));
-                }
-            }
-        } else if let Some(bounds) = saved(self) {
+        if let Some(bounds) = saved(self) {
             self.frame.manual.set(true);
             self.place_sheet(bounds);
             // A DPI transition may have changed the first suggested rectangle.
-            if tabs::rect(self.hwnd) != bounds {
+            if tabs::rect(self.hwnd.get()) != bounds {
                 self.place_sheet(bounds);
             }
-        } else if let Some((work, size)) = self.target_size(self.hwnd) {
-            self.place_sheet(resized(tabs::rect(self.hwnd), work, size));
+        } else if let Some((work, size)) = self.target_size(self.hwnd.get()) {
+            self.place_sheet(resized(tabs::rect(self.hwnd.get()), work, size));
         }
     }
 
     pub(super) fn tab_bounds(&self, previous: &Note) -> RECT {
         self.frame
             .manual
-            .set(previous.frame.manual.get() || !free(previous.hwnd));
+            .set(previous.frame.manual.get() || !free(previous.hwnd.get()));
         self.frame.previous.set(previous.frame.previous.get());
-        self.frame.opening.take().unwrap_or_else(|| tabs::rect(previous.hwnd))
+        tabs::rect(previous.hwnd.get())
     }
 
     pub(super) fn fit_sheet(&self) {
-        if !free(self.hwnd) {
+        if !free(self.hwnd.get()) {
             return;
         }
         if let Some(prior) = self.frame.previous.take() {
-            let work = monitor(unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) }).unwrap_or(prior);
+            let work = monitor(unsafe { MonitorFromWindow(self.hwnd.get(), MONITOR_DEFAULTTONEAREST) }).unwrap_or(prior);
             self.place_sheet(constrain(prior, work));
-        } else if let Some((work, size)) = self.target_size(self.hwnd) {
-            let r = tabs::rect(self.hwnd);
+        } else if let Some((work, size)) = self.target_size(self.hwnd.get()) {
+            let r = tabs::rect(self.hwnd.get());
             self.frame.previous.set(Some(r));
             self.place_sheet(resized(r, work, size));
         }
@@ -313,7 +302,7 @@ impl Note {
             WM_SIZING => self.frame.sizing.set(true),
             WM_EXITSIZEMOVE => {
                 let resized = self.frame.sizing.replace(false);
-                if !free(self.hwnd) {
+                if !free(self.hwnd.get()) {
                     return;
                 }
                 if resized {
@@ -324,8 +313,8 @@ impl Note {
                     return;
                 }
                 let Some(file) = profile::path(HISTORY) else { return };
-                let r = tabs::rect(self.hwnd);
-                let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+                let r = tabs::rect(self.hwnd.get());
+                let dpi = unsafe { GetDpiForWindow(self.hwnd.get()) };
                 let names: Vec<_> = self.members().iter().filter_map(|n| ordinary_key(n)).collect();
                 if !names.is_empty() {
                     let _ = profile::update(&file, |old| {
@@ -354,6 +343,7 @@ mod tests {
                 bottom: px(dpi, 1040),
                 ..RECT::default()
             },
+            vertical: 2 * px(dpi, chrome::READING_MARGIN),
             advance: scale(8),
             line: scale(24),
         }

@@ -129,10 +129,7 @@ impl Paper {
     }
 
     fn resize(self, start: RECT, delta: POINT, work: RECT, edge: u32) -> RECT {
-        let left = matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT);
-        let right = matches!(edge, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT);
-        let top = matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT);
-        let bottom = matches!(edge, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT);
+        let (left, top, right, bottom) = crate::one_app::snap::edges(edge);
         let w0 = width(start).max(1);
         let h0 = height(start).max(1);
         let slope = f64::from(h0) / f64::from(w0);
@@ -148,6 +145,13 @@ impl Paper {
             (dx + slope * dy) / (1.0 + slope * slope)
         };
         let want = (f64::from(w0) + change).round() as i32;
+        self.resize_width(start, want, work, edge)
+    }
+
+    fn resize_width(self, start: RECT, want: i32, work: RECT, edge: u32) -> RECT {
+        let (left, top, right, bottom) = crate::one_app::snap::edges(edge);
+        let w0 = width(start).max(1);
+        let h0 = height(start).max(1);
         let available_w = if left {
             start.right - work.left
         } else if right {
@@ -408,7 +412,10 @@ unsafe extern "system" fn paper_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM,
                 let delta = state.pointer_start.get().and_then(|origin| {
                     cursor().map(|pt| POINT { x: pt.x - origin.x, y: pt.y - origin.y })
                 }).unwrap_or_else(|| handle_delta(start, with_frame(*r, f, -1), edge));
-                let client = p.resize(start, delta, work, edge);
+                let mut client = p.resize(start, delta, work, edge);
+                if let Some(width) = crate::one_app::snap::paper_width(hwnd, client, work, edge, p.ratio) {
+                    client = p.resize_width(start, width, work, edge);
+                }
                 if state.drag.get().is_some() && state.resize_sample.get().map(|s| s.0) != Some(width(client)) {
                     state.resize_sample.set(Some((width(client), Instant::now())));
                 }
@@ -570,6 +577,18 @@ mod tests {
                 previous = Some(width(r));
             }
         }
+    }
+
+    #[test]
+    fn magnetic_width_keeps_the_paper_ratio_and_opposite_anchor() {
+        let r = LANDSCAPE.resize_width(START, 496, WORK, WMSZ_TOPLEFT);
+        assert_eq!((r.left, r.top), (-1316, 190));
+        assert_eq!((r.right, r.bottom), (START.right, START.bottom));
+        assert_eq!(height(r), LANDSCAPE.height(width(r), WORK));
+        let r = LANDSCAPE.resize_width(START, 496, WORK, WMSZ_BOTTOM);
+        assert_eq!(r.left + r.right, START.left + START.right);
+        assert_eq!(r.top, START.top);
+        assert_eq!(r.bottom, 510);
     }
 
     #[test]

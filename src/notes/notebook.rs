@@ -188,6 +188,7 @@ impl Note {
         // A standalone text document stays a regular file until pinned or
         // grouped with a note. Never reopen a network path in the background.
         if !self.pinned.get()
+            && !mixed_tabs::attached(self)
             && members.len() == 1
             && !members.iter().any(|n| n.kept.get() || n.draft_saved.get() || n.path.borrow().is_none())
         {
@@ -195,11 +196,11 @@ impl Note {
         }
         let mut group = Vec::new();
         for n in &members {
-            if n.passing.get() {
+            if n.passing.get() || n.carrier.get() {
                 continue;
             }
             if n.path.borrow().is_none() {
-                if members.len() == 1 && !self.pinned.get() && !n.dirty.get() {
+                if members.len() == 1 && !mixed_tabs::attached(self) && !self.pinned.get() && !n.dirty.get() {
                     continue;
                 }
                 if n.ensure_draft().is_err() {
@@ -224,7 +225,7 @@ impl Note {
             }
         } else if !self.index_failed.replace(true) {
             let modal = self.modal.replace(true);
-            error(Some(self.hwnd), "Couldn't remember the open tabs. Use Find a note to see saved ones.");
+            error(Some(self.hwnd.get()), "Couldn't remember the open tabs. Use Find a note to see saved ones.");
             self.modal.set(modal);
         }
     }

@@ -17,6 +17,7 @@ pub(super) struct Scroll {
     drag: Cell<Option<i32>>,
     remainder: Cell<i32>,
     zoom_remainder: Cell<i32>,
+    pub(super) end: Cell<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,12 +56,32 @@ impl Thumb {
 }
 
 impl Note {
+    pub(super) fn reset_scroll(&self) {
+        self.scroll.hot.set(false);
+        self.scroll.fade_at.take();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), TIMER);
+            if self.scroll.drag.take().is_some() && GetCapture() == self.hwnd.get() {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// Whether lines go on above and below what is shown.
+    pub(super) fn continuation(&self) -> (bool, bool) {
+        self.gutter().and_then(|r| self.thumb(r)).map_or((false, false), |t| (t.first > 0, t.first < t.last))
+    }
+
+    pub(super) fn on_scroll_track(&self, pt: POINT) -> bool {
+        self.gutter().is_some_and(|r|chrome::inside(r, pt) && self.thumb(r).is_some())
+    }
+
     fn gutter(&self) -> Option<RECT> {
         let mut edit = RECT::default();
         let mut origin = POINT::default();
         unsafe {
             GetClientRect(self.edit, &mut edit).ok()?;
-            if !ClientToScreen(self.edit, &mut origin).as_bool() || !ScreenToClient(self.hwnd, &mut origin).as_bool() {
+            if !ClientToScreen(self.edit, &mut origin).as_bool() || !ScreenToClient(self.hwnd.get(), &mut origin).as_bool() {
                 return None;
             }
         }
@@ -105,7 +126,7 @@ impl Note {
     fn redraw_scroll(&self) {
         if let Some(r) = self.gutter() {
             unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
+                let _ = InvalidateRect(Some(self.hwnd.get()), Some(&r), false);
             }
         }
     }
@@ -115,7 +136,7 @@ impl Note {
         if !self.scroll.hot.get() {
             self.scroll.fade_at.set(Some(Instant::now() + HOLD));
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER, HOLD.as_millis() as u32, None);
+                SetTimer(Some(self.hwnd.get()), TIMER, HOLD.as_millis() as u32, None);
             }
         }
     }
@@ -127,11 +148,11 @@ impl Note {
         if hot {
             self.scroll.fade_at.set(None);
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), TIMER);
+                let _ = KillTimer(Some(self.hwnd.get()), TIMER);
                 let mut req = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
-                    hwndTrack: self.hwnd,
+                    hwndTrack: self.hwnd.get(),
                     ..Default::default()
                 };
                 let _ = TrackMouseEvent(&mut req);
@@ -141,6 +162,9 @@ impl Note {
     }
 
     fn drag_to(&self, thumb: Thumb, offset: i32) {
+        if self.scroll.end.replace(0) != 0 {
+            self.layout();
+        }
         let target = thumb.at(offset);
         if target == 0 || target == thumb.last {
             let edge = if target == 0 { SB_TOP } else { SB_BOTTOM };
@@ -161,14 +185,14 @@ impl Note {
             },
             WM_TIMER if w.0 == TIMER => {
                 unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER);
+                    let _ = KillTimer(Some(self.hwnd.get()), TIMER);
                 }
                 if let Some(start) = state.fade_at.get() {
                     if start.elapsed() >= FADE {
                         state.fade_at.set(None);
                     } else {
                         unsafe {
-                            SetTimer(Some(self.hwnd), TIMER, 16, None);
+                            SetTimer(Some(self.hwnd.get()), TIMER, 16, None);
                         }
                     }
                     self.redraw_scroll();
@@ -182,7 +206,7 @@ impl Note {
             WM_MOUSELEAVE if state.drag.get().is_none() => self.scroll_hover(false),
             WM_CAPTURECHANGED | WM_CANCELMODE if state.drag.take().is_some() => {
                 self.scroll_hover(false);
-                if msg == WM_CANCELMODE && unsafe { GetCapture() } == self.hwnd {
+                if msg == WM_CANCELMODE && unsafe { GetCapture() } == self.hwnd.get() {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
@@ -200,7 +224,7 @@ impl Note {
                     if msg == WM_LBUTTONUP || w.0 & 1 == 0 {
                         state.drag.set(None);
                         self.scroll_hover(false);
-                        if unsafe { GetCapture() } == self.hwnd {
+                        if unsafe { GetCapture() } == self.hwnd.get() {
                             unsafe {
                                 let _ = ReleaseCapture();
                             }
@@ -218,7 +242,7 @@ impl Note {
                     self.scroll_hover(true);
                     if msg == WM_LBUTTONDOWN {
                         unsafe {
-                            SetCapture(self.hwnd);
+                            SetCapture(self.hwnd.get());
                         }
                         let dy = y - r.top - thumb.offset;
                         if (0..thumb.length).contains(&dy) {
@@ -307,6 +331,16 @@ impl Note {
         let units = self.scroll.remainder.get() - delta * if pages { 1 } else { lines.min(120) as i32 };
         self.scroll.remainder.set(units % 120);
         if units.abs() >= 120 {
+            let direction = units.signum();
+            let end = self.scroll.end.get();
+            if end != 0 {
+                if end != direction {
+                    self.scroll.end.set(0);
+                    self.layout();
+                }
+                return;
+            }
+            let before = self.send(EM_GETFIRSTVISIBLELINE, 0, 0);
             if pages {
                 let op = if units < 0 { SB_PAGEUP } else { SB_PAGEDOWN };
                 for _ in 0..(units.abs() / 120).min(10) {
@@ -315,13 +349,45 @@ impl Note {
             } else {
                 self.send(EM_LINESCROLL, 0, (units / 120) as isize);
             }
+            if !self.finding.get() && !self.says_failed()
+                && before == self.send(EM_GETFIRSTVISIBLELINE, 0, 0)
+                && (direction < 0 && before == 0 || direction > 0)
+            {
+                self.scroll.end.set(direction);
+                self.layout();
+                if direction > 0 {
+                    self.send(WM_VSCROLL, SB_BOTTOM.0 as usize, 0);
+                }
+            }
             self.show_scroll();
         }
     }
 }
 
 unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    // These messages belong to the document, even while its host is showing
+    // a different tab. Never route retries or expiry by the active window.
+    if matches!(msg, WM_TIMER | EXPIRE) && let Some(n) = lookup(hwnd).filter(|n| n.edit == hwnd) {
+        match (msg, w.0) {
+            (WM_TIMER, AUTOSAVE | CHECKPOINT) => {
+                if !n.modal.get() {
+                    n.flush_note(n.selected.get());
+                }
+                return LRESULT(0);
+            }
+            (WM_TIMER, super::FADE) => {
+                n.fade();
+                return LRESULT(0);
+            }
+            (EXPIRE, _) => {
+                n.expire();
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     if msg == WM_MOUSEWHEEL && let Some(n) = lookup(hwnd) {
+        n.rails().hide();
         if w.0 & 8 == 0 {
             n.wheel(w);
         } else {
@@ -337,13 +403,26 @@ unsafe extern "system" fn editor(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: 
     let pass = || unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, w, l) };
     let Some(n) = lookup(hwnd).filter(|n| !n.composing.get()) else { return pass() };
     match msg {
+        WM_NCHITTEST if hwnd == n.edit && !n.takes_mouse(hwnd, POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 }) => {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
+        WM_MOUSEMOVE => n.rails().editor_motion(hwnd, l, w),
+        windows::Win32::UI::Controls::WM_MOUSELEAVE => n.rails().leave(),
+        WM_CHAR | WM_PASTE | WM_CUT | WM_IME_STARTCOMPOSITION | WM_KEYDOWN if hwnd == n.edit => {
+            if msg != WM_KEYDOWN {
+                n.rails().hide();
+            }
+            if n.scroll.end.replace(0) != 0 {
+                n.layout();
+            }
+        }
         // The note paints for the editor, with the glass under its letters.
         WM_PAINT => {
             let mut r = RECT::default();
             unsafe {
                 let _ = GetUpdateRect(hwnd, Some(&mut r), false);
                 let _ = ValidateRect(Some(hwnd), None);
-                let _ = MapWindowPoints(Some(hwnd), Some(n.hwnd), from_rect(&mut r));
+                let _ = MapWindowPoints(Some(hwnd), Some(n.hwnd.get()), from_rect(&mut r));
             }
             n.compose(r);
             n.follow_caret();

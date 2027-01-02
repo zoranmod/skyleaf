@@ -41,10 +41,53 @@ pub fn listen(inbox: flume::Receiver<crate::ipc::Request>, cx: &mut App) {
 pub fn listen_theme(cx: &mut App) {
     let Some(changes) = crate::ipc::listen_news() else { return };
     cx.spawn(async move |cx| {
-        while changes.recv_async().await.is_ok() {
+        while let Ok(change) = changes.recv_async().await {
             if cx.update(|cx| {
+                let available = |handle| readers(cx).into_iter().find(|w| {
+                    w.read(cx).is_ok_and(|r| {
+                        r.hwnd == handle && r.pair.as_ref().is_none_or(|p| {
+                            p.link.turn.phase == crate::mixed::Phase::Here && !p.arriving && !p.reviewing
+                        })
+                    })
+                });
+                if let crate::ipc::News::Move(handle, t) = change {
+                    if let Some(win) = available(handle) {
+                        let _ = win.update(cx, |r, _, cx| {
+                            crate::mixed::activate(handle);
+                            r.receive_tab(t, cx);
+                        });
+                    } else {
+                        t.refuse();
+                    }
+                    return;
+                }
+                if let crate::ipc::News::Open(handle, paths) = change {
+                    let target = available(handle);
+                    let mut selection = Some(paths);
+                    if let Some(win) = target {
+                        let _ = win.update(cx, |r, _, cx| {
+                            crate::mixed::activate(handle);
+                            if let Some(paths) = selection.take()
+                                && !r.mixed_drop(&paths, cx)
+                            {
+                                for path in paths {
+                                    r.open_tab(path, cx);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(paths) = selection
+                        && let Err(e) = crate::ipc::sheets::open_separately(paths)
+                    {
+                        crate::notes::report(&e.to_string());
+                    }
+                    return;
+                }
                 for window in readers(cx) {
                     let _ = window.update(cx, |r, _, cx| r.refresh_settings(cx));
+                }
+                for window in cx.windows().iter().filter_map(|w| w.downcast::<settings_ui::SettingsWindow>()) {
+                    let _ = window.update(cx, |s, _, cx| s.refresh_standalone(cx));
                 }
             }).is_err() { break; }
         }
@@ -102,7 +145,15 @@ pub(super) fn open_at(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reade
         let _ = cx.update(|cx| {
             COMING.set(COMING.get().saturating_sub(1));
             let origin = transfer.as_ref().and_then(|t| t.origin);
-            match create(cx, worker, first_photo, path.clone(), settings, None, origin) {
+            match create(
+                cx,
+                worker,
+                first_photo,
+                path.clone(),
+                settings,
+                None,
+                Host::Visible(origin, transfer.as_ref().map(|t| t.size)),
+            ) {
                 Some(window) => {
                     let _ = window.update(cx, |r, w, cx| {
                         r.chrome.transfer = transfer;
@@ -111,6 +162,7 @@ pub(super) fn open_at(path: Option<PathBuf>, from: Option<gpui::WeakEntity<Reade
                     });
                 }
                 None => {
+                    if let Some(t) = transfer { t.ticket.refuse(); }
                     let shown = from.zip(path).and_then(|(r, p)| r.update(cx, |r, cx| {
                         r.show_toast("Couldn't open a new window. Opening a tab instead.".into(), cx);
                         r.open_tab(p, cx);
@@ -153,20 +205,35 @@ pub(crate) fn work_area() -> Option<(f32, f32, f32, f32)> {
 /// The start screen's window (logical px): room for its recent files.
 const START: (f32, f32) = (920.0, 720.0);
 
-/// Only the initial, unsnapped sheet needs room on the monitor for the two
-/// external rows. Its entire client area still belongs to the document.
-pub(super) fn first_sheet_height(work_height: f32, ui_size: u8) -> f32 {
-    let (title, foot) = crate::one_app::heights(ui_size);
-    // A gap at each edge and room for the native resize border.
-    (work_height.floor() - 2. * (title.max(foot) as f32 + 12.)).max(sidebar::MIN_HEIGHT)
+/// Preserve the default 0.18 opening footprint and tile budget. This is
+/// an outer desktop inset, independent of control visibility or UI scale.
+pub(super) fn first_sheet_height(work_height: f32) -> f32 {
+    (work_height.floor() - 2. * 60.).max(sidebar::MIN_HEIGHT)
 }
 
 pub fn new_window(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings, print_paths: Option<Vec<PathBuf>>) -> Option<gpui::WindowHandle<Reader>> {
-    create(cx, worker, first_photo, path, settings, print_paths, None)
+    create(cx, worker, first_photo, path, settings, print_paths, Host::Visible(None, None))
 }
 
-fn create(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker>, path: Option<PathBuf>, settings: Settings,
-          print_paths: Option<Vec<PathBuf>>, origin: Option<(i32, i32)>) -> Option<gpui::WindowHandle<Reader>> {
+pub(super) enum Host {
+    Visible(Option<(i32, i32)>, Option<(f32, f32)>),
+    // Wait for the note's placement and the first document frame.
+    Paired,
+}
+
+pub(super) fn create(
+    cx: &mut App,
+    worker: Worker,
+    first_photo: Option<crate::photo::Worker>,
+    path: Option<PathBuf>,
+    settings: Settings,
+    print_paths: Option<Vec<PathBuf>>,
+    host: Host,
+) -> Option<gpui::WindowHandle<Reader>> {
+    let (origin, paired, detached) = match host {
+        Host::Visible(origin, dimensions) => (origin, false, dimensions),
+        Host::Paired => (None, true, None),
+    };
     use gpui::{TitlebarOptions, WindowOptions};
     let print_only = print_paths.is_some();
     // WIC knows the dimensions before it decodes the preview. PDFium will
@@ -179,7 +246,7 @@ fn create(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker
     let mut sized = false;
     let (mut width, mut height) = (980.0, 1000.0);
     if !print_only && let Some((_, _, ww, wh)) = work {
-        let h = if path.is_some() { first_sheet_height(wh, settings.ui_size) } else { wh };
+        let h = if path.is_some() { first_sheet_height(wh) } else { wh };
         (width, height) = ((h * 0.82).round().min(ww * 0.92).max(sidebar::MIN_WIDTH), h);
         if let Some(path) = path.as_ref() {
             let mut turn = positions.rot(path);
@@ -206,6 +273,10 @@ fn create(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker
             (width, height) = (START.0.min(ww * 0.92), START.1.min(h));
         }
     }
+    if let Some((w, h)) = detached && let Some((_, _, ww, wh)) = work {
+        (width, height) = (w.min(ww), h.min(wh));
+        sized = true;
+    }
     let size_ = if print_only { size(px(860.), px(620.)) } else { size(px(width), px(height)) };
     let bounds = match work {
         Some((wx, wy, ww, _)) if !print_only => Bounds::new(point(px(wx + ((ww - width) / 2.0).max(0.0)), px(wy)), size_),
@@ -218,6 +289,8 @@ fn create(cx: &mut App, worker: Worker, first_photo: Option<crate::photo::Worker
     let handle = cx
         .open_window(
             WindowOptions {
+                show: !paired,
+                focus: !paired,
                 windows_wait_for_content: wait_for_content,
                 // The content is already fitted to 92% of the work width. This
                 // outer-width cap must leave room for the invisible resize edges.

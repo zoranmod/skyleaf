@@ -114,10 +114,9 @@ impl Reader {
         }
     }
 
-    /// A newly wrapped sheet needs the same space for its external controls
-    /// as a regular one. Later manual zoom and resize can use the full monitor.
+    /// Later manual zoom and resize can use the full monitor.
     fn first_paper(&self, sheet: Paper, work: RECT) -> RECT {
-        let available = super::instances::first_sheet_height(height(work) as f32 / self.scale, self.settings.ui_size);
+        let available = super::instances::first_sheet_height(height(work) as f32 / self.scale);
         let dx = (width(work) as f32 * 0.04).ceil() as i32;
         let dy = ((height(work) - (available * self.scale).round() as i32) / 2).max(0);
         let room = RECT { left: work.left + dx, right: work.right - dx, top: work.top + dy, bottom: work.bottom - dy };
@@ -384,6 +383,7 @@ impl Reader {
             }
         }
         self.clean_shape = None;
+        self.chrome.keep_paper = false;
         self.paper_window = None;
         self.clean_padding = (0, 0);
         self.clean_work_height = 0;
@@ -397,6 +397,7 @@ impl Reader {
         let Some(native) = &self.paper_window else { return };
         let docked = native.shell_owns();
         if docked == self.clean_zone { return }
+        self.chrome.keep_paper = false;
         self.clean_zone = docked;
         self.clean_undocking = !docked;
         self.clean_shape = None;
@@ -445,6 +446,9 @@ impl Reader {
         let Some((_, sheet)) = self.paper_geometry(page) else { return };
         self.clean_shape = Some(key);
         native.paper(Some(sheet));
+        // This tab supplies the aspect for the next user resize, not a command
+        // to resize the window just because the user switched documents.
+        if std::mem::take(&mut self.chrome.keep_paper) && !self.clean_undocking { return }
         let hwnd = HWND(self.hwnd as *mut _);
         if let (Some(c), Some(work)) = (client_rect(hwnd), work_area(hwnd)) {
             self.clean_work_height = height(work);
@@ -476,7 +480,7 @@ impl Reader {
     pub(super) fn project_opening_paper(&mut self) {
         let Some(native) = &self.paper_window else { return };
         if self.t.opening.is_some() || self.loaded_file().is_none() { return }
-        if self.clean_zone || native.moving() {
+        if self.clean_zone || self.chrome.keep_paper || native.moving() {
             self.opening_paper = None;
             return;
         }

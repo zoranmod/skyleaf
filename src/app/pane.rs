@@ -31,6 +31,21 @@ impl Reader {
         let page_edge = if self.settings.night && t.kind != theme::Kind::Light { t.stroke2 } else { t.page_edge };
         let scale = self.scale;
         let paper = self.paper_color();
+        if self.chrome.under.wanted {
+            let sheet = under::rgb(paper);
+            let layers = match &photo_paint {
+                Some(p) => vec![p.layer()],
+                None => pages.iter().flat_map(|p| p.under.iter().chain(&p.tiles))
+                    .map(|tl| under::Layer { rect: [tl.x, tl.y, tl.w, tl.h], turns: 0, image: tl.image.clone() }).collect(),
+            };
+            self.chrome.under.regions.push(under::Region {
+                frame: [self.left * scale, self.top_h() * scale, self.view.0 * scale, self.view.1 * scale],
+                ground: if wrapped && !photo { sheet } else { under::rgb(t.bg) },
+                paper: sheet,
+                pages: if photo { vec![] } else { pages.iter().map(|p| [p.x, p.y, p.w, p.h].map(|v| v as f32)).collect() },
+                layers,
+            });
+        }
         // text typed into a form field comes through an input handler, as for any text box
         let input = (live && self.t.form_focus.is_some()).then(|| (self.focus.clone(), cx.entity()));
         let pointer_reader = live.then(|| cx.entity().downgrade());
@@ -139,7 +154,10 @@ impl Reader {
         let has_doc = self.t.doc.is_some();
         let welcome = !has_doc && !photo && self.t.opening.is_none() && self.t.error.is_none() && self.t.password.is_none();
         let edit_page = live && has_doc && self.t.page_edit;
-        let note_bottom = if edit_page { 64.0 } else { 20.0 };
+        // A short message stands above the foot signs, shown or not, so the two never meet.
+        let note_bottom = if edit_page { 64.0 } else if self.document_sheet() {
+            crate::one_app::margin(self.settings.ui_size) as f32 + 6.0
+        } else { 20.0 };
         let turn_action = self.rotation_hint == Some(self.t.doc_id) && self.photo_save_ready();
         let saving_photo = live && photo && self.t.saving;
         let note = if saving_photo {

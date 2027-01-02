@@ -30,7 +30,7 @@ impl Note {
         match self.voice_menu() {
             LANGUAGES => unsafe {
                 if ShellExecuteW(
-                    Some(self.hwnd),
+                    Some(self.hwnd.get()),
                     w!("open"),
                     w!("ms-settings:regionlanguage"),
                     PCWSTR::null(),
@@ -40,7 +40,7 @@ impl Note {
                 .0 as isize
                     <= 32
                 {
-                    error(Some(self.hwnd), "Open Windows Settings → Time & language → Language & region.");
+                    error(Some(self.hwnd.get()), "Open Windows Settings → Time & language → Language & region.");
                 }
             },
             SPEAK => self.start_voice(),
@@ -52,7 +52,7 @@ impl Note {
         // The Windows shortcut is global. Never send it after an activation
         // change or while another modifier would change its meaning.
         unsafe {
-            if GetForegroundWindow() != self.hwnd || !self.active_tab() {
+            if GetForegroundWindow() != self.hwnd.get() || !self.active_tab() {
                 return;
             }
             let _ = SetFocus(Some(self.edit));
@@ -60,13 +60,13 @@ impl Note {
             let busy = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_H]
                 .iter()
                 .any(|v| GetAsyncKeyState(v.0 as i32) < 0);
-            if GetForegroundWindow() != self.hwnd || GetFocus() != self.edit {
+            if GetForegroundWindow() != self.hwnd.get() || GetFocus() != self.edit {
                 return;
             }
             if !busy {
                 let sent = SendInput(&keys, size_of::<INPUT>() as i32);
                 if sent == 4 {
-                    self.rails.hide();
+                    self.rails().hide();
                     return;
                 }
                 // Release only the keys left down after a partial send.
@@ -77,7 +77,7 @@ impl Note {
             }
         }
         error(
-            Some(self.hwnd),
+            Some(self.hwnd.get()),
             "Release the modifier keys, click in the note and press Windows+H to start voice typing.",
         );
     }

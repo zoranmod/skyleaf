@@ -91,9 +91,6 @@ pub(crate) fn glass_box(bd: Option<&crate::glass::Backdrop>, t: &Theme, radius: 
     }
 }
 
-/// The group a row with a hover tile carries (the tile is drawn on a part of the row).
-pub(crate) const ROW_GROUP: &str = "sky-row";
-
 /// Something that went wrong (Sky design D23): the warning sign and the words in red, wrapped
 /// onto more lines rather than cut off.
 pub(crate) fn error_line(t: &Theme, text: impl Into<SharedString>, size: f32) -> Div {

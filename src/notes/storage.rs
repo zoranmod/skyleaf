@@ -14,7 +14,7 @@ const UNSUPPORTED: &str = "Use a plain text file in UTF-8 or UTF-16 with a byte 
 const CHANGED: &str = "The file changed on disk. Save your edits as a different file.";
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum Encoding {
     Utf8,
     Utf8Bom,
@@ -22,7 +22,7 @@ enum Encoding {
     Utf16Be,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Hash)]
 enum Ending {
     Lf,
     Cr,
@@ -66,6 +66,18 @@ pub(super) fn peek(bytes: &[u8]) -> String {
 }
 
 impl Document {
+    pub(super) fn saved(&self) -> Option<&(PathBuf, FileStamp)> {
+        self.source.as_ref()
+    }
+    // The file identity alone cannot detect a same-length rewrite with its timestamp preserved.
+    pub(super) fn revision(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.text.hash(&mut hash);
+        self.encoding.hash(&mut hash);
+        self.endings.hash(&mut hash);
+        hash.finish()
+    }
     pub(super) fn blank() -> Self {
         Self { text: String::new(), encoding: Encoding::Utf8, endings: Vec::new(), source: None }
     }

@@ -41,7 +41,7 @@ pub(super) fn focused(hwnd: HWND) {
 pub(super) fn current() -> Option<Rc<Note>> {
     let notes = all();
     let available = |note: &&Rc<Note>| note.active_tab() && !note.modal.get();
-    notes.iter().rev().filter(available).find(|n| n.hwnd == CURRENT.get())
+    notes.iter().rev().filter(available).find(|n| n.hwnd.get() == CURRENT.get())
         .or_else(|| notes.iter().rev().find(available)).cloned()
 }
 
@@ -201,23 +201,23 @@ impl Tray {
         if let Some(showing) = notes.iter().find(|n| n.modal.get()) {
             // Do not change tabs under a Save As dialog or an unsaved prompt.
             unsafe {
-                let _ = SetForegroundWindow(GetLastActivePopup(showing.hwnd));
+                let _ = SetForegroundWindow(GetLastActivePopup(showing.hwnd.get()));
             }
             return;
         }
         let Some(current) = notes
             .iter()
             .rev()
-            .find(|n| n.hwnd == CURRENT.get() && n.active_tab())
+            .find(|n| n.hwnd.get() == CURRENT.get() && n.active_tab())
             .or_else(|| notes.iter().rev().find(|n| n.active_tab()))
         else {
             return;
         };
         if !menu {
-            for note in notes.iter().filter(|n| n.active_tab() && n.hwnd != current.hwnd) {
+            for note in notes.iter().filter(|n| n.active_tab() && !mixed_tabs::parked(n) && n.hwnd.get() != current.hwnd.get()) {
                 unsafe {
-                    if !IsWindowVisible(note.hwnd).as_bool() {
-                        let _ = ShowWindow(note.hwnd, SW_SHOWNOACTIVATE);
+                    if !IsWindowVisible(note.hwnd.get()).as_bool() {
+                        let _ = ShowWindow(note.hwnd.get(), SW_SHOWNOACTIVATE);
                         note.update_rails();
                     }
                 }
@@ -276,8 +276,8 @@ impl Tray {
 fn reveal_hidden() {
     for note in all() {
         unsafe {
-            if note.active_tab() && !IsWindowVisible(note.hwnd).as_bool() {
-                let _ = ShowWindow(note.hwnd, SW_SHOWNOACTIVATE);
+            if note.active_tab() && !mixed_tabs::parked(&note) && !IsWindowVisible(note.hwnd.get()).as_bool() {
+                let _ = ShowWindow(note.hwnd.get(), SW_SHOWNOACTIVATE);
                 note.update_rails();
             }
         }

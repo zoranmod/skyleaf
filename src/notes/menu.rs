@@ -124,11 +124,11 @@ impl Note {
         ];
         items.push(item(TASK, "Checklist", "Ctrl+Enter").group());
         items.push(item(VOICE, "Voice typing…", "Win+H"));
-        if self.has_tabs() {
+        if self.has_tabs() || self.has_media() {
             items.push(item(DETACH, "Move to new window", "Ctrl+Shift+N"));
         }
         items.push(item(SHOW_CONTROLS, "Show controls", "F6").group());
-        let cmd = self.popup(self.hwnd, pt, false, items);
+        let cmd = self.popup(self.hwnd.get(), pt, false, items);
         self.modal.set(false);
         match cmd {
             0 => {}
@@ -143,7 +143,7 @@ impl Note {
         let Some(anchor) = self.menu_anchor() else { return 0 };
         let reminder = self.is_reminder();
         let items = more_items(reminder, reminder || self.can_remind(), tray::active());
-        self.popup(self.hwnd, anchor, true, items)
+        self.popup(self.hwnd.get(), anchor, true, items)
     }
 
     pub(in crate::notes) fn voice_menu(&self) -> usize {
@@ -158,13 +158,13 @@ impl Note {
         }
         items.push(item(129, "Switch input language", "Win+Space").enabled(false));
         items.push(item(LANGUAGES, "Language settings…", "").group());
-        self.popup(self.hwnd, pt, true, items)
+        self.popup(self.hwnd.get(), pt, true, items)
     }
 
     pub(in crate::notes) fn tray_menu(&self, owner: HWND, anchor: POINT, notes: &[Rc<Note>]) -> usize {
         let hidden = notes
             .iter()
-            .filter(|n| n.active_tab() && !unsafe { IsWindowVisible(n.hwnd) }.as_bool())
+            .filter(|n| n.active_tab() && !unsafe { IsWindowVisible(n.hwnd.get()) }.as_bool())
             .count();
         let mut items = vec![
             tray_header(hidden),
@@ -184,7 +184,7 @@ impl Note {
     }
 
     fn popup(&self, owner: HWND, anchor: POINT, right: bool, items: Vec<Item>) -> usize {
-        let layout = if owner != self.hwnd {
+        let layout = if owner != self.hwnd.get() {
             Layout::Tray
         } else if right {
             Layout::More

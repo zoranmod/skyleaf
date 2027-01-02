@@ -1323,8 +1323,9 @@ impl Reader {
         let label = |s: &'static str| div().flex_none().when(!stacked, |d| d.w(px(LABEL_W))).text_size(px(12.0)).text_color(t.text2).child(s);
         let row = || div().flex().flex_none().when(stacked, |r| r.flex_col().gap(px(3.0))).when(!stacked, |r| r.h(px(32.0)).items_center());
         let segmented = |id: &'static str, labels: &[&'static str], selected: usize, cx: &mut Context<Self>, on: OnSegment| {
-            // (the chosen segment white on `fill`, D22; the others lit by the hover tile, D21)
-            let (tile, fill, fill_text) = (t.hover_tile(false, true), t.fill, t.fill_text);
+            // As in Settings: one quiet track, the chosen part raised. Blue is left to Print.
+            let tile = t.hover_tile(false, true);
+            let (fill, fill_text) = (if t.dark() { with_alpha(t.text, 0.13) } else { gpui::white() }, t.text);
             div()
                 .when(stacked, |s| s.w_full().flex_none())
                 .when(!stacked, |s| s.flex_1())
@@ -1334,7 +1335,7 @@ impl Reader {
                 .when(tiny, |s| s.flex_col())
                 .gap(px(2.0))
                 .rounded(px(crate::theme::tokens::radius::CARD))
-                .bg(t.hover)
+                .bg(with_alpha(t.text, 0.06))
                 .children(labels.iter().enumerate().map(|(i, l)| {
                     let on_ = i == selected;
                     let f = on.clone();
@@ -1348,7 +1349,7 @@ impl Reader {
                         .justify_center()
                         .rounded(px(crate::theme::tokens::radius::CONTROL))
                         .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(on_, |s| s.font_weight(FontWeight::SEMIBOLD))
                         .text_color(if on_ { fill_text } else { t.text2 })
                         .when(on_, move |s| s.bg(fill))
                         .when(!on_, move |s| s.hover(move |s| tile.on(s)))

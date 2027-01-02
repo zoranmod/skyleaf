@@ -7,7 +7,7 @@ impl Reader {
     pub(super) fn ui_scale(&self) -> f32 { self.settings.ui_size as f32 / 100.0 }
 
     pub(super) fn normal_title_h(&self) -> f32 {
-        if self.document_sheet() { 0. } else { crate::one_app::heights(self.settings.ui_size).0 as f32 }
+        if self.document_sheet() { 0. } else { crate::one_app::heights(self.settings.ui_size).0.max(36) as f32 }
     }
 
     pub(super) fn title_bar(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {

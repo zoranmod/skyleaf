@@ -1,23 +1,25 @@
-//! Settings uses one stable frame across sections. The header, navigation and
-//! foot stay put while the cards change. Preferences apply immediately.
-
+//! Settings is the root of one window. In a reader the changes also update
+//! the current document. Launched by a note, there is no document or viewer.
 mod general;
+#[path = "settings_window.rs"]
+mod native;
 
 use gpui::{KeyDownEvent, TitlebarOptions, WeakEntity, WindowOptions};
 
 use super::*;
 use crate::theme::{Choice, tokens::size::settings as metrics};
 
-const W: f32 = metrics::WIDTH + 160.0;
-const H: f32 = 620.0;
-const FOOT: f32 = 50.0;
-const SIDE: f32 = metrics::SIDEBAR_WIDTH + 24.0;
-const TOP: f32 = 88.0;
-const GAP: f32 = metrics::CARD_GAP;
-const PAD: f32 = 24.0;
-/// The About tab's first card (the logo, the name, the version and its button).
-const ABOUT_HEAD: f32 = 84.0;
-const KEYS_AIR: f32 = 8.0;
+const W: f32 = metrics::WIDTH + 136.;
+const H: f32 = 532.;
+const FOOT: f32 = 42.;
+/// The strip a note keeps for its leaf, name and signs, and the air under it.
+const TOP: f32 = 58.;
+const GAP: f32 = 12.;
+/// A hairline and its air open every group after the first.
+const DIVIDE: f32 = 13.;
+const PAD: f32 = 24.;
+const ABOUT_HEAD: f32 = 74.;
+const KEYS_AIR: f32 = 8.;
 
 use crate::settings::DefaultZoom;
 use crate::theme::tokens::size::settings_size_slider as slider;
@@ -80,53 +82,18 @@ impl Group {
     }
 }
 
-/// SkyGlide's title/detail rhythm, with quiet icons on a shared left rail.
-/// About and the shortcut reference have denser rows to fit the same frame.
 fn row_height(tab: usize) -> f32 {
     match tab {
-        0 => metrics::ROW_HEIGHT + 12.,
-        SHORTCUTS_TAB => metrics::ROW_HEIGHT - 2.,
-        ABOUT_TAB => metrics::ROW_HEIGHT + 16.,
-        _ => 2. * theme::tokens::size::CONTROL_HEIGHT,
-    }
-}
-
-fn item_icon(item: Item) -> &'static str {
-    match item {
-        Item::Segment(group, _) => match group {
-            Group::Photos => "photo",
-            Group::Pdf => "document",
-            Group::Theme => "theme",
-            Group::Zoom => "fit-page",
-            Group::PdfSide | Group::ImageSide => "sidebar",
-            Group::Keys => "keyboard",
-        },
-        Item::Switch(key) => match key {
-            Key::CleanImages => "photo",
-            Key::CleanPdfs => "clean",
-            Key::NotesLogin => "daily",
-            Key::Recent => "history",
-            Key::FastWheel => "scroll",
-            Key::Night => "moon",
-            Key::Daily => "daily",
-        },
-        Item::Slider(Slider::Size, _) => "size",
-        Item::DefaultApps => "system",
-        Item::Reminders => "pin",
-        Item::DataFolder => "open",
-        Item::Source => "code",
-        Item::License => "license",
-        Item::Log => "log",
-        _ => "info",
+        SHORTCUTS_TAB => 38.,
+        ABOUT_TAB => 56.,
+        _ => 60.,
     }
 }
 
 fn shortcut_caps(keys: &'static str, t: &Theme) -> Div {
     let cap = |key: &'static str| {
-        div().flex_none().h(px(24.)).min_w(px(24.)).px(px(7.))
+        div().flex_none().h(px(24.)).min_w(px(16.))
             .flex().items_center().justify_center()
-            .rounded(px(theme::tokens::radius::CHECKBOX)).bg(t.control_track())
-            .border_1().border_color(t.glass_stroke)
             .font_family(NUM_FONT).text_size(px(12.5)).text_color(t.text).child(key)
     };
     let mut group = div().flex_none().flex().gap(px(6.)).items_center();
@@ -205,7 +172,7 @@ impl Slider {
     }
 
     fn at(self, x: f32) -> u8 {
-        let start = W - PAD - 1.0 - 12.0 - TRACK + KNOB_PAD;
+        let start = W - PAD - 12. - RUN;
         let fraction = ((x - start) / RUN).clamp(0.0, 1.0);
         match self {
             Self::Size => crate::settings::stepped((slider::MIN + fraction * (slider::MAX - slider::MIN)).round() as i32,
@@ -227,7 +194,7 @@ impl Slider {
 
 use crate::theme::CHOICES as THEMES;
 
-const DATA_TITLE: &str = "Where your data is";
+const DATA_TITLE: &str = "App data";
 
 /// A path cut in the middle to `max` characters, so its drive and its last folder both show.
 fn middle_elide(path: &str, max: usize) -> String {
@@ -240,16 +207,16 @@ fn middle_elide(path: &str, max: usize) -> String {
     format!("{}…{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>())
 }
 
-/// The rows of a tab's cards, in order (each inner list is a card).
+/// Each group is one scroll target for Tab navigation.
 fn cards(tab: usize) -> Vec<Vec<Item>> {
     match tab {
         0 => vec![
             vec![Item::Segment(Group::Photos, 0), Item::Segment(Group::Pdf, 0)],
-            vec![Item::Switch(Key::CleanImages), Item::Switch(Key::CleanPdfs)],
             vec![Item::Switch(Key::Recent), Item::DefaultApps],
             vec![Item::Switch(Key::NotesLogin), Item::Reminders],
         ],
         1 => vec![
+            vec![Item::Switch(Key::CleanImages), Item::Switch(Key::CleanPdfs)],
             vec![Item::Segment(Group::Zoom, 0), Item::Switch(Key::FastWheel)],
             vec![Item::Segment(Group::PdfSide, 0), Item::Segment(Group::ImageSide, 0)],
         ],
@@ -260,7 +227,7 @@ fn cards(tab: usize) -> Vec<Vec<Item>> {
     }
 }
 
-/// Body child for the keyboard target. About has a separate header card.
+/// Body child for the keyboard target. About has an extra first row.
 fn card_index(tab: usize, item: Item) -> Option<usize> {
     if matches!(item, Item::Tab(_) | Item::Close) {
         return None;
@@ -273,14 +240,6 @@ fn card_index(tab: usize, item: Item) -> Option<usize> {
     }
     cards(tab).iter().position(|items| items.contains(&item)).map(|i| i + usize::from(tab == ABOUT_TAB))
 }
-
-const DESCRIPTIONS: [&str; 5] = [
-    "Choose where files open and how Skyleaf starts.",
-    "Set zoom, navigation and thumbnails.",
-    "Choose colours and control size.",
-    "Choose a category to see its keyboard shortcuts.",
-    "PDFs, photos and notes",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Snap {
@@ -297,7 +256,8 @@ struct Snap {
 }
 
 pub(super) struct SettingsWindow {
-    reader: WeakEntity<Reader>,
+    reader: Option<WeakEntity<Reader>>,
+    surface: native::Surface,
     snap: Snap,
     tab: usize,
     focus: FocusHandle,
@@ -344,40 +304,17 @@ impl Reader {
         {
             return;
         }
-        let scale = window.scale_factor();
-        let (mut w, mut h) = (W, H);
-        let center = window.bounds().center();
-        let mut origin = point(center.x - px(w / 2.), center.y - px(h / 2.));
-        if let Some(d) = window.display(cx) {
-            let b = d.bounds();
-            w = W.min((f32::from(b.size.width) - 16.).max(448.));
-            h = H.min((f32::from(b.size.height) - 72.).max(380.));
-            let start = b.origin + point(px(8.), px(8.));
-            origin.x = (center.x - px(w / 2.)).min(b.origin.x + b.size.width - px(w + 8.)).max(start.x);
-            origin.y = (center.y - px(h / 2.)).min(b.origin.y + b.size.height - px(h + 64.)).max(start.y);
-        }
-        let t = self.theme();
-        // (window bounds are in logical screen pixels; the picture is taken in device ones)
-        let (sx, sy) = (f32::from(origin.x) * scale, f32::from(origin.y) * scale);
-        let backdrop = backdrop::transparency_on().then(|| crate::glass::take_screen((sx.round() as i32, sy.round() as i32, (w * scale).round() as i32, (h * scale).round() as i32), scale, t.kind)).flatten();
-        let reader = cx.weak_entity();
         let snap = self.settings_snap();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(w), px(h))))),
-            titlebar: Some(TitlebarOptions { title: Some("Skyleaf Settings".into()), appears_transparent: true, ..Default::default() }),
-            is_resizable: false,
-            is_minimizable: false,
-            app_id: Some("Skyleaf".into()),
-            ..Default::default()
-        };
-        let pinned = self.pinned;
-        match cx.open_window(options, |window, cx| {
-            stand_over(window, pinned);
-            cx.new(|cx| SettingsWindow::new(reader, snap, backdrop, window, cx))
-        }) {
-            Ok(handle) => self.settings_window = Some(handle),
-            Err(_) => self.show_toast("Windows couldn't open Settings".into(), cx),
+        let reader = cx.weak_entity();
+        match SettingsWindow::open(Some(reader), Some(window), snap, self.pinned, cx) {
+            Some(handle) => self.settings_window = Some(handle),
+            None => self.show_toast("Windows couldn’t open Settings".into(), cx),
         }
+    }
+
+    pub(crate) fn standalone_settings(pinned: bool, cx: &mut App) -> bool {
+        let snap = Snap::new(&Settings::load(), backdrop::system_light());
+        SettingsWindow::open(None, None, snap, pinned, cx).is_some()
     }
 
     /// The menu and keyboard share the same change and persistence
@@ -387,7 +324,7 @@ impl Reader {
             self.show_error("Couldn’t save this setting to disk.".into(), cx);
             return;
         }
-        let on = self.setting_on(key);
+        let on = *key.field(&mut self.settings);
         let label = match key {
             Key::Night => if on { "Night pages on" } else { "Night pages off" },
             // (the others are only in Settings, which says "Saved" itself)
@@ -399,83 +336,91 @@ impl Reader {
     /// Report persistence to the originating control. A change in Settings
     /// must not replace a pending photo action or dismiss a reader error.
     fn apply_setting(&mut self, item: Item, cx: &mut Context<Self>) -> bool {
+        let (pdf, photos) = (self.settings.pdf_side, self.settings.image_side);
+        if let Err(reason) = change(&mut self.settings, item) {
+            self.show_error(reason, cx);
+            return false;
+        }
         match item {
-            Item::Switch(Key::Recent) => {
-                self.settings.recent = !self.settings.recent;
-                self.recent_dirty = true;
+            Item::Switch(Key::Recent) => self.recent_dirty = true,
+            Item::Switch(Key::Night) => self.drop_thumbs(),
+            Item::Segment(Group::Zoom, n) if !self.clean && self.t.doc.is_some() && ZOOMS[n] != DefaultZoom::Last => {
+                let (fit, _) = Self::opening_zoom(ZOOMS[n], self.settings.zoom);
+                self.set_fit(fit, cx);
             }
-            Item::Switch(Key::FastWheel) => {
-                self.settings.fast_wheel = !self.settings.fast_wheel;
-            }
-            Item::Switch(Key::CleanImages) => self.settings.clean_images = !self.settings.clean_images,
-            Item::Switch(Key::CleanPdfs) => self.settings.clean_pdfs = !self.settings.clean_pdfs,
-            Item::Switch(Key::NotesLogin) => {
-                let on = !self.settings.notes_login;
-                if let Err(reason) = crate::notes::at_login(on) {
-                    self.show_error(reason, cx);
-                    return false;
-                }
-                self.settings.notes_login = on;
-            }
-            Item::Switch(Key::Night) => {
-                self.settings.night = !self.settings.night;
-                self.drop_thumbs();
-            }
-            Item::Switch(Key::Daily) => self.settings.updates = !self.settings.updates,
-            Item::Segment(Group::Pdf, n) => self.settings.new_windows = n == 0,
-            Item::Segment(Group::Photos, n) => self.settings.image_windows = n == 0,
-            Item::Segment(Group::Zoom, n) => {
-                self.settings.default_zoom = ZOOMS[n];
-                if !self.clean && self.t.doc.is_some() && ZOOMS[n] != DefaultZoom::Last {
-                    let (fit, _) = Self::opening_zoom(ZOOMS[n], self.settings.zoom);
-                    self.set_fit(fit, cx);
-                }
-            }
-            Item::Segment(group @ (Group::PdfSide | Group::ImageSide), n) => {
-                self.set_sidebar_pref(group == Group::ImageSide, crate::settings::Sidebar {
-                    enabled: n != 2, edge: n == 0,
-                });
-            }
-            Item::Slider(Slider::Size, n) => self.settings.ui_size = n,
-            Item::Segment(Group::Theme, n) => {
-                self.settings.theme = THEMES[n];
+            Item::Segment(Group::ImageSide, _) => self.sidebar_changed(true, photos),
+            Item::Segment(Group::PdfSide, _) => self.sidebar_changed(false, pdf),
+            Item::Segment(Group::Theme, _) => {
                 self.system_light = backdrop::system_light();
                 self.applied = None;
             }
-            _ => return true,
+            _ => {}
         }
         cx.notify();
         let saved = self.save_settings(cx);
-        if !saved && item == Item::Switch(Key::NotesLogin) {
-            // (Windows must not start what the settings on disk know nothing of)
-            self.settings.notes_login = !self.settings.notes_login;
-            let _ = crate::notes::at_login(self.settings.notes_login);
-        }
+        if !saved { rollback_login(&mut self.settings, item); }
         saved
     }
 
     fn settings_snap(&self) -> Snap {
-        let keys = [Key::Recent, Key::FastWheel, Key::CleanImages, Key::CleanPdfs, Key::NotesLogin, Key::Night, Key::Daily];
-        Snap { kind: theme::kind_for(self.settings.theme, self.system_light), choice: self.settings.theme,
-            windows: self.settings.new_windows, images: self.settings.image_windows,
-            zoom: self.settings.default_zoom, pdf_side: self.settings.pdf_side.selection(), image_side: self.settings.image_side.selection(),
-            size: self.settings.ui_size, last_check: self.settings.update_checked, flags: keys.map(|k| (k, self.setting_on(k))) }
+        Snap::new(&self.settings, self.system_light)
     }
+}
 
-    fn setting_on(&self, key: Key) -> bool {
-        match key {
-            Key::Recent => self.settings.recent,
-            Key::FastWheel => self.settings.fast_wheel,
-            Key::CleanImages => self.settings.clean_images,
-            Key::CleanPdfs => self.settings.clean_pdfs,
-            Key::NotesLogin => self.settings.notes_login,
-            Key::Night => self.settings.night,
-            Key::Daily => self.settings.updates,
+impl Key {
+    fn field(self, settings: &mut Settings) -> &mut bool {
+        match self {
+            Key::Recent => &mut settings.recent,
+            Key::FastWheel => &mut settings.fast_wheel,
+            Key::CleanImages => &mut settings.clean_images,
+            Key::CleanPdfs => &mut settings.clean_pdfs,
+            Key::NotesLogin => &mut settings.notes_login,
+            Key::Night => &mut settings.night,
+            Key::Daily => &mut settings.updates,
         }
     }
 }
 
+/// Exactly the same preference, whether opened from a note, photo or PDF.
+fn change(settings: &mut Settings, item: Item) -> Result<(), String> {
+    match item {
+        Item::Switch(key) => {
+            let flag = key.field(settings);
+            if key == Key::NotesLogin { crate::notes::at_login(!*flag)?; }
+            *flag = !*flag;
+        }
+        Item::Segment(Group::Pdf, n) => settings.new_windows = n == 0,
+        Item::Segment(Group::Photos, n) => settings.image_windows = n == 0,
+        Item::Segment(Group::Zoom, n) => settings.default_zoom = ZOOMS[n],
+        Item::Segment(group @ (Group::PdfSide | Group::ImageSide), n) => {
+            let dest = if group == Group::ImageSide { &mut settings.image_side } else { &mut settings.pdf_side };
+            *dest = crate::settings::Sidebar { enabled: n != 2, edge: n == 0 };
+        }
+        Item::Slider(Slider::Size, n) => settings.ui_size = n,
+        Item::Segment(Group::Theme, n) => settings.theme = THEMES[n],
+        _ => {}
+    }
+    Ok(())
+}
+
+// Don't leave a sign-in entry that the on-disk settings know nothing about.
+fn rollback_login(settings: &mut Settings, item: Item) {
+    if item == Item::Switch(Key::NotesLogin) {
+        settings.notes_login = !settings.notes_login;
+        let _ = crate::notes::at_login(settings.notes_login);
+    }
+}
+
 impl Snap {
+    fn new(s: &Settings, system_light: bool) -> Self {
+        Snap { kind: theme::kind_for(s.theme, system_light), choice: s.theme,
+            windows: s.new_windows, images: s.image_windows,
+            zoom: s.default_zoom, pdf_side: s.pdf_side.selection(), image_side: s.image_side.selection(),
+            size: s.ui_size, last_check: s.update_checked,
+            flags: [(Key::Recent, s.recent), (Key::FastWheel, s.fast_wheel), (Key::CleanImages, s.clean_images),
+                (Key::CleanPdfs, s.clean_pdfs), (Key::NotesLogin, s.notes_login), (Key::Night, s.night), (Key::Daily, s.updates)] }
+    }
+
     fn selected(&self, group: Group, keys: usize) -> usize {
         match group {
             Group::Pdf => usize::from(!self.windows),
@@ -490,10 +435,79 @@ impl Snap {
 }
 
 impl SettingsWindow {
+    fn open(reader: Option<WeakEntity<Reader>>, owner: Option<&Window>, snap: Snap, pinned: bool,
+            cx: &mut App) -> Option<gpui::WindowHandle<Self>> {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        // The viewer supplies its centre. From a note use the pointer's monitor.
+        // Use one scale and work area for both placement and the initial glass.
+        let center = owner.and_then(backdrop::hwnd).and_then(|hwnd| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+            Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+        });
+        let monitor = center.or_else(|| {
+            let mut p = POINT::default();
+            unsafe { GetCursorPos(&mut p) }.ok()?;
+            Some((p.x, p.y))
+        });
+        let ((x, y, ww, wh), scale) = placement::work(monitor).unwrap_or_else(|| (
+            instances::work_area().unwrap_or((0., 0., W + 16., H + 16.)),
+            (unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.).max(1.),
+        ));
+        let (w, h) = (W.min((ww - 16.).max(448.)), H.min((wh - 16.).max(380.)));
+        let (mx, my) = center.map_or((x + ww / 2., y + wh / 2.), |(cx, cy)| (cx as f32 / scale, cy as f32 / scale));
+        let left = (mx - w / 2.).min(x + ww - w - 8.).max(x + 8.);
+        let top = (my - h / 2.).min(y + wh - h - 8.).max(y + 8.);
+        let pt = ((left * scale).round() as i32, (top * scale).round() as i32);
+        let image = backdrop::transparency_on().then(|| crate::glass::take_screen(
+            (pt.0, pt.1, (w * scale).round() as i32, (h * scale).round() as i32), scale, snap.kind,
+        )).flatten();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(left), px(top)), size(px(w), px(h))))),
+            windows_work_area_fit: Some(gpui::WindowsWorkAreaFit { client_origin: Some(pt), full_height: false, max_width: 1. }),
+            window_min_size: Some(size(px(448.), px(380.))),
+            titlebar: Some(TitlebarOptions { title: Some("Skyleaf Settings".into()), appears_transparent: true, ..Default::default() }),
+            is_minimizable: false,
+            app_id: Some("Skyleaf".into()),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| {
+            stand_over(window, pinned);
+            cx.new(|cx| Self::new(reader, snap, image, window, cx))
+        }).ok()
+    }
+
+    pub(super) fn refresh_standalone(&mut self, cx: &mut Context<Self>) {
+        if self.reader.is_none() {
+            let snap = Snap::new(&Settings::load(), backdrop::system_light());
+            if self.snap != snap {
+                self.snap = snap;
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_standalone(&mut self, item: Item, cx: &mut Context<Self>) {
+        let mut settings = Settings::load();
+        if change(&mut settings, item).is_err() {
+            self.say_saved(false, cx);
+            return;
+        }
+        let saved = settings.save();
+        if saved {
+            self.snap = Snap::new(&settings, backdrop::system_light());
+        } else {
+            rollback_login(&mut settings, item);
+        }
+        self.say_saved(saved, cx);
+    }
+
     /// Keep drag previews local. Saving on every pointer move would write the profile
     /// repeatedly and compete with the reader's settings observer.
     fn move_slider(&mut self, which: Slider, x: f32, window: &Window, cx: &mut Context<Self>) {
-        let n = which.at(x + W - f32::from(window.viewport_size().width));
+        let width = f32::from(window.viewport_size().width);
+        let n = which.at(x + W - width + ((width - W) / 2.).max(0.));
         if self.dragging != Some((which, n)) {
             self.dragging = Some((which, n));
             cx.notify();
@@ -510,11 +524,11 @@ impl SettingsWindow {
         }
     }
 
-    fn new(reader: WeakEntity<Reader>, snap: Snap, backdrop: Option<crate::glass::Backdrop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(reader: Option<WeakEntity<Reader>>, snap: Snap, backdrop: Option<crate::glass::Backdrop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let mut subscriptions = vec![];
-        if let Some(r) = reader.upgrade() {
+        if let Some(r) = reader.as_ref().and_then(WeakEntity::upgrade) {
             // (observers run once the reader's update is over: reading it is safe here)
             subscriptions.push(cx.observe(&r, |this, r, cx| {
                 // Scrolling or decoding in the reader does not change Settings.
@@ -527,8 +541,10 @@ impl SettingsWindow {
             // (closed with the window it belongs to)
             subscriptions.push(cx.observe_release_in(&r, window, |_, _, w, _| w.remove_window()));
         }
+        subscriptions.push(cx.observe_window_appearance(window, |this, _, cx| this.refresh_standalone(cx)));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.refresh_standalone(cx);
                 this.refresh_reminders(None, false, cx);
             } else if this.dragging.take().is_some() {
                 cx.notify();
@@ -544,7 +560,7 @@ impl SettingsWindow {
                 });
             }));
         }));
-        Self { reader, snap, tab: 0, focus, focused: None, keyboard: false, dragging: None, keys: 0, general: general::General::default(), body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
+        Self { reader, surface: native::Surface::install(window), snap, tab: 0, focus, focused: None, keyboard: false, dragging: None, keys: 0, general: general::General::default(), body: gpui::ScrollHandle::new(), saved: None, save_failed: false, applied_dark: None, backdrop, moved: None, retake: false, _subscriptions: subscriptions }
     }
 
     fn items(&self) -> Vec<Item> {
@@ -596,21 +612,35 @@ impl SettingsWindow {
             // (the reader is changed once this update is over, never inside it: a change there
             // can make Windows ask this window to draw at once)
             Item::CheckNow => {
-                if let Some(r) = self.reader.upgrade() {
+                if let Some(r) = self.reader.as_ref().and_then(WeakEntity::upgrade) {
                     // The update card lives in the reader. Do not leave the
                     // floating Settings window covering the result.
                     window.remove_window();
                     cx.defer(move |cx| r.update(cx, |r, cx| r.check_updates(false, cx)));
+                } else if self.reader.is_none() {
+                    // Only an explicit manual check needs the viewer's update
+                    // card. Hand over before closing the last GPUI window.
+                    window.defer(cx, |w, cx| {
+                        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
+                        if let Some(h) = new_window(cx, Worker::start(dir, true), None, None, Settings::load(), None) {
+                            w.remove_window();
+                            let _ = h.update(cx, |r, _, cx| r.check_updates(false, cx));
+                        } else {
+                            crate::notes::report("Windows couldn’t open the update window.");
+                        }
+                    });
                 }
             }
             Item::Switch(_) | Item::Segment(_, _) | Item::Slider(_, _) => {
-                if let Some(r) = self.reader.upgrade() {
+                if let Some(r) = self.reader.as_ref().and_then(WeakEntity::upgrade) {
                     // ("Saved" only once the file is written; a failed write says so instead)
                     let me = cx.entity().downgrade();
                     cx.defer(move |cx| {
                         let ok = r.update(cx, |r, cx| r.apply_setting(item, cx));
                         let _ = me.update(cx, |s, cx| s.say_saved(ok, cx));
                     });
+                } else if self.reader.is_none() {
+                    self.apply_standalone(item, cx);
                 }
             }
         }
@@ -680,16 +710,18 @@ impl SettingsWindow {
                     self.activate(Item::Slider(which, which.key(which.value(&self.snap), key)), window, cx);
                 }
             }
-            "up" | "down" | "home" | "end" => {
-                let Some(Item::Tab(current)) = self.focused else { return };
-                let next = match ev.keystroke.key.as_str() {
-                    "up" => (current + TABS.len() - 1) % TABS.len(),
-                    "down" => (current + 1) % TABS.len(),
-                    "home" => 0,
-                    _ => TABS.len() - 1,
-                };
-                self.activate(Item::Tab(next), window, cx);
-                self.focus_item(Item::Tab(next));
+            key @ ("left" | "right" | "up" | "down" | "home" | "end")
+                if matches!(self.focused, Some(Item::Tab(_))) => {
+                if let Some(Item::Tab(current)) = self.focused {
+                    let next = match key {
+                        "left" | "up" => (current + TABS.len() - 1) % TABS.len(),
+                        "right" | "down" => (current + 1) % TABS.len(),
+                        "home" => 0,
+                        _ => TABS.len() - 1,
+                    };
+                    self.activate(Item::Tab(next), window, cx);
+                    self.focus_item(Item::Tab(next));
+                }
             }
             "space" | "enter" if !ev.is_held => {
                 // (the theme is one stop: the arrows choose it, Space keeps what they chose)
@@ -719,7 +751,8 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.reader.upgrade().is_none() {
+        self.surface.begin();
+        if self.reader.as_ref().is_some_and(|r| r.upgrade().is_none()) {
             return div().into_any_element();
         }
         let Snap { kind, last_check, flags, .. } = self.snap;
@@ -755,45 +788,39 @@ impl Render for SettingsWindow {
                 let _ = window.drop_image(old.image);
             }
         }
-        let height = f32::from(window.viewport_size().height);
-        let width = f32::from(window.viewport_size().width);
-        let compact = width < 768.;
-        // Allow the longest selector label at the 640 px sidebar breakpoint.
-        let narrow = width < 580. || (metrics::WIDTH..684.).contains(&width);
-        let rail = width < metrics::WIDTH;
-        // A portrait monitor at high scaling can be narrower than the
-        // family's regular 640 px window. Keep the controls on screen.
-        let side = if rail { 64. } else if compact { metrics::SIDEBAR_WIDTH } else { SIDE };
-        let glyphs = !compact && self.tab != SHORTCUTS_TAB;
+        let viewport = f32::from(window.viewport_size().width);
+        // Expanding the window keeps each choice close to its label.
+        let frame = ((viewport - W) / 2.).max(0.);
+        let width = viewport.min(W);
+        let compact = width < 744.;
+        let rail = width < 700.;
+        let side = if rail { 64. } else { metrics::SIDEBAR_WIDTH };
+        let narrow = width - side - 2. * PAD < 460.;
         let on = |k: Key| flags.iter().any(|(key, on)| *key == k && *on);
         let ring = |d: Stateful<Div>, item: Item| {
-            super::key_ring(d, self.keyboard && self.focused == Some(item), crate::theme::tokens::radius::CARD, &t)
+            self.surface.control(super::key_ring(d, self.keyboard && self.focused == Some(item), crate::theme::tokens::radius::CARD, &t))
         };
-        let hover = t.hover_tile(false, true);
-        let row_hover = t.hover_tile(false, false);
+        let hover = with_alpha(t.text, 0.065);
         let text = t.text;
-
-        // the column of tabs
-        let strip = if t.dark() { with_alpha(gpui::black(), 30.0 / 255.0) } else { with_alpha(gpui::black(), 12.0 / 255.0) };
+        let track_bg = with_alpha(t.text, if t.dark() { 0.06 } else { 0.055 });
+        let raised = if t.dark() { with_alpha(t.text, 0.13) } else { gpui::white() };
         let tabs = TABS.iter().enumerate().map(|(i, (name, glyph))| {
             let chosen = self.tab == i;
             let item = Item::Tab(i);
+            let ink = if chosen { t.text } else { t.text2 };
             let d = div()
                 .id(("settings-tab", i))
-                .h(px(metrics::TAB[1] + 8.0))
-                .w(px(side - 24.0))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(rail, |d| d.justify_center().tooltip(super::tip(*name, &t)))
-                .when(!rail, |d| d.pl(px(12.0)))
-                .rounded(px(crate::theme::tokens::radius::CARD))
-                .text_size(px(15.5))
-                .text_color(if chosen { t.fill_text } else { t.text2 })
-                // (the chosen tab keeps its white icon under the pointer: no tile group there)
-                .when(chosen, |d| d.bg(t.fill).font_weight(FontWeight::SEMIBOLD))
-                .when(!chosen, |d| d.group(crate::theme::TILE_GROUP).hover(move |s| hover.on(s).text_color(text)))
-                .child(icon(glyph, 18.0, if chosen { t.fill_text } else { t.text2 }))
+                .h(px(38.))
+                .w(px(side - 24.))
+                .flex().items_center().gap(px(10.)).cursor_pointer()
+                .when(rail, |d| d.tooltip(super::tip(*name, &t)))
+                .when(rail, |d| d.justify_center())
+                .when(!rail, |d| d.pl(px(12.)))
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
+                .text_size(px(14.)).text_color(ink)
+                .when(chosen, |d| d.font_weight(FontWeight::SEMIBOLD).bg(raised))
+                .when(!chosen, |d| d.hover(move |s| s.bg(hover).text_color(text)))
+                .child(icon(glyph, 17., ink))
                 .when(!rail, |d| d.child(*name))
                 .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                     this.keyboard = false;
@@ -802,52 +829,39 @@ impl Render for SettingsWindow {
                 }));
             ring(d, item)
         }).collect::<Vec<_>>();
-        let column = div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .bottom_0()
-            .w(px(side))
-            .bg(strip)
-            .border_r_1()
-            .border_color(t.glass_stroke)
-            .child(
-                div().absolute().left(px(if rail { 14. } else { 18. })).top(px(22.0)).flex().items_center().gap(px(10.0))
-                    .child(super::logo(36.0))
-                    .when(!rail, |d| d.child(div().flex().flex_col()
-                        .child(div().font_family(DISPLAY_FONT).text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
-                        .child(div().text_size(px(12.0)).text_color(t.text2).child("Settings")))),
-            )
-            .child(div().absolute().left(px(12.0)).top(px(TOP)).flex().flex_col().gap(px(4.0)).children(tabs));
+        let column = div().absolute().inset_0()
+            // The same leaf and name, in the same place, as on a note.
+            .child(div().absolute().left(px(frame + 17.)).top(px(6.)).h(px(30.))
+                .flex().items_center().gap(px(11.))
+                .child(super::logo(20.))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Settings")))
+            .child(div().absolute().left(px(frame + 12.)).top(px(TOP + 11.))
+                .flex().flex_col().gap(px(4.)).children(tabs));
 
-        // (its place and colour say on or off, no word is needed beside it)
-        let switch = |on: bool| {
-            div().flex().items_center().gap(px(10.0))
-                .child(
-                    div().w(px(40.0)).h(px(20.0)).rounded_full().flex().items_center().px(px(3.0))
-                        .when(on, |d| d.bg(t.fill).justify_end())
-                        .when(!on, |d| d.border_1().border_color(t.border_strong))
-                        .child(div().size(px(if on { 14.0 } else { 12.0 })).rounded_full().bg(if on { gpui::white() } else { t.text2 })),
-                )
+        let switch = |on: bool, item: Item, cx: &mut Context<Self>| {
+            let d = div().id(("settings-switch", if let Item::Switch(k) = item { k as usize } else { 0 }))
+                .flex().items_center().h(px(32.)).w(px(36.)).cursor_pointer()
+                .rounded(px(crate::theme::tokens::radius::CONTROL))
+                .child(div().w(px(36.)).h(px(20.)).rounded_full().flex().items_center().px(px(3.))
+                    .when(on, |d| d.bg(t.fill).justify_end())
+                    .when(!on, |d| d.border_1().border_color(t.border_strong))
+                    .child(div().size(px(if on { 14. } else { 12. })).rounded_full().bg(if on { gpui::white() } else { t.text2 })))
+                .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
+                    this.keyboard = false;
+                    this.focused = Some(item);
+                    this.activate(item, w, cx);
+                }));
+            ring(d, item)
         };
         let button = |id: &'static str, label: &'static str, item: Item, cx: &mut Context<Self>| {
             let d = div()
                 .id((id, if let Item::Reminder(i) = item { i } else { 0 }))
                 .h(px(32.0))
-                .w(px(if compact { 104. } else { 122. }))
-                .flex_none()
-                .justify_center()
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .rounded(px(crate::theme::tokens::radius::CONTROL))
-                .bg(t.control_track())
-                .border_1()
-                .border_color(t.glass_stroke)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .px(px(12.)).flex_none().justify_center().cursor_pointer()
+                .flex().items_center().rounded(px(crate::theme::tokens::radius::CONTROL))
+                .bg(hover).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.text)
-                .hover(move |s| hover.on(s))
+                .hover(move |s| s.bg(with_alpha(text, 0.11)))
                 .child(label)
                 .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                     this.keyboard = false;
@@ -872,14 +886,14 @@ impl Render for SettingsWindow {
             ring(d, item)
         };
         // a row: its words on the left (and a second line in `muted`), its control on the right
-        let row = |id: ((&'static str, usize), Item), title: &'static str, sub: Option<SharedString>, control: AnyElement, click: Option<Item>, cx: &mut Context<Self>| {
+        let row = |id: ((&'static str, usize), Item), title: &'static str, sub: Option<SharedString>, control: AnyElement| {
             // Below the usual minimum, give the selector an entire line.
             // Neither a clipped setting name nor an abbreviated option is useful.
             if narrow && matches!(id.1, Item::Segment(_, _) | Item::Slider(_, _)) {
                 return div().id(id.0).px(px(12.)).h(px(80.)).flex_none().flex().flex_col()
                     .justify_center().gap(px(6.))
                     .child(div().flex().items_center().justify_between()
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(px(14.)).child(title))
                         .when_some(sub, |d, s| d.child(div().text_size(px(12.5)).text_color(t.text2).child(s))))
                     .child(div().flex().justify_end().child(control));
             }
@@ -888,9 +902,8 @@ impl Render for SettingsWindow {
                 Item::Reminders => self.general.reminders_error.as_ref(),
                 _ => None,
             };
-            let d = div()
+            div()
                 .id(id.0)
-                .group(super::ROW_GROUP)
                 // (the choice above the shortcuts needs air round it)
                 .h(px(row_height(self.tab) + if matches!(id.1, Item::Segment(Group::Keys, _)) { KEYS_AIR } else { 0. })).flex_none()
                 .px(px(12.0))
@@ -898,72 +911,37 @@ impl Render for SettingsWindow {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .rounded(px(crate::theme::tokens::radius::CARD))
-                .when(glyphs, |d| d.child(svg().path(icons::path(item_icon(id.1)))
-                    .size(px(theme::tokens::size::ICON_GRID)).flex_none().text_color(t.text2)
-                    .when(click.is_some(), |v| v.group_hover(super::ROW_GROUP, move |s| s.text_color(row_hover.ink)))))
                 .child(
-                    div().flex_1().min_w_0().flex().flex_col()
-                        .child(div().text_size(px(if self.tab == SHORTCUTS_TAB || compact { 14. } else { 15.5 }))
-                            .when(self.tab != SHORTCUTS_TAB, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
+                        .child(div().text_size(px(if self.tab == SHORTCUTS_TAB || compact { 14. } else { 15. }))
                             .text_color(t.text).truncate().child(title))
-                        // (the second line brightens on the row's tile, so it still reads on the blue;
-                        // a folder is written in Cascadia, section 4)
                         .children(sub.map(|s| div().text_size(px(13.0)).text_color(t.text2).truncate()
                             .when(title == DATA_TITLE, |d| d.font_family(NUM_FONT))
-                            .group_hover(super::ROW_GROUP, move |st| st.text_color(text))
                             .when(failure.is_some(), |d| d.flex().items_center().gap(px(5.)).text_color(t.err)
                                 .child(icon("warn", 14., t.err)))
                             .child(s))),
                 )
                 .when_some(failure, |d, message| d.tooltip(super::tip(message.clone(), &t)))
-                .child(control);
-            match click {
-                Some(item) => ring(
-                    d.cursor(CursorStyle::PointingHand).hover(move |s| row_hover.on(s)).on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
-                        this.keyboard = false;
-                        this.focused = Some(item);
-                        this.activate(item, w, cx);
-                    })),
-                    item,
-                ),
-                None => d,
-            }
+                .child(control)
         };
-        let card = |rows: Vec<AnyElement>| {
-            let mut c = div().flex().flex_col().flex_none().rounded(px(crate::theme::tokens::radius::CARD)).bg(t.glass_card).border_1().border_color(t.glass_stroke);
-            for (i, r) in rows.into_iter().enumerate() {
-                if i > 0 {
-                    c = c.child(div().h(px(1.)).flex_none().ml(px(if glyphs { 44. } else { 12. }))
-                        .mr(px(12.)).bg(t.glass_stroke));
-                }
-                c = c.child(r);
-            }
-            c
-        };
+        // A group is one scroll target. Air separates it from the next group.
+        let line = with_alpha(t.text, 0.08);
+        let card = |first: bool, rows: Vec<AnyElement>| div().flex().flex_col().flex_none()
+            .when(!first, |d| d.child(div().h(px(DIVIDE)).flex_none().px(px(12.)).child(div().h(px(1.)).bg(line))))
+            .children(rows);
 
         let snap = &self.snap;
         let key_set = self.keys;
         let mut body: Vec<AnyElement> = vec![];
         if self.tab == ABOUT_TAB {
-            // About (section 11): the logo, the name, the version and the button that checks
             body.push(
-                card(vec![
-                    div().h(px(ABOUT_HEAD - 2.0)).px(px(16.0)).flex().items_center().gap(px(14.0))
+                card(true, vec![
+                    div().h(px(ABOUT_HEAD)).px(px(12.0)).flex().items_center().gap(px(14.0))
                         .child(super::logo(44.0))
                         .child(div().flex_1().flex().flex_col().gap(px(2.0))
                             .child(div().font_family(DISPLAY_FONT).text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Skyleaf"))
                             .child(div().flex().gap(px(4.0)).text_size(px(13.0)).text_color(t.text2).child("Version").child(div().font_family(NUM_FONT).child(env!("CARGO_PKG_VERSION")))))
-                        .child(ring(
-                            super::primary_look(div().id("settings-check").h(px(32.0)).px(px(16.0)).flex().items_center(), &t)
-                                .child("Check for updates")
-                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
-                                    this.keyboard = false;
-                                    this.focused = Some(Item::CheckNow);
-                                    this.activate(Item::CheckNow, w, cx);
-                                })),
-                            Item::CheckNow,
-                        ))
+                        .child(button("settings-check", "Check for updates", Item::CheckNow, cx))
                         .into_any_element(),
                 ])
                 .into_any_element(),
@@ -977,40 +955,37 @@ impl Render for SettingsWindow {
                     let id = (("settings-row", k * 10 + j), item);
                     match item {
                         Item::Switch(key) => {
-                            let (title, sub): (&str, &str) = match key {
-                                Key::Recent => ("Show recent files", "Keep a list on the start screen"),
-                                Key::FastWheel => ("Faster long scrolls", "Scroll farther with repeated wheel turns"),
-                                Key::CleanImages => ("Fit window to photos", "Keep the window shaped like the photo"),
-                                Key::NotesLogin => ("Bring notes back at sign-in", "All of them, as you left them"),
-                                Key::CleanPdfs => ("Fit window to PDFs", "Keep the window shaped like the page"),
-                                Key::Night => ("Night pages", "Darken PDFs on screen only"),
-                                Key::Daily => ("Check for updates daily", ""),
+                            let (title, sub) = match key {
+                                Key::Recent => ("Show recent files", None),
+                                Key::FastWheel => ("Faster long scrolls", Some("Accelerate repeated wheel turns".into())),
+                                Key::CleanImages => ("Fit window to photos", None),
+                                Key::NotesLogin => ("Bring notes back at sign-in", None),
+                                Key::CleanPdfs => ("Fit window to PDFs", None),
+                                Key::Night => ("Night pages", Some("Darken PDFs on screen only".into())),
+                                Key::Daily => ("Check for updates daily", Some(if last_check > 0 {
+                                    format!("Last checked {}", ago(last_check)).into()
+                                } else { "Not checked yet".into() })),
                             };
-                            let sub: SharedString = if key == Key::Daily {
-                                if last_check > 0 { format!("Last checked {}", ago(last_check)).into() } else { "Not checked yet".into() }
-                            } else {
-                                sub.into()
-                            };
-                            row(id, title, Some(sub), switch(on(key)).into_any_element(), Some(item), cx).into_any_element()
+                            row(id, title, sub, switch(on(key), item, cx).into_any_element()).into_any_element()
                         }
                         Item::Segment(group, _) => {
                             let selected = snap.selected(group, key_set);
                             let count = group.choices().len() as f32;
                             let track_width = if narrow {
                                 width - side - 2. * PAD - 26.
-                            } else if compact { 244. } else { 304. };
+                            } else if group.choices().len() == 2 { 228. } else if compact { 252. } else { 310. };
                             let width = (track_width - 4. - 2. * (count - 1.)) / count;
                             let segments = group.choices().iter().enumerate().map(|(n, &label)| {
                                 let chosen = n == selected;
                                 div().id(("segment", group as usize * 10 + n))
-                                    .h(px(32.)).w(px(width)).flex().items_center().justify_center()
+                                    .h(px(28.)).w(px(width)).flex().items_center().justify_center()
                                     .rounded(px(crate::theme::tokens::radius::CONTROL))
-                                    .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if chosen { t.fill_text } else { t.text2 })
-                                    .when(chosen, |d| d.bg(t.fill))
-                                    .when(!chosen, |d| d.group(theme::TILE_GROUP).hover(move |s| hover.on(s).text_color(text)))
+                                    .text_size(px(13.)).cursor_pointer()
+                                    .text_color(if chosen { t.text } else { t.text2 })
+                                    .when(chosen, |d| d.bg(raised).font_weight(FontWeight::SEMIBOLD))
+                                    .when(!chosen, |d| d.hover(move |s| s.bg(hover).text_color(text)))
                                     .when(group == Group::Theme && !compact, |d| d.gap(px(4.))
-                                        .child(icon(THEMES[n].glyph(), 15., if chosen { t.fill_text } else { t.text2 })))
+                                        .child(icon(THEMES[n].glyph(), 15., if chosen { t.text } else { t.text2 })))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, w, cx| {
                                         this.keyboard = false;
@@ -1020,22 +995,13 @@ impl Render for SettingsWindow {
                             });
                             let track = ring(div().id(("segments", group as usize)).flex_none().p(px(2.0))
                                 .flex().gap(px(2.0)).rounded(px(crate::theme::tokens::radius::CARD))
-                                .bg(t.control_track()).children(segments), item);
+                                .bg(track_bg)
+                                .children(segments), item);
                             let detail = match group {
-                                Group::Photos => Some(if compact { "JPG, PNG and more" } else { "JPG, PNG, WebP and more" }),
-                                Group::Pdf => Some("Documents and forms"),
-                                Group::Zoom => Some("When opening PDFs"),
-                                Group::PdfSide => Some("Pages and contents"),
-                                Group::ImageSide => Some("Folder thumbnails"),
-                                Group::Theme => Some(match snap.choice {
-                                    Choice::System => "Follow Windows",
-                                    Choice::Light => "Light surfaces",
-                                    Choice::Dark => "Dark surfaces",
-                                    Choice::Oled => "Black background",
-                                }),
-                                Group::Keys => None,
-                            }.map(SharedString::from);
-                            row(id, group.label(), detail, track.into_any_element(), None, cx).into_any_element()
+                                Group::Theme if snap.choice == Choice::System => Some("Follow Windows".into()),
+                                _ => None,
+                            };
+                            row(id, group.label(), detail, track.into_any_element()).into_any_element()
                         }
                         Item::Slider(which, _) => {
                             let (name, title, detail) = match which {
@@ -1057,10 +1023,10 @@ impl Render for SettingsWindow {
                                     .child(div().h_full().w(px(offset)).rounded_full().bg(t.lit)))
                                 .child(div().absolute().left(px(TRACK / 2.)).top(px(22.)).w(px(1.)).h(px(4.)).bg(t.text3))
                                 .child(super::opacity::slider_knob(KNOB_PAD + offset, 16., &t));
-                            let control = div().flex().gap(px(10.)).items_center()
+                            let control = div().flex().gap(px(10.)).items_center().mr(px(-KNOB_PAD))
                                 .child(div().font_family(NUM_FONT).text_size(px(12.5)).child(format!("{value}%")))
                                 .child(ring(track, item));
-                            row(id, title, Some(detail.into()), control.into_any_element(), None, cx).into_any_element()
+                            row(id, title, Some(detail.into()), control.into_any_element()).into_any_element()
                         }
                         Item::Shortcut(i) => {
                             let (name, keys) = SHORTCUTS[key_set][i];
@@ -1070,15 +1036,14 @@ impl Render for SettingsWindow {
                                     .justify_center().h(px(66.)).gap(px(4.))
                                     .child(div().text_size(px(14.)).child(name)).child(label).into_any_element();
                             }
-                            row(id, name, None, label.into_any_element(), None, cx).into_any_element()
+                            row(id, name, None, label.into_any_element()).into_any_element()
                         }
                         Item::DefaultApps => {
                             let hint = if self.general.defaults_error.is_some() { "Couldn’t open Default apps" }
-                                else if compact { "PDFs, photos and text files" }
-                                else { "Choose Skyleaf for PDFs, photos and text in Windows" };
+                                else { "PDFs, photos and text files" };
                             let label = if self.general.opening { "Opening…" } else { "Set defaults…" };
                             row(id, "Default apps", Some(hint.into()),
-                                button("settings-default", label, item, cx).into_any_element(), None, cx).into_any_element()
+                                button("settings-default", label, item, cx).into_any_element()).into_any_element()
                         }
                         Item::Reminders => {
                             let open = self.general.reminders.is_some();
@@ -1088,47 +1053,29 @@ impl Render for SettingsWindow {
                                 else { "In a note, choose ⋯ → Open at sign-in" };
                             let label = if self.general.busy { "Updating…" } else if open { "Hide list" } else { "Show list" };
                             row(id, "Single notes at sign-in", Some(hint.into()),
-                                button("settings-reminders", label, item, cx).into_any_element(), None, cx).into_any_element()
+                                button("settings-reminders", label, item, cx).into_any_element()).into_any_element()
                         }
                         Item::DataFolder => {
                             // (the folder in the second line, the link to it on the right)
                             let path = std::env::var_os("APPDATA").map(|a| format!("{}\\Skyleaf", a.to_string_lossy())).unwrap_or_default();
                             // (a long folder keeps its start and its end, the full one in the tooltip)
                             row(id, DATA_TITLE, Some(middle_elide(&path, if compact { 32 } else { 44 }).into()),
-                                link("settings-folder", "Open folder".into(), item, cx).into_any_element(), None, cx)
+                                link("settings-folder", "Open folder".into(), item, cx).into_any_element())
                                 .tooltip(super::tip(path, &t)).into_any_element()
                         }
                         Item::Source => row(id, "Source code and bug reports", None,
-                            link("settings-source", "GitHub".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                            link("settings-source", "GitHub".into(), item, cx).into_any_element()).into_any_element(),
                         Item::License => row(id, "License", None,
-                            link("settings-license", "Apache 2.0".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                            link("settings-license", "Apache 2.0".into(), item, cx).into_any_element()).into_any_element(),
                         Item::Log => row(id, "Error log", Some("skyleaf.log".into()),
-                            link("settings-log", "Show in folder".into(), item, cx).into_any_element(), None, cx).into_any_element(),
+                            link("settings-log", "Show in folder".into(), item, cx).into_any_element()).into_any_element(),
                         _ => div().into_any_element(),
                     }
                 })
                 .collect();
-            body.push(card(rows).into_any_element());
+            body.push(card(k == 0 && self.tab != ABOUT_TAB, rows).into_any_element());
         }
 
-        if self.tab == 2 {
-            let scale = f32::from(self.dragging.map_or(snap.size, |(_, n)| n)) / 100.;
-            let sample = |name| div().size(px((32. * scale).max(24.))).flex().items_center().justify_center()
-                .child(icon(name, (17. * scale).max(12.), t.text));
-            let width = (116. * scale).min(if compact { 94. } else { 174. });
-            let track = div().relative().w(px(width)).h(px(32.)).mx(px(10.))
-                .child(div().absolute().top(px(14.5)).w_full().h(px(3.)).rounded(px(2.)).bg(t.stroke2))
-                .child(div().absolute().top(px(14.5)).w(px(width * 0.75)).h(px(3.)).rounded(px(2.)).bg(t.lit))
-                .child(super::opacity::slider_knob(width * 0.75, 16., &t));
-            body.push(card(vec![
-                div().p(px(16.)).flex().items_center().gap(px(10.))
-                    .child(super::logo(18.))
-                    .child(div().text_color(t.text).font_weight(FontWeight::SEMIBOLD).child("Control preview"))
-                    .into_any_element(),
-                div().h(px(80.)).flex().items_center().justify_center().overflow_hidden()
-                    .child(sample("plus")).child(sample("pin")).child(track).into_any_element()
-            ]).into_any_element());
-        }
         // One scroll child per note keeps Tab navigation and Page Down usable
         // even when the list is taller than the entire Settings window.
         if self.tab == 0 {
@@ -1136,7 +1083,7 @@ impl Render for SettingsWindow {
                 let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
                 let item = Item::Reminder(i);
                 let row = div().id(("reminder", i)).h(px(row_height(0))).px(px(12.)).flex().items_center().gap(px(12.))
-                    .when(glyphs, |d| d.child(icon("document", 20., t.text2)))
+                    .child(icon("document", 18., t.text2))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_owned()))
                         .child(div().text_size(px(12.5)).text_color(t.text2).truncate()
@@ -1144,7 +1091,7 @@ impl Render for SettingsWindow {
                     .tooltip(super::tip(path.clone(), &t))
                     .child(button("stop-reminder", "Disable", item, cx)
                         .tooltip(super::tip("Stop opening this note at sign-in. The file stays on disk.", &t)));
-                body.push(card(vec![row.into_any_element()]).into_any_element());
+                body.push(card(false, vec![row.into_any_element()]).into_any_element());
             }
         }
 
@@ -1152,8 +1099,8 @@ impl Render for SettingsWindow {
             div()
                 .id("settings-close")
                 .absolute()
-                .top(px(14.0))
-                .right(px(14.0))
+                .top(px(7.0))
+                .right(px(11.0))
                 .size(px(28.0))
                 .flex()
                 .items_center()
@@ -1187,39 +1134,19 @@ impl Render for SettingsWindow {
             .text_size(px(14.0))
             .text_color(t.text)
             .bg(if t.dark() { t.pill } else { theme::theme(kind).bg })
-            .when_some(self.backdrop.as_ref(), |d, b| d.child(img(b.image.clone()).absolute().top_0().left_0().w(px(b.size.0)).h(px(b.size.1.max(height)))))
+            .when_some(self.backdrop.as_ref(), |d, b| d.child(img(b.image.clone()).absolute().inset_0().size_full()))
             .child(column)
-            // the header moves the window (not over the ×)
-            .child(div().absolute().top_0().left(px(side)).right(px(56.0)).h(px(metrics::HEADER_HEIGHT)).window_control_area(WindowControlArea::Drag))
-            .child(div().absolute().left(px(side + PAD)).top(px(18.0)).font_family(DISPLAY_FONT).text_size(px(26.5)).font_weight(FontWeight::SEMIBOLD).child(TABS[self.tab].0))
-            .child(div().absolute().left(px(side + PAD)).top(px(54.)).right(px(PAD)).truncate().text_color(t.text2).text_size(px(14.)).child(DESCRIPTIONS[self.tab]))
-            .child(div().id(("settings-body", self.tab)).absolute().left(px(side + PAD)).right(px(PAD))
+            .child(div().id(("settings-body", self.tab)).absolute().left(px(frame + side + PAD)).right(px(frame + PAD))
                 .top(px(TOP)).bottom(px(FOOT)).overflow_y_scroll().track_scroll(&self.body)
                 .flex().flex_col().gap(px(GAP)).children(body))
-            .child(div().absolute().right(px(8.)).w(px(8.)).top(px(TOP)).bottom(px(FOOT))
+            .child(div().absolute().right(px(frame + 8.)).w(px(8.)).top(px(TOP)).bottom(px(FOOT))
                 .child(super::overflow_thumb(&self.body, t.border_strong)))
             .child(close)
-            .when(self.saved.is_none() && !self.save_failed, |d| d.child(
-                div().absolute().left(px(side + PAD)).bottom(px(16.)).right(px(PAD))
-                    .text_size(px(13.)).text_color(t.text2).truncate()
-                    .child(match self.tab {
-                        0 if self.general.reminders.is_some() && !compact => "Notes keep their pin and opacity without taking focus.",
-                        0 if self.general.reminders.is_some() => "Notes open in the background.",
-                        0 => "Files opened together share a window.",
-                        1 => if compact { "Drag a photo to move. Shift+drag pans." }
-                        else { "Drag a fitted photo to move the window. Shift+drag pans." },
-                        2 if narrow => "Document zoom stays the same.",
-                        2 => "Control size leaves document zoom unchanged.",
-                        SHORTCUTS_TAB if height < H => "Use Page Up and Page Down to scroll.",
-                        SHORTCUTS_TAB => "Use ← and → to switch categories.",
-                        _ => "Settings are saved on this computer.",
-                    })))
             .when(self.saved.is_some() || self.save_failed, |d| {
                 // the quiet note (D18): bottom middle of the window, a moment
                 d.child(
                     div().absolute().bottom(px(10.0)).left(px(side + PAD)).right(px(PAD)).flex().justify_center().child(
-                        div().h(px(30.0)).px(px(12.0)).flex().items_center().gap(px(6.0)).rounded(px(crate::theme::tokens::radius::CARD))
-                            .bg(t.pill).border_1().border_color(t.glass_stroke).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)
+                        div().h(px(30.0)).px(px(12.0)).flex().items_center().gap(px(6.0)).text_size(px(13.))
                             .when(!self.save_failed, |d| d.child(icon("check", 14.0, t.ok)).child("Saved"))
                             // (D23: a failure in red with the warning sign)
                             .when(self.save_failed, |d| d.text_color(t.err).child(icon("warn", 14.0, t.err)).child("Couldn’t save settings")),
@@ -1246,7 +1173,7 @@ mod tests {
 
     #[test]
     fn menu_size_stops_and_endpoints() {
-        let mid = W - PAD - 1. - 12. - TRACK / 2.;
+        let mid = W - PAD - 12. - RUN / 2.;
         assert_eq!(Slider::Size.at(mid), 100);
         assert_eq!(Slider::Size.at(mid + RUN * 0.05), 105);
         assert_eq!(Slider::Size.at(0.), 50);
@@ -1255,7 +1182,7 @@ mod tests {
 
     #[test]
     fn control_size_mouse_and_keyboard_share_all_stops() {
-        let start = W - PAD - 1. - 12. - TRACK + KNOB_PAD;
+        let start = W - PAD - 12. - RUN;
         let size = Slider::Size;
         assert_eq!(size.key(75, "end"), 150);
         assert_eq!(size.key(75, "home"), 50);
@@ -1268,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    fn every_keyboard_stop_in_the_body_scrolls_to_its_card() {
+    fn every_keyboard_stop_in_the_body_scrolls_to_its_group() {
         for tab in 0..TABS.len() {
             for (index, items) in cards(tab).into_iter().enumerate() {
                 for item in items {
@@ -1286,13 +1213,29 @@ mod tests {
     }
 
     #[test]
+    fn standalone_and_reader_share_preferences() {
+        let mut s = Settings::default();
+        let view = |settings: &Settings| Snap::new(settings, true);
+        for (group, n) in [(Group::Theme, 2), (Group::Zoom, 1), (Group::Pdf, 1), (Group::Photos, 0),
+            (Group::PdfSide, 2), (Group::ImageSide, 1)] {
+            change(&mut s, Item::Segment(group, n)).unwrap();
+            assert_eq!(view(&s).selected(group, 0), n);
+        }
+        change(&mut s, Item::Switch(Key::CleanImages)).unwrap();
+        assert!(s.clean_images && !s.clean_pdfs);
+        change(&mut s, Item::Slider(Slider::Size, 115)).unwrap();
+        assert_eq!(view(&s).size, 115);
+    }
+
+    #[test]
     fn every_section_fits_the_stable_frame() {
         for tab in 0..TABS.len() {
             let groups = cards(tab);
             let row = row_height(tab);
             let rows: usize = groups.iter().map(Vec::len).sum();
-            let header = if tab == ABOUT_TAB { ABOUT_HEAD + GAP } else if tab == SHORTCUTS_TAB { KEYS_AIR } else { 0. };
-            let needed = header + rows as f32 * (row + 1.) + groups.len() as f32 + (groups.len() - 1) as f32 * GAP;
+            let header = if tab == ABOUT_TAB { ABOUT_HEAD } else if tab == SHORTCUTS_TAB { KEYS_AIR } else { 0. };
+            let between = (groups.len() - usize::from(tab != ABOUT_TAB)) as f32 * (GAP + DIVIDE);
+            let needed = header + rows as f32 * row + between;
             assert!(needed <= H - TOP - FOOT, "section {tab}");
         }
     }

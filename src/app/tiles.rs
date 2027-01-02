@@ -199,7 +199,10 @@ impl Reader {
                     self.t.scroll = a.scroll_in(&new);
                     self.t.target = None;
                 }
-            if self.t.layout.is_none()
+            if let Some((page,fx,fy))=self.t.arrival.take() {
+                self.t.scroll=Anchor{page,fx,fy,view_x:vw*0.5,view_y:vh*0.5}.scroll_in(&new);
+                self.t.restore=None;
+            } else if self.t.layout.is_none()
                 && let Some((page, f)) = self.t.restore.take()
                 && let Some(p) = new.pages.get(page)
             {
@@ -527,7 +530,11 @@ impl Reader {
         self.stale.remove(k);
         if let Some(t) = self.tiles.remove(k) {
             self.tile_bytes -= t.bytes;
-            let _ = window.drop_image(t.image);
+            if self.chrome.fade.retains(&t.image) {
+                self.to_drop.push(t.image);
+            } else {
+                let _ = window.drop_image(t.image);
+            }
             self.forgotten.push(*k);
         }
     }

@@ -348,7 +348,7 @@ impl SaveTarget {
 }
 
 /// Windows file identity also detects replacement by an equal-size, equal-timestamp copy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileStamp {
     volume: u32,
     index: u64,

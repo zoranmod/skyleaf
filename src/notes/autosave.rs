@@ -108,8 +108,8 @@ impl Note {
     /// are tried again; `aloud` also explains the first one in a message.
     pub(super) fn flush_note(&self, aloud: bool) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), AUTOSAVE);
-            let _ = KillTimer(Some(self.hwnd), CHECKPOINT);
+            let _ = KillTimer(Some(self.edit), AUTOSAVE);
+            let _ = KillTimer(Some(self.edit), CHECKPOINT);
         }
         self.checkpoint.set(false);
         if !self.dirty.get() || self.auto_blocked.get() {
@@ -126,7 +126,7 @@ impl Note {
                 }
             }
             Err(reason) if aloud && first && !self.modal.replace(true) => {
-                error(Some(self.hwnd), &format!("{reason}\n\nSkyleaf will keep trying. Ctrl+S tries at once."));
+                error(Some(self.hwnd.get()), &format!("{reason}\n\nSkyleaf will keep trying. Ctrl+S tries at once."));
                 self.modal.set(false);
             }
             _ => {}
@@ -151,7 +151,7 @@ impl Note {
         let first = !self.failed.replace(failing) && failing;
         if failing && (self.exposed.get() || self.recovery.borrow().is_none()) {
             unsafe {
-                SetTimer(Some(self.hwnd), AUTOSAVE, 5000, None);
+                SetTimer(Some(self.edit), AUTOSAVE, 5000, None);
             }
         }
         self.repaint();

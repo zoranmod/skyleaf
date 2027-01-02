@@ -14,15 +14,15 @@ impl Note {
     pub(super) fn watch(&self) {
         let look = self.appearance.get();
         let thin = f32::from(self.alpha.get()) / 100. < 0.95;
-        let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        let shown = unsafe { IsWindowVisible(self.hwnd.get()).as_bool() && !IsIconic(self.hwnd.get()).as_bool() };
         if !look.glass || !thin || !shown || !self.selected.get() {
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), WATCH);
+                let _ = KillTimer(Some(self.hwnd.get()), WATCH);
             }
             return;
         }
         let mut r = RECT::default();
-        let _ = unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let _ = unsafe { GetWindowRect(self.hwnd.get(), &mut r) };
         let Some(now) = crate::glass::light_around((r.left, r.top, r.right - r.left, r.bottom - r.top)) else { return };
         if self.around.replace(Some(now)).is_some_and(|before| (before - now).abs() > 14.) {
             self.refresh_paper();
@@ -35,7 +35,7 @@ impl Note {
         if self.alpha.get() == 100 {
             self.paper.take();
             self.least.set(0.);
-            self.rails.glass_floor(0);
+            self.rails().glass_floor(0);
             self.redraw_all();
             return;
         }
@@ -44,8 +44,8 @@ impl Note {
         let (w, h) = (r.right, r.bottom);
         let fits = w >= 4 && h >= 4 && i64::from(w) * i64::from(h) <= 9_000_000;
         let sheet = if look.glass && fits {
-            let shown = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
-            crate::glass::sheet(self.hwnd, look.kind, shown)
+            let shown = unsafe { IsWindowVisible(self.hwnd.get()) }.as_bool();
+            crate::glass::sheet(self.hwnd.get(), look.kind, shown)
         } else {
             None
         };
@@ -53,15 +53,15 @@ impl Note {
         let floor = sheet.as_ref().map_or(1., |s| s.least);
         self.around.set(None);
         unsafe {
-            SetTimer(Some(self.hwnd), WATCH, LOOK, None);
+            SetTimer(Some(self.hwnd.get()), WATCH, LOOK, None);
         }
         self.paper.replace(sheet.and_then(|s| {
             let mut paper = stretch(&s.pixels, s.size, (w, h))?;
-            finish(&mut paper, look.kind);
+            finish(&mut paper, look.kind, self.px(8).max(1) as usize);
             Some(paper)
         }));
         self.least.set(if self.paper.borrow().is_some() { floor } else { 1. });
-        self.rails.glass_floor((self.least.get() * 100.).ceil() as u8);
+        self.rails().glass_floor((self.least.get() * 100.).ceil() as u8);
         self.redraw_all();
     }
 }
@@ -74,10 +74,10 @@ impl Behind {
     pub(super) fn watch() -> Self {
         unsafe extern "system" fn changed(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
             for n in all() {
-                if n.hwnd != h && n.selected.get() && n.appearance.get().glass {
+                if n.hwnd.get() != h && n.selected.get() && n.appearance.get().glass {
                     unsafe {
-                        if IsWindowVisible(n.hwnd).as_bool() && !IsIconic(n.hwnd).as_bool() {
-                            SetTimer(Some(n.hwnd), REFRESH_GLASS, 300, None);
+                        if IsWindowVisible(n.hwnd.get()).as_bool() && !IsIconic(n.hwnd.get()).as_bool() {
+                            SetTimer(Some(n.hwnd.get()), REFRESH_GLASS, 300, None);
                         }
                     }
                 }
@@ -130,26 +130,43 @@ fn stretch(data: &[u8], (bw, bh): (i32, i32), (w, h): (i32, i32)) -> Option<Dib>
     Some(surface)
 }
 
-/// A fine grain at the screen's own resolution, and light along the upper edge.
-fn finish(paper: &mut Dib, kind: Kind) {
-    let (w, h) = (paper.size.0 as usize, paper.size.1 as usize);
-    let (grain, light): (f32, [f32; 2]) = match kind {
-        Kind::Dark => (3.2, [30., 10.]),
-        Kind::Light => (2.4, [26., 12.]),
-        Kind::Oled => (0., [22., 0.]),
+/// A hairline, brightest near the upper left. Let DWM finish the actual
+/// corner: a square line clipped by a rounded window leaves bright barbs.
+/// One physical pixel at every scale, with the falloff in logical units.
+fn reflection(x: usize, y: usize, w: usize, h: usize, taper: usize, kind: Kind) -> f32 {
+    let (top, side) = match kind {
+        Kind::Dark => (36., 14.),
+        Kind::Light => (25., 11.),
+        Kind::Oled => (18., 0.),
     };
-    for (i, pixel) in paper.pixels().iter_mut().enumerate() {
-        let (x, y) = (i % w, i / w);
-        let mut add = (crate::glass::grain(i as u32) - 0.5) * grain;
-        add += light.get(y).copied().unwrap_or(0.);
-        if x == 0 || x + 1 == w {
-            add += light[1];
+    let fade = |at: usize, len: usize| at.min(len - 1 - at).min(taper) as f32 / taper as f32;
+    if y == 0 {
+        fade(x, w) * top * (1. - 0.45 * x as f32 / w as f32)
+    } else if y + 1 == h {
+        -4. * fade(x, w)
+    } else if x == 0 || x + 1 == w {
+        let strength = if x == 0 { side } else { side * 0.65 };
+        fade(y, h) * strength * (1. - y as f32 / h as f32)
+    } else {
+        0.
+    }
+}
+
+/// This finish is baked once when taking the glass, never on a keystroke.
+fn finish(paper: &mut Dib, kind: Kind, taper: usize) {
+    let (w, h) = (paper.size.0 as usize, paper.size.1 as usize);
+    let grain = match kind {
+        Kind::Dark => 2.6,
+        Kind::Light => 1.8,
+        Kind::Oled => 0.,
+    };
+    for (y, row) in paper.pixels().chunks_exact_mut(w).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let noise = (crate::glass::grain((y * w + x) as u32) - 0.5) * grain;
+            let add = noise + reflection(x, y, w, h, taper, kind);
+            let part = |shift: u32| (((*pixel >> shift & 255) as f32 + add).round().clamp(0., 255.) as u32) << shift;
+            *pixel = part(0) | part(8) | part(16);
         }
-        if y + 1 == h {
-            add -= 4.;
-        }
-        let part = |shift: u32| (((*pixel >> shift & 255) as f32 + add).round().clamp(0., 255.) as u32) << shift;
-        *pixel = part(0) | part(8) | part(16);
     }
 }
 
@@ -189,6 +206,21 @@ pub(crate) fn thumb(dc: HDC, x: i32, y: i32, radius: i32, stroke: i32, edge: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reflection_tapers_into_the_native_corners_at_every_scale() {
+        for taper in [8, 12, 16] {
+            for kind in [Kind::Light, Kind::Dark, Kind::Oled] {
+                let light = |x, y| reflection(x, y, 320, 240, taper, kind);
+                for (x, y) in [(0, 0), (319, 0), (0, 239), (319, 239), (48, 1), (1, 64)] {
+                    assert_eq!(light(x, y), 0.);
+                }
+                assert!(light(8, 0) > light(1, 0));
+                assert!(light(32, 0) > light(280, 0));
+                assert!(light(32, 239) < 0.);
+            }
+        }
+    }
 
     #[test]
     fn slider_handle_is_round_at_fractional_scales() {

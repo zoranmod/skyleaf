@@ -588,6 +588,7 @@ fn run(dll_dir: PathBuf, shared: Arc<(Mutex<State>, Condvar)>, tx: flume::Sender
                             tall += h;
                         }
                         let info = DocInfo {
+                            stamp: d.stamp,
                             path,
                             pages: d.pages.clone(),
                             widest, tall, tallest, wide_sum,

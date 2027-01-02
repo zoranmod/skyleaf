@@ -260,7 +260,7 @@ impl Reader {
                 item(CopyPhoto, "Copy image", "Ctrl+C", None, has_image),
                 item(Print, "Print…", "Ctrl+P", None, has_image && !self.printing),
                 item(Folder, "Show in folder", "", None, true),
-                item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.tabs.len() > 1),
+                item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.can_detach()),
                 item(Close, "Close tab", "Ctrl+W", None, true),
                 MenuLine::Sep,
                 item(Recycle, "Move to Recycle Bin…", "Delete", None, self.t.opening.is_none() && !self.t.saving && !self.asking),
@@ -286,7 +286,7 @@ impl Reader {
             item(RotateRight, "Rotate right", "Ctrl+R", None, true),
             item(RotateLeft, "Rotate left", "Ctrl+Shift+R", None, true),
             MenuLine::Sep,
-            item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.tabs.len() > 1),
+            item(Detach, "Move to new window", "Ctrl+Shift+N", None, self.can_detach()),
             item(Close, "Close tab", "Ctrl+W", None, true),
         ]
     }

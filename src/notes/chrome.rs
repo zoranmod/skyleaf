@@ -15,18 +15,20 @@ use windows::Win32::Graphics::Dwm::{
 
 const IN: f32 = 0.12;
 const TICK: u32 = 15;
-// Saved and Undo use the reading margin. A failed write needs space for actions.
-pub(super) const READING_MARGIN: i32 = 24;
+pub(super) const READING_MARGIN: i32 = 14;
 const FIND_HEIGHT: i32 = 48;
 
-// Only explicit Find has a child window inside the sheet. Neither popup
+// The centre is always the same RichEdit child. Neither command
 // visibility nor a transient Saved/Undo message changes the editor bounds.
-fn sheet_editor(r: RECT, finding: bool, px: impl Fn(i32) -> i32) -> RECT {
+fn sheet_editor(r: RECT, finding: bool, size: u8, end: i32, px: impl Fn(i32) -> i32) -> RECT {
     let margin = px(READING_MARGIN);
-    let foot = if finding { px(FIND_HEIGHT) } else { margin };
+    // Only an explicit scroll past a boundary buys extra space there.
+    let clear = px(crate::one_app::margin(size) + 3);
+    let top = if end < 0 { clear } else { margin };
+    let foot = if finding { px(FIND_HEIGHT) } else if end > 0 { clear } else { margin };
     RECT {
         left: margin,
-        top: margin,
+        top,
         right: r.right - margin,
         bottom: r.bottom - foot,
     }
@@ -89,6 +91,8 @@ pub(super) fn place(hwnd: HWND, kind: Kind) {
 
 /// A short line at the foot of a note: what just happened, and a way back where there is one.
 pub(super) enum Said {
+    Reader,
+    Move,
     Saved,
     FinderKey,
     Closed(tabs::Closed),
@@ -103,7 +107,7 @@ impl Notice {
     fn hold(&self) -> f32 {
         match self.said {
             Said::Saved => 1.1,
-            Said::FinderKey => 2.5,
+            Said::FinderKey | Said::Move | Said::Reader => 2.5,
             Said::Closed(_) => 5.,
         }
     }
@@ -125,13 +129,13 @@ struct Button {
 
 impl Note {
     pub(super) fn px(&self, dip: i32) -> i32 {
-        (dip * unsafe { GetDpiForWindow(self.hwnd) } as i32 + 48) / 96
+        (dip * unsafe { GetDpiForWindow(self.hwnd.get()) } as i32 + 48) / 96
     }
 
     pub(super) fn bounds(&self) -> RECT {
         let mut rect = RECT::default();
         unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rect);
+            let _ = GetClientRect(self.hwnd.get(), &mut rect);
         }
         rect
     }
@@ -141,21 +145,28 @@ impl Note {
         self.invalidate_foot();
     }
 
-    fn invalidate_foot(&self) {
+    pub(super) fn sync_footer(&self) {
+        self.rails()
+            .footer(!self.finding.get() && !self.failed.get() && self.notice.borrow().is_none());
+    }
+
+    pub(super) fn invalidate_foot(&self) {
+        if !self.selected.get() { return; }
+        self.sync_footer();
         let mut r = self.bounds();
-        r.top = r.bottom - self.foot();
+        r.top = r.bottom - self.foot().max(2 * self.command_height() + self.px(16));
         // Resize only on a transition to/from a persistent warning. Changing
         // the editor height makes the buttons real parent hits, preserves
         // selection and wrapping, and keeps the caret out from under them.
         let mut editor = RECT::default();
         if unsafe { GetClientRect(self.edit, &mut editor) }.is_ok()
-            && editor.bottom != (r.top - self.px(READING_MARGIN)).max(1)
+            && editor.bottom != (r.bottom - self.editor_foot() - self.top_margin()).max(1)
         {
             self.layout();
             return;
         }
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
+            let _ = InvalidateRect(Some(self.hwnd.get()), Some(&r), false);
         }
     }
 
@@ -163,28 +174,47 @@ impl Note {
         self.update_rails();
         self.ground_changed.set(true);
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
         }
     }
 
-    pub(super) fn foot(&self) -> i32 {
-        if self.says_failed() {
-            return self.warning(self.bounds()).height;
-        }
-        self.px(if self.finding.get() {
-            FIND_HEIGHT
+    fn foot(&self) -> i32 {
+        if !self.finding.get() && self.notice.borrow().is_some() {
+            self.command_height()
         } else {
-            READING_MARGIN
-        })
+            self.editor_foot()
+        }
+    }
+
+    fn editor_rect(&self, r: RECT) -> RECT {
+        let mut body = sheet_editor(r, self.finding.get(), self.appearance.get().ui_size,
+            self.scroll.end.get(), |n| self.px(n));
+        if self.says_failed() {
+            body.bottom = r.bottom - self.warning(r).height;
+        }
+        body
+    }
+
+    pub(super) fn editor_foot(&self) -> i32 {
+        let r = self.bounds();
+        r.bottom - self.editor_rect(r).bottom
+    }
+
+    pub(super) fn top_margin(&self) -> i32 {
+        self.editor_rect(self.bounds()).top
+    }
+
+    pub(super) fn command_height(&self) -> i32 {
+        self.px(crate::one_app::margin(self.appearance.get().ui_size))
     }
 
     pub(super) fn layout(&self) {
+        if !self.selected.get() { return; }
         let r = self.bounds();
-        let mut editor = sheet_editor(r, self.finding.get(), |n| self.px(n));
-        if self.says_failed() {
-            editor.bottom = r.bottom - self.warning(r).height;
-        }
+        let editor = self.editor_rect(r);
         unsafe {
+            let _ = SetWindowPos(self.body, None, 0, 0, r.right.max(1), r.bottom.max(1),
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
             let _ = SetWindowPos(
                 self.find,
                 None,
@@ -207,11 +237,21 @@ impl Note {
         self.redraw_all();
     }
 
+    // Keep the transient Undo action available even on the last line.
+    pub(super) fn notice_bottom(&self, height: i32) -> i32 {
+        if self.notice.borrow().is_some() && !self.finding.get()
+            && let Some(caret) = self.caret.get().filter(|r| r.bottom >= height - self.command_height())
+        {
+            return (caret.top - self.px(3)).max(self.command_height());
+        }
+        height
+    }
+
     fn buttons(&self, r: RECT) -> Vec<Button> {
         if self.says_failed() {
             return Vec::from(self.warning(r).actions());
         }
-        let y = r.bottom - self.foot() / 2;
+        let y = self.notice_bottom(r.bottom) - self.foot() / 2;
         let side = self.px(32).min(self.foot());
         let foot = |id, left, width: i32| Button {
             id,
@@ -238,12 +278,12 @@ impl Note {
     }
 
     pub(super) fn menu_anchor(&self) -> Option<POINT> {
-        self.rails.menu_anchor().or_else(|| {
+        self.rails().menu_anchor().or_else(|| {
             let mut pt = POINT {
                 x: self.bounds().right - self.px(8),
                 y: self.px(4),
             };
-            unsafe { ClientToScreen(self.hwnd, &mut pt) }.as_bool().then_some(pt)
+            unsafe { ClientToScreen(self.hwnd.get(), &mut pt) }.as_bool().then_some(pt)
         })
     }
 
@@ -260,18 +300,18 @@ impl Note {
             if self.passing.get() && !self.dirty.get() {
                 // nobody wanted the closed note back
                 return unsafe {
-                    let _ = PostMessageW(Some(self.hwnd), EXPIRE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(self.edit), EXPIRE, WPARAM(0), LPARAM(0));
                 };
             }
         }
         self.invalidate_foot();
         unsafe {
             if self.notice.borrow().is_some() && rest.is_none() {
-                SetTimer(Some(self.hwnd), FADE, TICK, None);
+                SetTimer(Some(self.edit), FADE, TICK, None);
             } else if let Some(rest) = rest {
-                SetTimer(Some(self.hwnd), FADE, (rest * 1000.) as u32 + 1, None);
+                SetTimer(Some(self.edit), FADE, (rest * 1000.) as u32 + 1, None);
             } else {
-                let _ = KillTimer(Some(self.hwnd), FADE);
+                let _ = KillTimer(Some(self.edit), FADE);
             }
         }
     }
@@ -280,7 +320,7 @@ impl Note {
         // (a way back is worth more than a word that all is well)
         if self.notice.borrow().as_ref().is_some_and(|n| match n.said {
             Said::Closed(_) => !matches!(said, Said::Closed(_)),
-            Said::FinderKey => matches!(said, Said::Saved),
+            Said::FinderKey | Said::Move | Said::Reader => matches!(said, Said::Saved),
             Said::Saved => false,
         }) {
             return;
@@ -310,34 +350,16 @@ impl Note {
 
     pub(super) fn hit(&self, pt: POINT) -> u32 {
         let r = self.bounds();
-        let edge = self.px(5);
-        if !unsafe { IsZoomed(self.hwnd) }.as_bool() {
-            let left = pt.x < edge;
-            let right = pt.x >= r.right - edge;
-            if pt.y < edge {
-                return if left {
-                    HTTOPLEFT
-                } else if right {
-                    HTTOPRIGHT
-                } else {
-                    HTTOP
-                };
-            }
-            if pt.y >= r.bottom - edge {
-                return if left {
-                    HTBOTTOMLEFT
-                } else if right {
-                    HTBOTTOMRIGHT
-                } else {
-                    HTBOTTOM
-                };
-            }
-            if left {
-                return HTLEFT;
-            }
-            if right {
-                return HTRIGHT;
-            }
+        // The shared subclass has already handled resize edges, the title
+        // and visible commands. Keep the scroll track and notices interactive.
+        let foot = pt.y >= r.bottom - self.foot().max(self.command_height());
+        if self.button_at(pt) != 0 || foot && (self.says_failed() || self.finding.get()) {
+            return HTCLIENT;
+        }
+        if (pt.y >= r.bottom - self.editor_foot() || pt.x < self.px(READING_MARGIN) || pt.x >= r.right - self.px(READING_MARGIN))
+            && !self.on_scroll_track(pt)
+        {
+            return HTCAPTION;
         }
         HTCLIENT
     }
@@ -355,13 +377,19 @@ impl Note {
         unsafe {
             let _ = SetBkMode(dc, TRANSPARENT);
         }
-        self.draw_scroll(dc);
         let small = Font::new(self.px(12), 400);
+        let r = RECT { bottom: self.notice_bottom(r.bottom), ..r };
         let foot = r.bottom - self.foot();
         let notice = self.notice.borrow();
         let buttons = self.buttons(r);
         if let Some(n) = notice.as_ref().filter(|_| !self.finding.get()) {
+            let half = self.px(if matches!(n.said, Said::Saved) { 46 } else { 150 })
+                .min(r.right / 2 - self.px(4));
+            let plate = at(r.right / 2 - half, foot + self.px(2), r.right / 2 + half, r.bottom - self.px(2));
+            veil(dc, plate, self.px(8), p.surface, 0.97);
             let (words, right) = match &n.said {
+                Said::Move => ("This tab can’t move to that window.".to_owned(), r.right - self.px(16)),
+                Said::Reader => ("Reader unavailable".to_owned(), r.right - self.px(16)),
                 Said::FinderKey => ("Find a note  ·  Ctrl+Shift+P".to_owned(), r.right - self.px(16)),
                 Said::Saved => ("Saved".to_owned(), r.right - self.px(16)),
                 Said::Closed(c) => (format!("Closed “{}”", c.name), r.right / 2 + self.px(62)),
@@ -373,7 +401,7 @@ impl Note {
             };
             label(
                 dc,
-                at(self.px(16), foot, right, r.bottom),
+                at(plate.left + self.px(6), foot, right.min(plate.right - self.px(6)), r.bottom),
                 &words,
                 small.0,
                 p.text,
@@ -558,7 +586,7 @@ pub(crate) fn fill(dc: HDC, rect: RECT, color: u32) {
 }
 
 /// How much of a pixel lies inside a rounded rectangle of this size, 0 to 1.
-fn covered(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+pub(crate) fn covered(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     let dx = (r - x).max(x - (w - r)).max(0.);
     let dy = (r - y).max(y - (h - r)).max(0.);
     (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.)
@@ -630,8 +658,8 @@ mod tests {
     }
 
     #[test]
-    fn sheet_keeps_even_reading_margins_and_find_only_changes_height() {
-        for dpi in [96, 120, 144, 168] {
+    fn sheet_keeps_stable_reading_margins_and_find_only_changes_height() {
+        for dpi in [96, 120, 144, 168, 192] {
             let px = |dip: i32| (dip * dpi + 48) / 96;
             for (w, h) in [(260, 150), (536, 382), (1488, 900)] {
                 let r = RECT {
@@ -639,12 +667,20 @@ mod tests {
                     bottom: px(h),
                     ..RECT::default()
                 };
-                let body = sheet_editor(r, false, px);
+                let body = sheet_editor(r, false, 100, 0, px);
                 assert_eq!(
                     [body.left, body.top, r.right - body.right, r.bottom - body.bottom],
-                    [px(24); 4]
+                    [px(14); 4]
                 );
-                let with_find = sheet_editor(r, true, px);
+                for size in [90, 100, 125] {
+                    // Control scale and visibility cannot affect wrapping or scroll.
+                    assert_eq!(body, sheet_editor(r, false, size, 0, px));
+                    let first = sheet_editor(r, false, size, -1, px);
+                    let last = sheet_editor(r, false, size, 1, px);
+                    assert_eq!(first, RECT { top: px(crate::one_app::margin(size) + 3), ..body });
+                    assert_eq!(last, RECT { bottom: r.bottom - first.top, ..body });
+                }
+                let with_find = sheet_editor(r, true, 100, 0, px);
                 assert_eq!(
                     with_find,
                     RECT {

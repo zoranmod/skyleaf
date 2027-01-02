@@ -27,12 +27,6 @@ impl Reader {
         self.sidebar_open[usize::from(self.t.photo.is_some())]
     }
 
-    pub(super) fn set_sidebar_pref(&mut self, images: bool, new: crate::settings::Sidebar) {
-        let current = if images { &mut self.settings.image_side } else { &mut self.settings.pdf_side };
-        let old = std::mem::replace(current, new);
-        self.sidebar_changed(images, old);
-    }
-
     pub(super) fn sidebar_changed(&mut self, images: bool, old: crate::settings::Sidebar) {
         let new = if images { self.settings.image_side } else { self.settings.pdf_side };
         if old == new { return; }

@@ -133,6 +133,15 @@ impl Reader {
 
     /// The window's shared parts follow the tab now shown.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        if !self.presentation_held {
+            self.chrome.fade.begin(&mut self.chrome.under);
+        }
+        self.chrome.keep_paper = self.clean && self.paper_window.is_some() && self.document_sheet()
+            && (!self.presentation_held || self.chrome.keep_paper);
+        if self.chrome.keep_paper {
+            self.clean_padding = (0, 0);
+            self.clean_shape = None;
+        }
         self.zoom_cover = None;
         if self.opening_paper.take().is_some() && let Some(native) = &self.paper_window {
             native.cancel();
@@ -231,6 +240,12 @@ impl Reader {
             self.t = TabState::new(fit, zoom, 0, None);
             self.forget_doc(ids.0, ids.1);
             self.after_switch(cx);
+            if self.pair.is_some() {
+                self.mixed_titles();
+                if let Some(key) = self.pair.as_ref().and_then(|p|p.link.order.first_of(true)) {
+                    self.offer(crate::mixed::Pick::Select(key),cx);
+                }
+            }
             return;
         }
         self.drop_thumbs();
@@ -297,25 +312,40 @@ impl Reader {
 /// The PDFium worker and the image cache belong to the window. Do not pass
 /// handles between workers. Keep the original until the new worker succeeds.
 pub(super) struct Transfer {
-    source: gpui::WeakEntity<Reader>,
-    doc: u64,
-    path: PathBuf,
+    pub(super) ticket: moves::Ticket,
     pub(super) origin: Option<(i32, i32)>,
+    pub(super) size: (f32, f32),
+}
+use crate::ipc::moves;
+fn identity(tab: &TabState) -> Option<crate::forms::FileStamp> {
+    tab.doc
+        .as_ref()
+        .and_then(|d| d.stamp)
+        .or_else(|| tab.photo.as_ref().and_then(|p| p.stamp))
 }
 
 fn movable(tab: &TabState) -> Option<&PathBuf> {
     if tab.dirty || tab.inflight != 0 || tab.saving || tab.opening.is_some() || tab.form_focus.is_some() {
         return None;
     }
-    tab.doc.as_ref().map(|d| &d.path).or_else(|| tab.photo.as_ref()
-        .filter(|p| p.image.is_some() && p.reloading.is_none() && p.error.is_none()).map(|p| &p.path))
+    tab.doc.as_ref().map(|d| &d.path).or_else(|| {
+        tab.photo
+            .as_ref()
+            .filter(|p| p.image.is_some() && p.reloading.is_none() && p.error.is_none())
+            .map(|p| &p.path)
+    })
 }
 
 fn shifted(index: usize, from: usize, to: usize) -> usize {
-    if index == from { to }
-    else if from < index && index <= to { index - 1 }
-    else if to <= index && index < from { index + 1 }
-    else { index }
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
 }
 
 impl Reader {
@@ -329,69 +359,205 @@ impl Reader {
         }
     }
 
+    pub(super) fn can_detach(&self) -> bool {
+        self.tabs.len() > 1 || self.pair.as_ref().and_then(|p| p.link.order.first_of(true)).is_some()
+    }
     pub(super) fn detach_current(&mut self, cx: &mut Context<Self>) {
         self.move_tab(self.cur, 0, usize::MAX, (0, 0), cx);
     }
 
     pub(super) fn move_tab(&mut self, from: usize, owner: isize, to: usize, point: (i32, i32), cx: &mut Context<Self>) {
-        if from >= self.tabs.len() || self.clean_controls_blocked() || self.chrome.transfer.is_some() { return; }
+        if from >= self.tabs.len()
+            || self.clean_controls_blocked()
+            || self.chrome.transfer.is_some()
+            || self.chrome.outgoing.is_some()
+        {
+            return;
+        }
         if owner == self.hwnd {
             self.reorder(from, to);
             cx.notify();
             return;
         }
-        if owner == 0 && self.tabs.len() < 2 { return; }
-        self.switch_to(from, cx);
-        if self.cur != from { return; }
-        let Some(path) = movable(&self.t).cloned() else {
-            self.show_toast("Finish editing and save changes before moving the tab.".into(), cx);
+        if owner == 0 && !self.can_detach() {
             return;
-        };
-        self.remember_position();
-        self.positions.save();
-        let source = cx.weak_entity();
-        let origin = if point != (0, 0) {
-            Some((point.0 - 60, point.1 + 10))
-        } else {
-            clean::paper_window::client_rect(windows::Win32::Foundation::HWND(self.hwnd as *mut _))
-                .map(|r| (r.left + 32, r.top + 32))
-        };
-        let transfer = Transfer { source: source.clone(), doc: self.t.doc_id, path: path.clone(), origin };
-        cx.defer(move |cx| {
-            if owner == 0 {
-                instances::open_at(Some(path), Some(source), Some(transfer), cx);
-                return;
-            }
-            let target = instances::readers(cx).into_iter().find(|w| w.read(cx).is_ok_and(|r| r.hwnd == owner));
-            if let Some(target) = target {
-                let _ = target.update(cx, move |r, w, cx| {
-                    if r.clean_controls_blocked() || r.print_only || r.chrome.transfer.is_some() { return; }
-                    r.open_tab(path, cx);
-                    r.reorder(r.cur, to);
-                    r.chrome.transfer = Some(transfer);
-                    w.activate_window();
-                    cx.notify();
-                });
-            }
+        }
+        let saved = self.with_tab(from, |r| {
+            let path = movable(&r.t)?.clone();
+            let stamp = identity(&r.t)?;
+            r.remember_position();
+            let (vw, vh) = r.view_dev();
+            let (page, x, fraction) =
+                r.t.layout
+                    .as_ref()
+                    .and_then(|(_, l)| Anchor::at(l, r.t.scroll, vw * 0.5, vh * 0.5))
+                    .map(|a| (a.page, a.fx, a.fy))
+                    .unwrap_or((r.current_page(), 0.5, 0.5));
+            Some((
+                r.t.token,
+                path,
+                stamp,
+                moves::View::Page {
+                    page,
+                    x,
+                    fraction,
+                    rotation: r.t.rot,
+                    zoom: r.t.zoom,
+                },
+            ))
         });
+        let Some((token, path, stamp, view)) = saved else {
+            return self.move_failed(cx);
+        };
+        let Some(pending) = moves::begin(self.hwnd, owner, point, path.clone(), stamp, view) else {
+            return self.move_failed(cx);
+        };
+        self.positions.save();
+        if owner == 0 {
+            let origin = if point != (0, 0) {
+                Some((point.0 - 60, point.1 - 16))
+            } else {
+                clean::paper_window::client_rect(windows::Win32::Foundation::HWND(self.hwnd as *mut _))
+                    .map(|r| (r.left + 32, r.top + 32))
+            };
+            let transfer = Transfer {
+                ticket: pending.ticket.clone(),
+                origin,
+                size: self.win,
+            };
+            cx.defer(move |cx| instances::open_at(Some(path), None, Some(transfer), cx));
+        }
+        self.chrome.outgoing = Some(pending);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+                if this.update(cx, |r, cx| r.poll_move(token, cx)).unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    pub(super) fn move_failed(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.pair
+            && p.link.turn.phase == crate::mixed::Phase::Away
+        {
+            p.link.send(crate::mixed::Message::MoveFailed);
+        } else {
+            self.show_toast("Finish editing and save changes before moving the tab.".into(), cx);
+        }
+    }
+    fn poll_move(&mut self, token: usize, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.chrome.outgoing.as_ref() else {
+            return true;
+        };
+        let Some(ok) = p.result() else { return false };
+        let Some(p) = self.chrome.outgoing.take() else {
+            return true;
+        };
+        let Some(i) = (0..self.tabs.len()).find(|&i| self.slot(i).token == token) else {
+            return true;
+        };
+        let tab = self.slot(i);
+        if !ok
+            || movable(tab) != Some(&p.ticket.path)
+            || identity(tab) != Some(p.ticket.stamp)
+            || self.clean_controls_blocked()
+        {
+            self.move_failed(cx);
+            return true;
+        }
+        if let Some(pair) = &mut self.pair {
+            let key = crate::mixed::Key::Page(token);
+            pair.link.order.forget(key);
+            pair.link.send(crate::mixed::Message::Removed(key));
+        }
+        if self.tabs.len() == 1 && self.pair.as_ref().and_then(|p| p.link.order.first_of(true)).is_none() {
+            self.close_window_pending = true;
+        } else {
+            self.close_tab(i, cx);
+        }
+        cx.notify();
+        true
     }
 
-    pub(super) fn finish_transfer(&mut self, cx: &mut Context<Self>) {
-        if self.chrome.transfer.is_none() || self.t.opening.is_some()
-            || self.t.photo.as_ref().is_some_and(|p| p.image.is_none() && p.error.is_none()) { return; }
-        let Some(transfer) = self.chrome.transfer.take() else { return };
-        if movable(&self.t) != Some(&transfer.path) { return; }
-        let destination = cx.weak_entity();
-        cx.defer(move |cx| {
-            // A nested close, a file change or a new edit cancels the hand-off.
-            if !destination.upgrade().is_some_and(|r| movable(&r.read(cx).t) == Some(&transfer.path)) { return; }
-            let _ = transfer.source.update(cx, |r, cx| {
-                if r.clean_controls_blocked() { return; }
-                let Some(i) = r.tab_of(transfer.doc, false) else { return };
-                let tab = if i == r.cur { &r.t } else { &r.tabs[i] };
-                if movable(tab) == Some(&transfer.path) { r.request_close_tab(i, cx); }
-            });
+    pub(super) fn receive_tab(&mut self, t: moves::Ticket, cx: &mut Context<Self>) {
+        if !t.valid()
+            || self.print_only
+            || self.clean_controls_blocked()
+            || self.chrome.transfer.is_some()
+            || self.chrome.outgoing.is_some()
+            || self.close_window_pending
+            || self.close_later.is_some()
+        {
+            return t.refuse();
+        }
+        if t.text() {
+            self.offer(crate::mixed::Pick::Import(Box::new(t)), cx);
+            return;
+        }
+        if (0..self.tabs.len()).any(|i| {
+            let tab = self.slot(i);
+            identity(tab).is_some_and(|s| s.same_file(t.stamp)) || tab.opening.as_ref() == Some(&t.path)
+        }) {
+            return t.refuse();
+        }
+        self.open_tab(t.path.clone(), cx);
+        if let Some((_, from)) = self.mixed_titles()
+            && let Some(p) = &mut self.pair
+        {
+            p.link.order.move_to(from, t.to);
+        } else {
+            self.reorder(self.cur, t.to);
+        }
+        self.chrome.transfer = Some(Transfer {
+            ticket: t,
+            origin: None,
+            size: self.win,
         });
+        cx.notify();
+    }
+    pub(super) fn finish_transfer(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.transfer.is_none()
+            || self.t.opening.is_some()
+            || self
+                .t
+                .photo
+                .as_ref()
+                .is_some_and(|p| p.image.is_none() && p.error.is_none())
+        {
+            return;
+        }
+        let Some(transfer) = self.chrome.transfer.take() else {
+            return;
+        };
+        let t = &transfer.ticket;
+        if movable(&self.t) != Some(&t.path) || identity(&self.t) != Some(t.stamp) || !t.accept() {
+            t.refuse();
+            return;
+        }
+        if let moves::View::Page {
+            page,
+            x,
+            fraction,
+            rotation,
+            zoom,
+        } = t.view
+        {
+            self.t.rot = rotation % 4;
+            self.t.zoom = zoom;
+            self.t.fit = Fit::Free;
+            self.t.arrival = Some((page, x, fraction));
+            self.t.anchor = None;
+            self.t.layout = None;
+            self.t.target = None;
+            self.t.restore = self.t.doc.as_ref().map(|_| (page, fraction));
+            if let Some(photo) = self.t.photo.as_mut() {
+                photo.clean_zoom = Some(zoom);
+            }
+            self.wanted.clear();
+            cx.notify();
+        }
     }
 }
 

@@ -312,6 +312,10 @@ pub(super) struct PhotoPaint {
 }
 
 impl PhotoPaint {
+    pub(super) fn layer(&self) -> under::Layer {
+        under::Layer { rect: self.rect, turns: self.turns, image: self.image.clone() }
+    }
+
     pub(super) fn draw(
         self,
         rect: impl Fn(f32, f32, f32, f32) -> Bounds<Pixels>,
@@ -429,7 +433,9 @@ impl Reader {
                 width: total.0,
                 height: total.1,
             });
-            if let Some(a) = self.t.anchor.take() {
+            if let Some((page,fx,fy))=self.t.arrival.take() {
+                self.t.scroll=Anchor{page,fx,fy,view_x:viewport.0 as f64/2.,view_y:viewport.1 as f64/2.}.scroll_in(&next);
+            } else if let Some(a) = self.t.anchor.take() {
                 self.t.scroll = a.scroll_in(&next);
             }
             self.t.layout = Some((key, next));

@@ -22,6 +22,8 @@ impl Reader {
             self.worker.close(id);
         }
         if let Some(p) = self.t.password.take() {
+            self.focus_pw = false;
+            self.focus_doc = true;
             self.t.error = Some((OpenError::Password, p.path));
             cx.notify();
         }

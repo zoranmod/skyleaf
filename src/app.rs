@@ -40,9 +40,9 @@ actions!(
 
 actions!(skyleaf, [StepGlass, FocusGlass, DetachTab]);
 
-pub(crate) fn launch_settings() -> Result<(), String> {
+pub(crate) fn launch_settings(pinned: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg("--settings").spawn()
+    std::process::Command::new(exe).arg("--settings").args(pinned.then_some("--pinned")).spawn()
         .map(drop).map_err(|e| format!("Couldn’t open Settings.\n\n{e}"))
 }
 
@@ -56,6 +56,8 @@ mod find;
 mod flyout;
 mod forms_ui;
 mod instances;
+mod mixed_tabs;
+pub use mixed_tabs::paired_reader;
 mod keys;
 mod menus;
 mod opacity;
@@ -78,6 +80,8 @@ mod text_tool;
 mod thumbnail_strip;
 mod tiles;
 mod title_bar;
+mod transition;
+mod under;
 mod updates;
 mod view;
 mod welcome;
@@ -354,6 +358,7 @@ struct Bar {
 /// Everything about one open document (one tab): what it is, where it is scrolled to and how
 /// big, its search, selection and side panel.
 struct TabState {
+    token: usize,
     /// The view turned this many quarters clockwise (not saved into the file; printing ignores it).
     rot: u8,
     /// A form field was changed since the file was opened or saved; being saved now.
@@ -386,12 +391,15 @@ struct TabState {
     page_edit: bool,
     password: Option<PasswordPrompt>,
     restore: Option<(usize, f64)>,
+    // A dragged tab restores the same point at the centre of its first real viewport.
+    arrival: Option<(usize, f64, f64)>,
     side: Side,
 }
 
 impl TabState {
     fn new(fit: Fit, zoom: f32, opening_id: u64, opening: Option<PathBuf>) -> TabState {
         TabState {
+            token: mixed_tabs::token(),
             rot: 0,
             dirty: false,
             inflight: 0,
@@ -419,12 +427,15 @@ impl TabState {
             page_edit: false,
             password: None,
             restore: None,
+            arrival: None,
             side: Side::new(),
         }
     }
 }
 
 pub struct Reader {
+    pair: Option<Box<mixed_tabs::Pair>>,
+    sheet: gpui::WindowHandle<Reader>,
     print_only: bool,
     /// The window's size when it opened (one sized by hand meanwhile isn't fitted to its document).
     opened_size: (f32, f32),
@@ -726,6 +737,8 @@ impl Reader {
         let opening = path.clone();
         let initial = window.viewport_size();
         let mut reader = Reader {
+            pair: None,
+            sheet: gpui::WindowHandle::new(window.window_handle().window_id()),
             print_only,
             opened_size: (initial.width.into(), initial.height.into()),
             print_shown: false,
@@ -1050,7 +1063,11 @@ impl Reader {
     // ---- documents -------------------------------------------------------------------------
 
     fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.note_request(crate::ipc::NEW_NOTE, window, cx);
+        if self.menu_open() {
+            self.close_menus();
+            window.focus(&self.focus);
+        }
+        self.offer(crate::mixed::Pick::Blank, cx);
     }
 
     fn note_request(&mut self, verb: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1068,7 +1085,7 @@ impl Reader {
 
     /// Opens a file in a tab here, or in a window of its own (then true), as Settings say.
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        if crate::notes::is_text(&path) {
+        if self.pair.is_some() || crate::notes::is_text(&path) {
             self.open_tab(path, cx);
             return true;
         }
@@ -1099,9 +1116,7 @@ impl Reader {
         // Keep this after the modal guard and before changing any tab state.
         // A multi-file drop and a deferred open both pass through here.
         if crate::notes::is_text(&path) {
-            if let Err(error) = crate::notes::launch(Some(&path)) {
-                self.show_error(error, cx);
-            }
+            self.offer(crate::mixed::Pick::Open(vec![path]), cx);
             return;
         }
         if matches!(self.close_later, Some(forms_ui::CloseLater::Window(_))) || self.close_window_pending {
@@ -1130,9 +1145,9 @@ impl Reader {
             self.new_tab(cx);
         }
         self.t.password = None;
-        // Also handle Open, recent files, drops and Explorer forwarding into a running
-        // reader. A deliberate side-by-side comparison keeps its shared normal frame.
-        if self.split.is_none() && self.clean != self.settings.start_clean(Some(&path)) {
+        // Opening preferences apply to the first file in a window. A new tab
+        // inherits the existing window even if file types have different defaults.
+        if self.pair.is_none() && self.tabs.len() == 1 && self.split.is_none() && self.clean != self.settings.start_clean(Some(&path)) {
             self.toggle_clean(cx);
         }
         self.open_with(path, None, cx);
@@ -1419,8 +1434,9 @@ impl Render for Reader {
         }
         if !self.pending_opens.is_empty() && !self.modal_open() && !self.asking {
             // The window/tab preference was already applied before the request was queued.
-            for p in std::mem::take(&mut self.pending_opens) {
-                self.open_tab(p, cx);
+            let paths = std::mem::take(&mut self.pending_opens);
+            if !self.mixed_drop(&paths, cx) {
+                for p in paths { self.open_tab(p, cx); }
             }
         }
         if self.recent_dirty && self.settings.recent && self.t.doc.is_none()
@@ -1469,13 +1485,15 @@ impl Render for Reader {
         // (with SKYLEAF_ZOOM_TRACE: every frame's time, to see a zoom's frames come evenly)
         trace::zoom(|| format!("frame {}", self.frame));
         let shared_images = self.flyout.is_some();
-        for img in self.to_drop.drain(..) {
+        self.to_drop.retain(|img| {
+            if self.chrome.fade.retains(img) { return true }
             if shared_images {
-                cx.drop_image(img, Some(window));
+                cx.drop_image(img.clone(), Some(window));
             } else {
-                let _ = window.drop_image(img);
+                let _ = window.drop_image(img.clone());
             }
-        }
+            false
+        });
         if self.clean_anim.is_some() { self.step_clean_window(window); }
         if self.clean && self.paper_window.is_some() { self.update_clean_zone(); }
         let opening_file = self.clean_open_pending();
@@ -1521,6 +1539,15 @@ impl Render for Reader {
             self.synchronized_resize = self.paper_window.is_some();
             window.set_synchronized_resize(self.synchronized_resize, cx);
         }
+        let signs = self.chrome.rails.as_ref().is_some_and(|r| r.visible().is_some());
+        self.tab_frame(visible_tiles, window);
+        if self.pair.is_some() {
+            self.mixed_present(self.t.opening.is_some() || visible_tiles == VisibleTiles::Pending, window);
+        }
+        // Reuse the small list of resident image references for the next
+        // tab change. No full-size secondary bitmap or desktop capture.
+        let remember = self.split.is_none() && self.document_sheet() && !self.presentation_held;
+        self.chrome.under.begin(signs || remember, (f32::from(vp.width) * self.scale, f32::from(vp.height) * self.scale));
         let live = self.pane(&t, pages, bar, live_side, true, cx);
         let other = split.map(|s| {
             self.sync_scroll(s);
@@ -1587,11 +1614,11 @@ impl Render for Reader {
             }))
             .on_action(cx.listener(|this, _: &DetachTab, _, cx| this.detach_current(cx)))
             .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                this.switch_to((this.cur + 1) % this.tabs.len(), cx);
+                if !this.mixed_step(false, cx) { this.switch_to((this.cur + 1) % this.tabs.len(), cx); }
             }))
             .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
                 let n = this.tabs.len();
-                this.switch_to((this.cur + n - 1) % n, cx);
+                if !this.mixed_step(true, cx) { this.switch_to((this.cur + n - 1) % n, cx); }
             }))
             .on_action(cx.listener(|this, _: &LineLeft, _, cx| this.sideways(-1, cx)))
             .on_action(cx.listener(|this, _: &LineRight, _, cx| this.sideways(1, cx)))
@@ -1599,9 +1626,9 @@ impl Render for Reader {
             .on_action(cx.listener(|this, _: &Bottom, _, cx| this.doc_bound(true, cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if paths.paths().len() > 1 { this.refresh_settings(cx); }
+                if this.mixed_drop(paths.paths(), cx) { return; }
                 for p in paths.paths() {
-                    if paths.paths().len() == 1 { this.open(p.clone(), cx); }
-                    else { this.open_tab(p.clone(), cx); }
+                    this.open_tab(p.clone(), cx);
                 }
                 if paths.paths().iter().any(|p| !crate::notes::is_text(p)) { window.activate_window(); }
             }));
@@ -1685,6 +1712,9 @@ impl Render for Reader {
             })
             .children(title)
             .child(panes)
+            .children(self.chrome.fade.overlay(self.scale, ground))
+            .children(self.arrival(ground, window))
+            .children(self.tools(ground, window))
             .when(self.t.find.open && has_doc, |d| d.child(self.find_bar(&t, cx)))
             .when(self.menu.is_some() || (self.more && !self.clean_controls_blocked()) || (self.tab_menu && !modal),
                 |d| d.child(self.popup_menu(&t, cx)))

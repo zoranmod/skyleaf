@@ -6,8 +6,8 @@ use std::ops::Range;
 
 /// Logical pixels per PDF point at 100 % (a point is 1/72 inch, a logical pixel 1/96 inch).
 pub const PT_TO_PX: f32 = 96.0 / 72.0;
-/// Space between pages in logical pixels. With external controls the first
-/// and last page reach the sheet edges. Keep the gap between consecutive pages.
+/// Space between consecutive pages in logical pixels. The first and last
+/// pages still reach the client edges, even when controls are visible.
 pub const GAP: f32 = 12.0;
 pub const SIDE: f32 = 0.0;
 pub const TOP: f32 = 0.0;

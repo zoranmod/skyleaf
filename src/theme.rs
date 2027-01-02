@@ -116,8 +116,6 @@ pub struct Theme {
     /// The 2 px ring round what the keyboard is on.
     pub focus_ring: Hsla,
     /// The layers on glass: a card, its stroke, a control (Sky's `glass.<material>`).
-    pub glass_card: Hsla,
-    pub glass_stroke: Hsla,
     pub glass_control: Hsla,
     /// A toggle's outline when off, and the colour of an off toggle's knob.
     pub border_strong: Hsla,
@@ -268,8 +266,6 @@ pub fn theme(kind: Kind) -> Theme {
         warn: t(p.warn),
         lit_scale: if kind == Kind::Light { tokens::hover_tile::FILL_SCALE_LIGHT } else { 1.0 },
         focus_ring: t(p.focus_ring),
-        glass_card: t(g.card),
-        glass_stroke: t(g.stroke),
         glass_control: t(g.control),
         border_strong: t(p.border_strong),
         ok: t(p.ok),

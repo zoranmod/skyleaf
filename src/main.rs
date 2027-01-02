@@ -13,6 +13,7 @@ mod icons;
 mod input;
 mod ipc;
 mod layout;
+mod mixed;
 mod notes;
 mod one_app;
 mod pdf;
@@ -58,28 +59,39 @@ fn log_panics() {
     }));
 }
 
-/// Text windows have their own message loop. Keep the reader's file order,
-/// including when a mixed selection starts with a text file.
-fn take_notes(paths: &mut Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut text = Vec::new();
-    paths.retain(|p| {
-        if !notes::is_text(p) { return true; }
-        text.push(p.clone());
-        false
-    });
-    text
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Reader,
+    Notes,
+    Mixed,
+}
+
+fn entry(files: &[PathBuf]) -> Entry {
+    match files.iter().filter(|p| notes::is_text(p)).count() {
+        0 => Entry::Reader,
+        n if n == files.len() => Entry::Notes,
+        _ => Entry::Mixed,
+    }
 }
 
 fn main() {
     log_panics();
     trace::mark("main");
-    // started by an update: the old Skyleaf finishes closing first
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let verb = args.first().and_then(|a| a.to_str());
+    let partner = verb == Some("--paired-reader");
+    if partner || verb == Some("--paired-notes") {
+        if args.len() != 1 || std::env::var_os("SKYLEAF_TAB_PARENT").is_none() { return }
+        if !partner {
+            notes::paired_notes();
+            return;
+        }
+    }
     if verb == Some("--reminders") {
         notes::restore();
         return;
     }
+    // Started by an update. The old Skyleaf finishes closing first.
     if verb == Some("--notes-again") {
         if let Some(pid) = args.get(1).and_then(|a| a.to_str()?.parse().ok()) {
             update::wait_for(pid);
@@ -90,9 +102,30 @@ fn main() {
         notes::run_again(shown, hidden);
         return;
     }
+    if verb == Some("--tearout-text") {return notes::tearout();}
     let new_note = matches!(verb, Some("--note" | ipc::NEW_NOTE | ipc::FIND_NOTE));
-    let settings_only = verb == Some("--settings");
-    let force_window = settings_only || verb == Some("--new-window");
+    if verb == Some("--settings") {
+        // Settings launched by a note is its own GPUI root. No Start window,
+        // document IPC, worker thread or background update timer.
+        let pinned = args.iter().any(|a| a.as_os_str() == "--pinned");
+        Application::new().with_assets(icons::Assets).run(move |cx| {
+            let _ = cx.text_system().add_fonts(typeface::files());
+            app::bind_keys(cx);
+            app::listen_theme(cx);
+            cx.on_window_closed(|cx| {
+                if app::finished(cx) { cx.quit(); }
+            }).detach();
+            if app::Reader::standalone_settings(pinned, cx) {
+                cx.activate(true);
+            } else {
+                notes::report("Windows couldn’t open Settings.");
+                cx.quit();
+            }
+        });
+        return;
+    }
+    let force_window = verb == Some("--new-window");
+    let args_after_update = args.iter().any(|a|a.to_string_lossy().starts_with("--after-update="));
     let print_only = matches!(verb, Some("--print" | "--print-drop-target"));
     if !print_only && let Some(pid) = args.iter().find_map(|a| a.to_str()?.strip_prefix("--after-update=")?.parse::<u32>().ok()) {
         update::wait_for(pid);
@@ -108,35 +141,32 @@ fn main() {
     let mut paths: Vec<PathBuf> = files.into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
-    // Skip IPC, PDFium and GPUI entirely for a note. Only the extra
-    // windows in a multi-file selection need to start another process.
+    // Prefer the last active sheet. Text alone never starts GPUI or PDFium.
     if !print_only {
         if new_note && paths.is_empty() {
             notes::run(None);
             return;
         }
-        let text = take_notes(&mut paths);
-        if paths.is_empty() && !text.is_empty() {
-            notes::run_files(text, false);
+        if !force_window && !paths.is_empty() && !args_after_update && ipc::sheets::join_existing(&paths) {
             return;
         }
-        for path in text {
-            if let Err(reason) = notes::launch(Some(&path)) {
-                notes::report(&reason);
-            }
+        match entry(&paths) {
+            Entry::Reader => {}
+            Entry::Mixed => return notes::mixed_start(paths),
+            Entry::Notes => return notes::run_files(paths, false),
         }
     }
     // A file is handed to the Skyleaf that runs, which opens a window or a tab for it. A
     // selection given in one invocation stays together: where files get windows, in its own.
     let settings = settings::Settings::load();
-    let separate = force_window || (paths.len() > 1 && settings.separate_window(&paths[0]));
-    let inbox = if print_only { None } else { match ipc::start(&mut paths, separate) {
+    let separate = force_window || paths.first().is_some_and(|p|settings.separate_window(p));
+    let inbox = if print_only || partner { None } else { match ipc::start(&mut paths, separate) {
         ipc::Start::Forwarded => return,
         ipc::Start::First(rx) => Some(rx),
         ipc::Start::Alone => None,
     }};
     // (not in a copy that only hands its file over)
-    if !print_only { std::thread::spawn(update::clean_up); }
+    if !print_only && !partner { std::thread::spawn(update::clean_up); }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_default();
     let selection = print_only.then(|| photo::sort_print_paths(std::mem::take(&mut paths)));
     let path = (!paths.is_empty()).then(|| paths.remove(0));
@@ -173,13 +203,14 @@ fn main() {
         })
         .detach();
         app::listen_theme(cx);
+        if partner {
+            app::paired_reader(cx, worker, settings);
+            return;
+        }
         let window = app::new_window(cx, worker, first_photo, path, settings, selection);
         if window.is_none() { cx.quit(); return; }
         if let Some(window) = window {
             app::open_more(window, paths, cx);
-            if settings_only {
-                let _ = window.update(cx, |reader, w, cx| reader.open_settings(w, cx));
-            }
         }
         if let Some(inbox) = inbox {
             app::listen(inbox, cx);
@@ -194,10 +225,13 @@ mod routing_tests {
     use super::*;
 
     #[test]
-    fn mixed_selection_separates_notes_and_preserves_order() {
-        let mut files = ["memo.TXT", "photo.png", "list.md", "doc.pdf", "notes.LOG"].map(PathBuf::from).to_vec();
-        assert_eq!(take_notes(&mut files), ["memo.TXT", "list.md", "notes.LOG"].map(PathBuf::from));
-        assert_eq!(files, ["photo.png", "doc.pdf"].map(PathBuf::from));
-        assert!(take_notes(&mut files).is_empty());
+    fn ordinary_entry_never_splits_or_reorders_a_selection() {
+        let text = ["memo.TXT", "list.md", "notes.LOG"].map(PathBuf::from);
+        let media = ["photo.jpg", "doc.pdf"].map(PathBuf::from);
+        assert_eq!(entry(&[]), Entry::Reader);
+        assert_eq!(entry(&text), Entry::Notes);
+        assert_eq!(entry(&media), Entry::Reader);
+        assert_eq!(entry(&[text[1].clone(), media[0].clone()]), Entry::Mixed);
+        assert_eq!(entry(&[media[1].clone(), text[0].clone()]), Entry::Mixed);
     }
 }

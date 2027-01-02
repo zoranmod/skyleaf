@@ -65,7 +65,10 @@ impl Reader {
                     self.tiles_wait = None;
                 }
                 self.t.page_edit = false;
-                self.t.password = None;
+                if self.t.password.take().is_some() && !self.background {
+                    self.focus_pw = false;
+                    self.focus_doc = true;
+                }
                 if let Some(d) = &self.t.doc {
                     self.t.restore = self.positions.get(&d.path).map(|(p, f)| (p as usize, f as f64));
                     self.t.rot = self.positions.rot(&d.path);
@@ -105,7 +108,10 @@ impl Reader {
                     self.focus_pw = !self.background;
                     self.t.error = None;
                 } else {
-                    self.t.password = None;
+                    if self.t.password.take().is_some() && !self.background {
+                        self.focus_pw = false;
+                        self.focus_doc = true;
+                    }
                     self.t.error = Some((error, path));
                 }
                 self.t.layout = None;
@@ -161,6 +167,10 @@ impl Reader {
             Msg::Preview { req, image } => self.got_preview(req, image),
             Msg::FormDirty { doc, rects, edit } => self.got_form_dirty(doc, rects, edit),
             Msg::FormChanged { .. } => {
+                // A discard vote applies only to the edits seen at the prompt.
+                if let Some(pair) = self.pair.as_mut() {
+                    pair.discard.retain(|&id| id != self.t.token);
+                }
                 if !self.t.dirty {
                     self.t.dirty = true;
                     self.title_dirty = true;

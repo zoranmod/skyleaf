@@ -115,11 +115,7 @@ impl Reader {
         self.start_key = None;
         match target {
             StartItem::Open => self.ask_open(window, cx),
-            StartItem::BlankNote => {
-                if let Err(error) = crate::notes::launch(None) {
-                    self.show_error(error, cx);
-                }
-            }
+            StartItem::BlankNote => self.new_note(window, cx),
             StartItem::Settings => self.open_settings(window, cx),
             StartItem::Recent(i) if i < self.visible_recent() => {
                 let file = self.recent[i].clone();
@@ -223,7 +219,7 @@ impl Reader {
                     .child("Or drop a PDF, photo or text file anywhere in this window."))
             })
             .children(self.recent_list(t, cx))
-            .when(!short, |d| {
+            .when(!short && self.tabs.len() == 1, |d| {
                 d.child(
                     div()
                         .absolute()

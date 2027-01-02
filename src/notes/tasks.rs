@@ -134,7 +134,7 @@ impl Note {
         let mut r = RECT::default();
         unsafe {
             let _ = ClientToScreen(self.edit, &mut origin);
-            let _ = ScreenToClient(self.hwnd, &mut origin);
+            let _ = ScreenToClient(self.hwnd.get(), &mut origin);
             let _ = GetClientRect(self.edit, &mut r);
         }
         let mut all: Vec<Mark> = Vec::new();
@@ -264,7 +264,7 @@ impl Note {
     pub(super) fn toggle_task(&self) {
         let text = match self.text() {
             Ok(s) => s,
-            Err(e) => return error(Some(self.hwnd), &e),
+            Err(e) => return error(Some(self.hwnd.get()), &e),
         };
         let mut sel = CHARRANGE::default();
         self.send(EM_EXGETSEL, 0, &mut sel as *mut _ as isize);

@@ -4,15 +4,22 @@ Everything Skyleaf does, with its keys. The short tour is on the [front page](..
 
 ## Window controls
 
-A PDF, photo or note has the whole window to itself. Pause at the top or bottom edge for about a third of a second. The title and controls appear outside the content, together on one side if necessary. If there is no room, press **F6** or right-click and choose **Show controls** to bring up a compact panel.
+Move the pointer anywhere inside a PDF, photo or note to show its controls. They appear inside the window without moving the content. On a PDF or photo they sit on small pieces of glass. In a note the text under them steps back until they hide again. Scroll one more step at the beginning or end to bring the first or last line clear of them, or click where the first line is to write there.
 
-- Press **F6** to focus the controls. **Tab** and **Shift+Tab** move between them, **Enter** or **Space** activates one and **Esc** hides them. **F10** opens the ⋯ menu. Look there for zoom and page commands in narrow windows.
-- The **+** beside the pin starts a new note. **Ctrl+Shift+T** pins or unpins the window. The glass slider works independently. Use **← / →** for 5% steps, **Home / End** for 10% or 100%, or **Ctrl+Shift+O** to cycle through 75%, 50%, 25% and 100%.
+The controls stay visible while you point at a button or use the keyboard to navigate them. Otherwise they hide when you move the pointer out, start typing or leave the pointer still for 3.5 seconds. With Windows animations on, they fade in over 120 ms and out over 200 ms.
+
+- Press **F6** to show and focus the controls, or right-click and choose **Show controls**. **Tab** and **Shift+Tab** move between them, **Enter** or **Space** activates one and **Esc** hides them. **F10** opens the ⋯ menu. Look there for zoom and page commands in narrow windows.
+- The **+** after the last tab opens a blank note in this window, even next to a PDF or photo. **Ctrl+Shift+T** pins or unpins the window. The glass slider works independently. Use **← / →** for 5% steps, **Home / End** for 10% or 100%, or **Ctrl+Shift+O** to cycle through 75%, 50%, 25% and 100%.
 - On a PDF or photo the slider changes the whole view. It returns to full opacity while you select text, search or edit. Glass has no effect on copies or prints.
 - **Ctrl+Shift+F** or **⋯ → Fit window to content** sizes a free window around the page, photo or text. Press it again to return to the previous size. For a PDF or photo, **Ctrl+9** fits the content inside the window.
-- Drag the empty part of the title row to move the window. Minimize sends it to the taskbar. To put it beside the Windows clock instead, choose **⋯ → Hide to tray** when available. Right-click the leaf there and choose a title to bring it back.
+- Drag an empty spot along the top to move the window, even when the controls are hidden. Double-click there to maximize or restore it. In a note you can also drag an empty margin. Drag an edge or corner to resize.
+- Drag a tab along the row to reorder it. Drop it on another Skyleaf window to join that group, or drag it out to the desktop to give it a window of its own. To move a single document into a group, drag its title onto the other window’s title row.
+- Before a move, Skyleaf saves the note or draft. The new editor keeps your selection and reading position. Undo history starts over. Save PDF edits before dragging. If a file has changed elsewhere or the other window cannot open it, the original tab stays open.
+- Each group has one taskbar button. Its title follows the document in front. Minimize sends the window to the taskbar. To put it beside the Windows clock instead, choose **⋯ → Hide to tray** when available. Right-click the leaf there and choose a title to bring it back.
 
-Open **Settings** with Ctrl+, or from ⋯. In **Appearance**, **Control size** scales the menus and
+Press **Ctrl+,** or choose **⋯ → Settings…**. Settings opens in its own window, even from a note. Drag the leaf, the title or any empty space to move it. Press **Esc** to close it.
+
+In **Appearance**, **Control size** scales the menus and
 window controls from 50% to 150% in 5% steps. **Shortcuts** groups the keys under Files, Reading, Editing and Notes.
 Changes take effect immediately and are saved in `%APPDATA%\Skyleaf\settings.txt`.
 Move the viewer to choose where the next image or PDF opens. Skyleaf remembers the
@@ -35,8 +42,9 @@ Press **Ctrl+N** for a blank note. Choose **Notes** on the start screen to resum
 ### Windows and tabs
 
 - A blank note keeps its size as you type. Text files open sized to the text, with room to scroll through long files. Skyleaf remembers the last size and position you chose by dragging an edge or corner. It keeps up to 128 file paths and window positions in `%APPDATA%\Skyleaf\text-windows.txt`. This does not reopen those files at sign-in.
-- **Ctrl+N** opens a new tab. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch tabs. Drag a tab along the row to move it, or out of the row to give it a window (**Ctrl+Shift+N**). Drop it on another note's title row to join them.
-- Edges snap together as you move notes. Hold **Shift** to bypass it.
+- **Ctrl+N** opens a new tab. **Ctrl+Tab** and **Ctrl+Shift+Tab** switch tabs. **Ctrl+Shift+N** moves the current tab to a new window.
+- As you move or resize a window, its edges snap to other Skyleaf windows, to their height or width, and to the edges and corners of the screen. Hold **Shift** to bypass snapping.
+- After an update, or when Windows brings notes back at sign-in, notes that shared a window with a PDF or photo open in a window of their own.
 - Click the pin or press **Ctrl+Shift+T** to keep a note above other windows. Pinning leaves the glass as it is. **Ctrl+Shift+O** steps through four strengths of glass.
 
 ### Writing
@@ -74,7 +82,7 @@ Press **Ctrl+N** for a blank note. Choose **Notes** on the start screen to resum
 
 ![A lake at dusk with a strip of photos from the same folder](images/photo-light.png)
 
-Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos and PDFs can share the same tabs or sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
+Open a photo with **Ctrl+O**, drop it onto the window, or use Explorer’s **Open with** menu. Photos, PDFs and notes can share the same tabs. Photos and PDFs can also sit side by side. Skyleaf reads JPEG, PNG, GIF (first frame), BMP, TIFF, WebP and ICO using Windows codecs. HEIC, HEIF and AVIF require a compatible installed codec. Camera orientation is applied automatically.
 
 - Use **Left / Right** or the arrows in the controls to browse the folder in Explorer name order. **Home / End** jump to the first or last photo. The controls show the current photo’s place in the folder when space allows.
 - Turn the wheel to zoom around the pointer by 10% per notch. The − and + controls and **Ctrl + / Ctrl −** glide through the zoom steps. **Ctrl+9** (or Ctrl+2) fits the photo up to 100%, keeping smaller images centred at their original size. **Ctrl+0** (or Ctrl+1) displays one photo pixel per screen pixel. Double-click switches between the two.
@@ -88,16 +96,16 @@ To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text 
 
 ## PDFs
 
-![A PDF in Dark theme with thumbnails beside the page and the controls above and below it](images/pdf-dark.png)
+![A PDF in Dark theme with thumbnails beside the page](images/pdf-dark.png)
 
 - **Open** a PDF with Ctrl+O, drop it on the window or use "Open with → Skyleaf"
   in Explorer. The command line also accepts a PDF path, e.g. `skyleaf.exe file.pdf`. Images and PDFs open in separate windows by default.
   In **Settings > General**, choose **New window** or **New tab** independently for each.
-  Multiple files passed together in one command or drop stay together as tabs. Files opened
+  Files passed together in one command or drop stay together as tabs, text files too. Files opened
   later get their window from the Skyleaf already running, which is faster and takes less memory.
 - **Tabs** appear on the title row when you open a second document. Ctrl+Tab / Ctrl+Shift+Tab switch tabs.
   Ctrl+W, a middle click or the × closes a tab. In tab mode, reopening a file in the same window selects its tab.
-  Drag a tab to change its place or press Ctrl+Shift+N to give it a window of its own. Save PDF edits before moving a tab to another window. PDFs and photos can share a window. Notes have their own tabs.
+  Drag a tab to change its place or press Ctrl+Shift+N to give it a window of its own. Save PDF edits before moving a tab to another window. PDFs, photos and notes can share a window.
 - **Side by side** shows two tabs together. Press **Ctrl+\\** or choose **⋯ → Side by side**.
   Drag the divider to share the width. Click a pane, then a tab to put it in that pane.
   **Ctrl+Shift+L** links scrolling page for page, keeping the lead one had when you linked them.
@@ -107,8 +115,8 @@ To list Skyleaf among Windows’ available apps for PDFs, photos and plain-text 
   it (`%APPDATA%\Skyleaf\positions.txt`).
 - **Faster long scrolls:** keep turning the mouse wheel and it speeds up (up to six times), back to
   normal as soon as it pauses or turns the other way. Settings → Reading turns it off.
-- **Fit window to content** (Ctrl+Shift+F) wraps the window around the page. Drag an edge or corner to scale the paper, or Alt+drag to move the window. Tall pages scroll into the next page.
-  In **Settings → General**, set **Fit window to photos** and **Fit window to PDFs** independently.
+- **Fit window to content** (Ctrl+Shift+F) wraps the window around the page. Drag an edge or corner to scale the paper. Drag the top of the window or use **Alt+drag** to move it. Tall pages scroll into the next page.
+  In **Settings → Reading**, set **Fit window to photos** and **Fit window to PDFs** independently.
   Small photos stay at their native size.
 - **Snap** the window with Win+Arrow or choose a Snap Layout with Win+Z on Windows 11.
   In a snapped or maximized fitted window, pages fill the width in one continuous column.

@@ -13,7 +13,13 @@ Free and open source. Extract the ZIP and run the app.</p>
 
 ![A PDF page, a photo with its controls showing, and a note: three windows of one design](docs/images/clean-view.png)
 
-Your page, photo or note fills the window. Pause at the top or bottom edge to show the controls outside it. If space is tight, press **F6**. **Ctrl+Shift+F** fits the window to its content. Pin it above your work with **Ctrl+Shift+T** and adjust the glass independently.
+**Your document fills the window.** Move the pointer inside, or press **F6**, and the controls appear on it. They fade away as you read or type. Drag the top to move the window, even when the controls are hidden.
+
+![One window with a note, a PDF and a photo as tabs, each in front in turn](docs/images/shared-tabs.png)
+
+**Notes, PDFs and photos share one window.** Drag a tab into another window, drop a file on it, or press **+** for a blank note. Drag a tab out to give it a window again.
+
+**Windows click together.** Move one near another, or into a corner of the screen, and the edges meet. Resize it, and it stops at the height of its neighbour. Hold **Shift** to move freely. **Ctrl+Shift+F** fits a window to its content, **Ctrl+Shift+T** pins it above your work.
 
 ## Getting started
 
@@ -33,7 +39,7 @@ Skyleaf runs on 64-bit Windows 10 (1703 or later) and Windows 11. In-app updates
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/skyleaf-notes.png" alt="A note with two tabs, a checklist and the three controls at its foot"><br><b>Three controls.</b> A new note, the pin and the glass. They appear when you reach for them. <b>Ctrl+Enter</b> makes a task, a click checks it.</td>
+<td width="50%"><img src="docs/images/skyleaf-notes.png" alt="A note with two tabs and a checklist"><br><b>One sheet.</b> Add a tab at the top, pin the note and adjust the glass at the foot. The controls appear when you reach for them, and the glass stays as it is. <b>Ctrl+Enter</b> makes a task, a click checks it.</td>
 <td width="50%"><img src="docs/images/notes-find.png" alt="The Find a note window listing notes by their first line"><br><b>Find any note.</b> Press <b>Ctrl+Shift+P</b> and type a word from it. Each note is called by its first line, no file names needed.</td>
 </tr>
 </table>
@@ -64,7 +70,7 @@ Use **Ctrl+S** to save a PDF or **F12** for a copy. Added text leaves the origin
 
 Open a picture and browse its folder with **←** and **→**. Turn the wheel to zoom around the pointer. Double-click to switch between fit and actual pixels.
 
-![A lake at dusk in Light theme, its controls outside the photo and a strip of the folder beside it](docs/images/photo-light.png)
+![A lake at dusk in Light theme with folder thumbnails beside it](docs/images/photo-light.png)
 
 - **Formats** include JPEG, PNG, WebP, GIF (first frame), BMP, TIFF and ICO. HEIC, HEIF and AVIF need a compatible Windows codec.
 - **Ctrl+R** turns the view. **Save rotation** changes the file. For JPEG it updates the orientation without recompressing the photo. For supported PNGs it rotates the pixels. **F12** exports a PNG copy.
@@ -79,7 +85,7 @@ Open a picture and browse its folder with **←** and **→**. Turn the wheel to
 
 ## Settings
 
-Press **Ctrl+,** to open Settings. Choose whether photos and PDFs open in tabs or windows, whether the window fits the content and when thumbnails appear. **General → Default apps → Set defaults…** opens the Windows file association settings.
+Press **Ctrl+,** in a PDF, photo or note to open Settings in its own window. Choose whether photos and PDFs open in tabs or windows, whether the window fits the content and when thumbnails appear. **General → Default apps → Set defaults…** opens the Windows file association settings.
 
 <table>
 <tr>

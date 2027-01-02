@@ -84,7 +84,7 @@ pub fn sheet(hwnd: HWND, kind: Kind, shown: bool) -> Option<Sheet> {
         let src = shot.bytes()?;
         let (w, h) = (w as usize, h as usize);
         let (bw, bh, mut pixels) = glass(src, w, h, 0., kind);
-        calm_light(&mut pixels, kind);
+        calm_light(&mut pixels, bw, kind);
         let least = least_glass(src, w, h, &pixels, kind);
         Some(Sheet { size: (bw as i32, bh as i32), pixels, least })
     };
@@ -260,17 +260,25 @@ fn glass(src: &[u8], w: usize, h: usize, short: f32, kind: Kind) -> (usize, usiz
 
 /// Keeps the glass itself dark enough for light text, or light enough for dark text, whatever
 /// shines through it. Its colour stays.
-fn calm_light(pixels: &mut [u8], kind: Kind) {
-    for p in pixels.as_chunks_mut::<4>().0 {
-        let luma = (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
-        let to = match kind {
-            // (past the knee only a fifth of the extra light remains)
-            Kind::Light if luma < 222. => 222. - (222. - luma) * 0.25,
-            Kind::Dark | Kind::Oled if luma > 74. => 74. + (luma - 74.) * 0.2,
-            _ => continue,
-        };
-        for c in &mut p[..3] {
-            *c = (*c as f32 + to - luma).clamp(0., 255.) as u8;
+fn calm_light(pixels: &mut [u8], width: usize, kind: Kind) {
+    let rows = pixels.chunks_exact_mut(width * 4);
+    let height = rows.len() as f32;
+    for (y, row) in rows.enumerate() {
+        for (x, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let luma = (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
+            let shift = match kind {
+                // Meet the hairline of reflected light at the top of a note.
+                // Dark glass has its own reflection in glass(). OLED stays black.
+                Kind::Light => {
+                    let light = 5. - 7. * y as f32 / height - 3. * x as f32 / width as f32;
+                    (222. - luma).max(0.) * 0.75 + light
+                }
+                Kind::Dark | Kind::Oled if luma > 74. => (74. - luma) * 0.8,
+                _ => continue,
+            };
+            for c in &mut p[..3] {
+                *c = (*c as f32 + shift).round().clamp(0., 255.) as u8;
+            }
         }
     }
 }
@@ -282,17 +290,21 @@ fn least_glass(src: &[u8], w: usize, h: usize, glass: &[u8], kind: Kind) -> f32 
     let text = if kind == Kind::Light { tokens::LIGHT.text } else { tokens::DARK.text };
     let luma = |p: &[u8]| (p[0] as f32 + 2. * p[1] as f32 + p[2] as f32) / 4.;
     let ink = luma(&[(text >> 8) as u8, (text >> 16) as u8, (text >> 24) as u8]);
-    let count = (glass.len() / 4).max(1) as f32;
-    let paper = glass.as_chunks::<4>().0.iter().map(|p| luma(p)).sum::<f32>() / count;
+    let down = recipe::DOWNSCALE as usize;
+    let stride = w.div_ceil(down);
     let linear = |v: f32| {
         let v = (v / 255.).clamp(0., 1.);
         if v <= 0.04 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
-    let contrast = |a: f32, b: f32| {
-        let (a, b) = (linear(a) + 0.05, linear(b) + 0.05);
-        a.max(b) / a.min(b)
-    };
-    let (mut blocks, mut rough) = (Vec::with_capacity((w / BLOCK + 1) * (h / BLOCK + 1)), 0.);
+    // Solve the old 4.5:1 luma test once for the limiting paper value, then
+    // vote for the minimum opacity of each block with its *local* glass.
+    // An average tint can hide a problem along a bright strip of a photograph.
+    let light = kind == Kind::Light;
+    let ratio = if light { 4.5 } else { 1. / 4.5 };
+    let limit = (linear(ink) + 0.05) * ratio - 0.05;
+    let threshold = (1.055 * limit.powf(1. / 2.4) - 0.055) * 255.;
+    let readable = |v: f32| if light { v >= threshold } else { v <= threshold };
+    let (mut steps, mut rough) = ([0usize; 21], 0.);
     for y in (0..h).step_by(BLOCK) {
         for x in (0..w).step_by(BLOCK) {
             let mut all = [0f32; 16];
@@ -302,16 +314,27 @@ fn least_glass(src: &[u8], w: usize, h: usize, glass: &[u8], kind: Kind) -> f32 
             }
             let mean = all.iter().sum::<f32>() / 16.;
             rough += all.iter().map(|v| (v - mean).abs()).sum::<f32>() / 16.;
-            blocks.push(mean);
+            let row = (y + BLOCK / 2).min(h - 1) / down;
+            let col = (x + BLOCK / 2).min(w - 1) / down;
+            let paper = luma(&glass[4 * (row * stride + col)..]);
+            let step = if readable(mean) {
+                0
+            } else if !readable(paper) {
+                20
+            } else {
+                ((threshold - mean) * 20. / (paper - mean)).ceil().min(20.) as usize
+            };
+            steps[step] += 1;
         }
     }
-    let n = blocks.len().max(1);
-    let readable = |g: f32| {
-        let good = blocks.iter().filter(|&&b| contrast(ink, paper * g + b * (1. - g)) >= 4.5).count();
+    let n = steps.iter().sum::<usize>().max(1);
+    let mut good = 0;
+    let needed = steps.iter().position(|count| {
+        good += count;
         good * 100 >= n * 97
-    };
-    let needed = (0..=20).map(|i| i as f32 / 20.).find(|&g| readable(g)).unwrap_or(1.);
-    let busy = ((rough / n as f32 - 7.) / 30.).clamp(0., 1.) * 0.8;
+    }).unwrap_or(20) as f32 / 20.;
+    // On a second page of text halve the sharp detail that still shows through.
+    let busy = ((rough / n as f32 - 7.) / 30.).clamp(0., 1.) * 0.90;
     needed.max(busy)
 }
 
@@ -368,8 +391,8 @@ mod tests {
         let of = |kind, f: &dyn Fn(usize, usize) -> u8| {
             let (w, h) = (160, 128);
             let src: Vec<u8> = (0..w * h).flat_map(|i| [f(i % w, i / w), f(i % w, i / w), f(i % w, i / w), 255]).collect();
-            let (_, _, mut paper) = glass(&src, w, h, 0., kind);
-            calm_light(&mut paper, kind);
+            let (bw, _, mut paper) = glass(&src, w, h, 0., kind);
+            calm_light(&mut paper, bw, kind);
             least_glass(&src, w, h, &paper, kind)
         };
         assert_eq!(of(Kind::Dark, &|_, _| 30), 0.);
@@ -378,6 +401,36 @@ mod tests {
         assert!(of(Kind::Light, &|_, _| 20) > 0.5);
         // dark lines on a dark ground: no light to hide white letters, but many edges
         assert!(of(Kind::Dark, &|x, _| if x / 3 % 2 == 0 { 0 } else { 110 }) > 0.4);
+    }
+
+    #[test]
+    fn a_bright_strip_needs_its_own_tint_and_busy_paper_stays_quiet() {
+        let (w, h) = (161usize, 127usize);
+        let mut src = vec![25u8; w * h * 4];
+        let (bw, _, mut paper) = glass(&src, w, h, 0., Kind::Dark);
+        for row in src.chunks_exact_mut(w * 4) {
+            row[..32 * 4].fill(255);
+        }
+        let uniform = least_glass(&src, w, h, &paper, Kind::Dark);
+        for row in paper.chunks_exact_mut(bw * 4) {
+            row[..8 * 4].fill(74);
+        }
+        assert!(least_glass(&src, w, h, &paper, Kind::Dark) > uniform);
+        for (i, p) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p.fill(if (i % w) % 2 == 0 { 0 } else { 198 });
+        }
+        assert!(least_glass(&src, w, h, &paper, Kind::Dark) >= 0.89);
+    }
+
+    #[test]
+    fn light_notes_have_a_soft_reflection_without_tinting_oled() {
+        let mut white = [240; 16 * 16 * 4];
+        calm_light(&mut white, 16, Kind::Light);
+        assert_eq!(white[0], 245);
+        assert!(white[white.len() - 4] <= 236);
+        let mut black = [0; 16 * 16 * 4];
+        calm_light(&mut black, 16, Kind::Oled);
+        assert!(black.iter().all(|&c| c == 0));
     }
 
     #[test]

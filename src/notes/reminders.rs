@@ -188,10 +188,10 @@ impl Note {
     fn current_state(&self, file: PathBuf) -> Option<Item> {
         let mut r = RECT::default();
         unsafe {
-            if IsIconic(self.hwnd).as_bool() {
+            if IsIconic(self.hwnd.get()).as_bool() {
                 return None;
             }
-            GetWindowRect(self.hwnd, &mut r).ok()?;
+            GetWindowRect(self.hwnd.get(), &mut r).ok()?;
             Some(Item {
                 file,
                 x: r.left,
@@ -200,7 +200,7 @@ impl Note {
                 h: r.bottom - r.top,
                 alpha: self.alpha.get(),
                 zoom: self.zoom.get(),
-                dpi: GetDpiForWindow(self.hwnd),
+                dpi: GetDpiForWindow(self.hwnd.get()),
                 pinned: self.pinned.get(),
             })
         }
@@ -291,7 +291,7 @@ impl Note {
                 let y = i.y.clamp(area.top, area.bottom - height);
                 // Coming from a screen of another scale Windows resizes it once more on the way.
                 for _ in 0..2 {
-                    let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+                    let _ = SetWindowPos(self.hwnd.get(), None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
                 }
             }
         }

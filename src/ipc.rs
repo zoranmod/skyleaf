@@ -5,6 +5,8 @@
 //! started at the same moment (several files opened at once from Explorer). SKYLEAF_NEW_WINDOW
 //! (and benchmarks) skip all of this; SKYLEAF_IPC gives test runs a channel of their own.
 
+pub(crate) mod sheets;
+pub(crate) mod moves;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -253,8 +255,10 @@ const UPDATED: u32 = THEME_CHANGED + 1;
 static THEME_SENDER: OnceLock<flume::Sender<News>> = OnceLock::new();
 
 /// What the other Skyleaf process has done.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum News {
+    Open(isize, Vec<PathBuf>),
+    Move(isize, moves::Ticket),
     Theme,
     Update,
 }
@@ -277,7 +281,7 @@ pub fn listen_news() -> Option<flume::Receiver<News>> {
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
     let class = theme_class()?;
-    let (tx, rx) = flume::bounded(4);
+    let (tx, rx) = flume::bounded(QUEUE);
     THEME_SENDER.set(tx).ok()?;
     unsafe {
         let wc = WNDCLASSW {

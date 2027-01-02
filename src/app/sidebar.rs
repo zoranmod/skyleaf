@@ -135,7 +135,7 @@ impl Reader {
         let hwnd = windows::Win32::Foundation::HWND(self.hwnd as *mut _);
         let Some(work) = super::clean::work_area(hwnd) else { return };
         let width = (work.right - work.left) as f32 / self.scale;
-        let height = super::instances::first_sheet_height((work.bottom - work.top) as f32 / self.scale, self.settings.ui_size);
+        let height = super::instances::first_sheet_height((work.bottom - work.top) as f32 / self.scale);
         let column = if self.sidebar_docked() { COLUMN } else { 0. };
         if let Some(size) = content.opening_size(width, height, self.scale, self.t.rot, column) {
             self.size_first_sheet(work, size.width, size.height);
@@ -199,15 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn new_sheet_leaves_room_for_controls_outside_its_client() {
+    fn the_opening_inset_is_independent_of_control_size() {
         use super::super::instances::first_sheet_height;
-        for size in (50..=150).step_by(5) {
-            let h = first_sheet_height(900., size);
-            let room = (900. - h) / 2.;
-            let (top, foot) = crate::one_app::heights(size);
-            assert!(room >= top.max(foot) as f32 + 4.);
-        }
-        assert_eq!(first_sheet_height(240., 150), MIN_HEIGHT);
+        assert_eq!(first_sheet_height(900.), 780.);
+        // 3840 × 2096 work area at 200%. Avoid allocating a taller swap chain.
+        assert_eq!(first_sheet_height(1048.) * 2., 1856.);
+        assert_eq!(first_sheet_height(240.), MIN_HEIGHT);
     }
 
     #[test]

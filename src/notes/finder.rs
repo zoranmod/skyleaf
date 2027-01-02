@@ -248,9 +248,9 @@ impl Note {
         if OPEN.with_borrow(Option::is_some) {
             return;
         }
-        let Some(me) = lookup(self.hwnd) else { return };
+        let Some(me) = lookup(self.hwnd.get()) else { return };
         self.flush_note(false);
-        self.rails.hide();
+        self.rails().hide();
         unsafe {
             let Ok(module) = GetModuleHandleW(None) else { return };
             let instance = HINSTANCE(module.0);
@@ -263,13 +263,13 @@ impl Note {
             };
             RegisterClassW(&class);
             let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
+            let _ = GetWindowRect(self.hwnd.get(), &mut r);
             let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+            if !GetMonitorInfoW(MonitorFromWindow(self.hwnd.get(), MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
                 return;
             }
             let area = m.rcWork;
-            let metrics = Metrics::new(GetDpiForWindow(self.hwnd).max(96) as i32, self.appearance.get().ui_size, area);
+            let metrics = Metrics::new(GetDpiForWindow(self.hwnd.get()).max(96) as i32, self.appearance.get().ui_size, area);
             let (w, h) = (metrics.width, metrics.height(ROWS));
             let x = ((r.left + r.right - w) / 2).min(area.right - w).max(area.left);
             let y = (r.top + self.px(24)).min(area.bottom - h).max(area.top);
@@ -282,7 +282,7 @@ impl Note {
                 y,
                 w,
                 h,
-                Some(self.hwnd),
+                Some(self.hwnd.get()),
                 None,
                 Some(instance),
                 None,
@@ -433,7 +433,7 @@ impl Finder {
         match create(file.clone(), Some(&from), false) {
             Ok(note) if file.is_none() => note.insert(&query),
             Ok(_) => {}
-            Err(e) => error(Some(from.hwnd), &e),
+            Err(e) => error(Some(from.hwnd.get()), &e),
         }
     }
 

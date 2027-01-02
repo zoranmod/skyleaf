@@ -1118,6 +1118,7 @@ pub struct TileReq {
 }
 
 pub struct DocInfo {
+    pub stamp: Option<crate::forms::FileStamp>,
     pub path: PathBuf,
     pub pages: PageSizes,
     pub title: Option<String>,

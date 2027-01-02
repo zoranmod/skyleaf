@@ -63,7 +63,7 @@ impl Reader {
         cx.notify();
     }
 
-    fn tab_has_pending_writes(&self, i: usize) -> bool {
+    pub(super) fn tab_has_pending_writes(&self, i: usize) -> bool {
         let tab = if i == self.cur { &self.t } else { &self.tabs[i] };
         tab.inflight > 0 || tab.saving
     }
@@ -294,6 +294,7 @@ impl Reader {
             Ok(()) => {
                 self.t.dirty = false;
                 self.title_dirty = true;
+                if let Some(d)=&mut self.t.doc {d.stamp=crate::forms::stamp(&path);}
                 let renamed = self.t.doc.as_ref().is_some_and(|d| d.path != path);
                 if renamed {
                     if let Some(d) = &mut self.t.doc {
@@ -396,7 +397,11 @@ impl Reader {
             self.close_later = Some(CloseLater::Window(self.t.doc_id));
             return false;
         }
-        let first = if self.t.dirty { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| i != self.cur && self.tabs[i].dirty) };
+        if let Some(pair) = self.pair.as_mut() {
+            if pair.awaiting.is_some() { return false; }
+            pair.reviewing = true;
+        }
+        let first = if self.unapproved(self.cur) { Some(self.cur) } else { (0..self.tabs.len()).find(|&i| self.unapproved(i)) };
         match first {
             Some(i) => {
                 self.switch_to(i, cx);
@@ -406,6 +411,12 @@ impl Reader {
                 false
             }
             None => {
+                // The updater already asked the editor to relaunch its own groups.
+                // A normal close vote here would also consume that editor.
+                if self.pair.is_some() && !self.restart_after_close {
+                    self.finish_review(cx);
+                    return false;
+                }
                 self.save_places();
                 self.restart_if_updated(cx)
             }
@@ -416,6 +427,17 @@ impl Reader {
     /// closing if that's what it was doing.
     fn finish_close(&mut self, cx: &mut Context<Self>) {
         let Some(a) = self.ask_save.take() else { return };
+        if a.window && let Some(p) = self.pair.as_mut() {
+            // A vote to discard takes effect only when every document agrees.
+            // The card has left the focus tree. If the editor cancels or
+            // dies during its vote, shortcuts must still reach this document.
+            self.focus_doc = true;
+            if self.t.dirty { p.discard.push(self.t.token); }
+            self.close_window_pending = self.pending_opens.is_empty();
+            if !self.close_window_pending { p.reset_close(); }
+            cx.notify();
+            return;
+        }
         self.t.dirty = false;
         let i = self.cur;
         self.close_tab(i, cx);
@@ -458,6 +480,7 @@ impl Reader {
             SaveChoice::Discard if self.t.saving => (),
             SaveChoice::Discard => self.finish_close(cx),
             SaveChoice::Cancel => {
+                if let Some(p) = self.pair.as_mut() { p.reset_close(); }
                 self.ask_save = None;
                 self.close_window_pending = false;
                 self.restart_cancelled(cx);

@@ -15,6 +15,7 @@ pub(crate) struct Dib {
 }
 
 impl Dib {
+    pub(crate) fn handle(&self) -> HBITMAP { self.bitmap }
     pub(crate) fn new(w: i32, h: i32) -> Option<Self> {
         // Surfaces are optional. Bound allocations and signed index arithmetic.
         if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 64 * 1024 * 1024 {

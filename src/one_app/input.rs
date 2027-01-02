@@ -1,5 +1,4 @@
-//! Only commands cross from a rail into an editor. Never activate or change
-//! document state synchronously from the popup window procedure.
+//! Queue document actions for the host after native pointer dispatch returns.
 use super::*;
 use windows::core::HSTRING;
 
@@ -9,10 +8,16 @@ fn screen(h: HWND, mut p: POINT) -> POINT {
     }
     p
 }
-fn packed(p: POINT) -> LPARAM {
-    LPARAM(((p.x as u16 as u32) | ((p.y as u32) << 16)) as isize)
+pub(crate) fn landing(h: HWND, point: (i32, i32)) -> Option<usize> {
+    let owner = lookup(h)?;
+    if !owner.active.get() {
+        return None;
+    }
+    let p = POINT { x: point.0, y: point.1 };
+    owner
+        .slot(p)
+        .or_else(|| inside(owner.bounds()?, p).then_some(usize::MAX))
 }
-
 impl State {
     pub(super) fn hit(&self, head: bool, r: RECT, p: POINT) -> Option<Target> {
         let (id, area) = self
@@ -37,7 +42,7 @@ impl State {
         }
     }
     fn slide(&self, r: RECT, x: i32) {
-        let pad = self.metrics().tool(10);
+        let pad = self.metrics().slider_inset();
         let f = (x - r.left - pad) as f32 / (r.right - r.left - pad * 2).max(1) as f32;
         self.set_glass(MIN_GLASS + (18. * f.clamp(0., 1.)).round() as u8 * 5);
     }
@@ -51,7 +56,7 @@ impl State {
         }
         unsafe {
             let captured = GetCapture();
-            if !captured.0.is_null() && self.windows.get().contains(&captured) {
+            if captured == self.owner {
                 let _ = ReleaseCapture();
             }
         }
@@ -80,7 +85,7 @@ impl State {
         selected.max(0) as usize
     }
     fn system(&self) {
-        let Some([r, _]) = self.rows.get() else { return };
+        let Some([r, _]) = self.screen_rows() else { return };
         unsafe {
             let m = GetSystemMenu(self.owner, false);
             let op = self.popup(m, POINT { x: r.left, y: r.bottom });
@@ -90,7 +95,14 @@ impl State {
         }
     }
     fn tab_list(&self) {
-        let Some([r, _]) = self.rows.get() else { return };
+        let Some([r, _]) = self.screen_rows() else { return };
+        let Some((_, button)) = self
+            .targets(true, r.right - r.left, r.bottom - r.top)
+            .into_iter()
+            .find(|(id, _)| *id == TabList)
+        else {
+            return;
+        };
         unsafe {
             let Ok(m) = CreatePopupMenu() else { return };
             let tabs = self.tabs.borrow().clone();
@@ -106,7 +118,7 @@ impl State {
             let op = self.popup(
                 m,
                 POINT {
-                    x: r.left + self.px(38),
+                    x: r.left + button.left,
                     y: r.bottom,
                 },
             );
@@ -124,7 +136,7 @@ impl State {
             let op = self.popup(m, p);
             let _ = DestroyMenu(m);
             if op == 1 {
-                self.show(true);
+                self.show();
                 self.focus.set(Some(More));
                 self.invalidate();
             }
@@ -175,37 +187,48 @@ impl State {
         }
     }
     fn destination(&self, p: POINT) -> Option<(isize, usize)> {
-        // Only a visible strip or a deliberate drop in its activation band can
-        // merge tabs. Captured mouse input still needs screen-space hit testing.
+        // Capture keeps the mouse on the sender. Resolve the screen point
+        // again in the target so a different DPI or overflow menu is respected.
         let window = unsafe { WindowFromPoint(p) };
         let owner = lookup(window).or_else(|| lookup(unsafe { GetAncestor(window, GA_ROOT) }))?;
-        if !owner.active.get() || owner.viewer.get() != self.viewer.get() {
+        if !owner.active.get() {
             return None;
         }
-        let bounds = owner.bounds()?;
-        let band = inside(bounds, p) && p.y < bounds.top + owner.px(12);
-        let Some([strip, _]) = owner.rows.get().filter(|r| inside(r[0], p)) else {
-            return band.then_some((owner.owner.0 as isize, usize::MAX));
+        Some((owner.owner.0 as isize, owner.slot(p)?))
+    }
+    fn slot(&self, p: POINT) -> Option<usize> {
+        let bounds = self.bounds()?;
+        let band = inside(bounds, p) && p.y < bounds.top + self.px(12);
+        let Some([strip, _]) = self.screen_rows().filter(|r| inside(r[0], p)) else {
+            return band.then_some(usize::MAX);
         };
         let a = POINT {
             x: p.x - strip.left,
             y: p.y - strip.top,
         };
-        let pos = owner
+        let pos = self
             .targets(true, strip.right - strip.left, strip.bottom - strip.top)
             .into_iter()
             .find_map(|(id, r)| match id {
                 Tab(i) if inside(r, a) => Some(i),
+                Title if inside(r, a) => Some(0),
                 _ => None,
             })
             .unwrap_or(usize::MAX);
-        Some((owner.owner.0 as isize, pos))
+        Some(pos)
     }
     fn drop_tab(&self, from: usize, p: POINT) {
         if from >= self.tabs.borrow().len() {
             return;
         }
-        let (owner, to) = self.destination(p).unwrap_or((0, usize::MAX));
+        let (owner, to) = self.destination(p).unwrap_or_else(|| unsafe {
+            let h = GetAncestor(WindowFromPoint(p), GA_ROOT);
+            if !h.is_invalid() && h != self.owner && GetPropW(h, SHEET).0 == h.0 {
+                (h.0 as isize, usize::MAX)
+            } else {
+                (0, usize::MAX)
+            }
+        });
         if owner == self.owner.0 as isize && to == from {
             return;
         }
@@ -225,20 +248,34 @@ impl State {
         if unsafe { GetCursorPos(&mut p) }.is_err() || !self.far(origin, p) {
             return;
         }
-        let peers = LIVE.with_borrow(|live| live.iter().filter_map(Weak::upgrade).collect::<Vec<_>>());
-        for peer in peers {
-            if peer.owner == self.owner || !peer.active.get() || peer.viewer.get() != self.viewer.get() {
-                continue;
-            }
-            let Some(r) = peer.bounds() else { continue };
-            if (inside(r, p) && p.y < r.top + peer.px(12)) || peer.rows.get().is_some_and(|pair| inside(pair[0], p)) {
-                self.send(Command::MoveTab {
-                    from: 0,
-                    owner: peer.owner.0 as isize,
-                    to: usize::MAX,
-                    x: p.x,
-                    y: p.y,
-                });
+        // During the native move the title itself is topmost. Look just
+        // underneath, stopping at the first visible window at this point.
+        unsafe {
+            let mut after = None;
+            while let Ok(h) = FindWindowExW(None, after, None, None) {
+                after = Some(h);
+                if h == self.owner || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                    continue;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_err() || !inside(r, p) {
+                    continue;
+                }
+                use windows::Win32::Graphics::Dwm::*;
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+                if cloaked != 0 || crate::mixed::parked(h) {
+                    continue;
+                }
+                if GetPropW(h, SHEET).0 == h.0 && p.y - r.top < self.px(72) {
+                    self.send(Command::MoveTab {
+                        from: 0,
+                        owner: h.0 as isize,
+                        to: landing(h, (p.x, p.y)).unwrap_or(usize::MAX),
+                        x: p.x,
+                        y: p.y,
+                    });
+                }
                 return;
             }
         }
@@ -246,10 +283,11 @@ impl State {
     fn far(&self, a: POINT, b: POINT) -> bool {
         (a.x - b.x).abs().max((a.y - b.y).abs()) > self.px(8)
     }
-    pub(super) fn pointer(&self, h: HWND, head: bool, msg: u32, p: POINT, r: RECT) {
+    pub(super) fn pointer(&self, head: bool, msg: u32, p: POINT, r: RECT, client: POINT) {
         if !self.shown.get() || !self.active.get() {
             return;
         }
+        let h = self.owner;
         let target = self.hit(head, r, p);
         let slider = || {
             if let Some((_, area)) = self
@@ -263,24 +301,7 @@ impl State {
         unsafe {
             match msg {
                 WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
-                    if self.dismissed() {
-                        return;
-                    }
-                    if self.fade.get().is_some_and(|(_, _, to)| to == 0) {
-                        self.show(self.explicit.get());
-                    }
-                    let mut request = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: if msg == WM_NCMOUSEMOVE {
-                            TME_LEAVE | TME_NONCLIENT
-                        } else {
-                            TME_LEAVE
-                        },
-                        hwndTrack: h,
-                        ..Default::default()
-                    };
-                    let _ = TrackMouseEvent(&mut request);
-                    self.highlight(target);
+                    self.highlight(target.filter(|id| !matches!(id, Title | Position)));
                     match self.down.get() {
                         Some(Glass) => slider(),
                         Some(Tab(_)) if self.dragging.get() || self.far(self.press.get(), p) => {
@@ -292,22 +313,11 @@ impl State {
                         _ => {}
                     }
                 }
-                WM_RBUTTONUP => self.context(screen(h, p)),
+                WM_RBUTTONUP => self.context(screen(h, client)),
                 WM_MBUTTONUP => {
                     if let Some(Tab(i) | CloseTab(i)) = target {
                         self.activate(CloseTab(i));
                     }
-                }
-                WM_LBUTTONDBLCLK if head && matches!(target, None | Some(Title)) => self.activate(Max),
-                WM_LBUTTONDOWN if head && matches!(target, None | Some(Title)) => {
-                    let pt = screen(h, p);
-                    self.moving_title.set((target == Some(Title)).then_some(pt));
-                    let _ = PostMessageW(
-                        Some(self.owner),
-                        WM_NCLBUTTONDOWN,
-                        WPARAM(HTCAPTION as usize),
-                        packed(pt),
-                    );
                 }
                 WM_LBUTTONDOWN | WM_NCLBUTTONDOWN | WM_LBUTTONDBLCLK => {
                     self.focus.set(None);
@@ -334,7 +344,7 @@ impl State {
                     } else if let Some(Tab(i)) = was
                         && (torn || self.far(self.press.get(), p))
                     {
-                        self.drop_tab(i, screen(h, p))
+                        self.drop_tab(i, screen(h, client))
                     } else if let Some(id) = was
                         && Some(id) == target
                     {
